@@ -1,0 +1,22 @@
+# Solen (solend) configuration example
+#
+# Configuration layering:
+# 1. File defaults (this file, default path: ./config.toml or --config / SOLEN_CONFIG)
+# 2. Environment variables (SOLEN_* override file values)
+# 3. Database runtime source-of-truth (Phase 1+, secrets never written to plaintext settings)
+
+[server]
+# Bind loopback by default (Fail-Closed). Use 0.0.0.0 only behind TLS reverse proxy + auth token.
+bind_host = "127.0.0.1"
+port = 18245
+
+[storage]
+# Single active runtime directory; SQLite database lives at <data_dir>/solen.db.
+data_dir = "./data"
+
+[logging]
+level = "info"
+
+[[logging.outputs]]
+kind = "console"
+format = "text"

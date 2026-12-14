@@ -1,0 +1,28 @@
+//! Pure domain primitives, configuration contracts, privacy redaction, and port traits for Solen.
+//!
+//! Layer 0 crate: contains zero database, HTTP, or process IO implementations.
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unimplemented,
+        clippy::todo
+    )
+)]
+
+pub mod channel;
+pub mod config;
+pub mod migration;
+pub mod ports;
+pub mod redaction;
+
+/// Canonical product name.
+pub const PRODUCT_NAME: &str = "Solen";
+/// Canonical daemon service identifier.
+pub const DAEMON_NAME: &str = "solend";
+/// Canonical `SQLite` database filename under `<data_dir>`.
+pub const DATABASE_FILENAME: &str = "solen.db";

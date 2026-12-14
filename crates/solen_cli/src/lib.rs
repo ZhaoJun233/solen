@@ -1,0 +1,228 @@
+//! Layer 3 CLI library (`solen`) for configuration validation, runtime diagnostics, and the
+//! frozen read-only `migrate-from-botagent` command contract.
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::unimplemented,
+        clippy::todo
+    )
+)]
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig};
+use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
+use solen_storage::{MigrationPreflightError, StorageLayout, preflight_legacy_migration};
+use thiserror::Error;
+
+/// Solen (`solen`) command-line interface.
+#[derive(Debug, Parser)]
+#[command(
+    name = "solen",
+    version,
+    about = "Solen multi-channel Agent CLI (config validation, control, and legacy migration)"
+)]
+pub struct Cli {
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level `solen` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Validate or inspect Solen configuration.
+    Config {
+        /// Config subcommand.
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Inspect runtime daemon status (expanded with ZBA v1 client in Phase 4).
+    Status {
+        /// Base URL of a running `solend` instance.
+        #[arg(long, default_value = "http://127.0.0.1:18245")]
+        url: String,
+    },
+    /// Offline read-only migration from legacy `BotAgent` (`botagent.db` v20 + `.env`).
+    MigrateFromBotagent {
+        /// Path to legacy `botagent.db` (opened strictly read-only; never modified).
+        #[arg(long)]
+        source_db: PathBuf,
+        /// Optional path to legacy `.env` (`BOTAGENT_*`).
+        #[arg(long)]
+        source_env: Option<PathBuf>,
+        /// Target output directory where fresh `solen.db` and `config.toml` will be written.
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Apply migration writes instead of running dry-run preflight only.
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+/// Configuration inspection subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Parse and validate `config.toml` together with `SOLEN_*` overrides.
+    Check {
+        /// Optional path to a TOML configuration file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+/// Errors produced by CLI command execution.
+#[derive(Debug, Error)]
+pub enum CliError {
+    /// Configuration loading or validation failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Legacy migration preflight check failed.
+    #[error(transparent)]
+    MigrationPreflight(#[from] MigrationPreflightError),
+    /// Output writing failed.
+    #[error("failed to write CLI output: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Executes a parsed [`Cli`] command, writing all output to `out`.
+///
+/// # Errors
+/// Returns [`CliError`] on invalid configuration, failed migration preflight, or IO errors.
+pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(), CliError> {
+    match cli.command {
+        Command::Config {
+            action: ConfigCommand::Check { config },
+        } => {
+            let loaded =
+                SolenConfig::load(config.as_deref(), env, PortPolicy::RequireExplicitPort)?;
+            let layout = StorageLayout::from_config(&loaded.storage);
+            writeln!(
+                out,
+                "config ok: bind={}:{} db={} log_level={:?}",
+                loaded.server.bind_host,
+                loaded.server.port,
+                layout.database_path().display(),
+                loaded.logging.level
+            )?;
+            Ok(())
+        }
+        Command::Status { url } => {
+            writeln!(
+                out,
+                "solen status target={url} (Phase 0 baseline: query GET {url}/healthz; full ZBA v1 CLI client lands in Phase 4)"
+            )?;
+            Ok(())
+        }
+        Command::MigrateFromBotagent {
+            source_db,
+            source_env,
+            output_dir,
+            apply,
+        } => {
+            let mode = if apply {
+                MigrationMode::Apply
+            } else {
+                MigrationMode::DryRun
+            };
+            let spec = LegacyMigrationSpec {
+                source_db,
+                source_env,
+                output_dir,
+                mode,
+            };
+            preflight_legacy_migration(&spec)?;
+            writeln!(
+                out,
+                "migrate-from-botagent preflight ok (read-only contract verified; mode={mode:?}; full v20 table converter lands in Phase 5)"
+            )?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, CliError, execute};
+    use clap::Parser;
+    use solen_core::config::EnvOverrides;
+    use std::path::PathBuf;
+
+    #[test]
+    fn config_check_succeeds_on_defaults_and_rejects_bad_env() {
+        let cli = Cli::try_parse_from(["solen", "config", "check"]).expect("parse cli");
+        let mut buf = Vec::new();
+        execute(cli, &EnvOverrides::default(), &mut buf).expect("default config ok");
+        let output = String::from_utf8(buf).expect("utf-8 output");
+        assert!(output.contains("config ok: bind=127.0.0.1:18245"));
+        assert!(output.contains("solen.db"));
+
+        let cli2 = Cli::try_parse_from(["solen", "config", "check"]).expect("parse cli");
+        let bad_env = EnvOverrides {
+            port: Some("invalid".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let mut buf2 = Vec::new();
+        assert!(matches!(
+            execute(cli2, &bad_env, &mut buf2),
+            Err(CliError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn migrate_command_enforces_readonly_preflight_contract() {
+        let cli = Cli::try_parse_from([
+            "solen",
+            "migrate-from-botagent",
+            "--source-db",
+            "missing-legacy.db",
+            "--output-dir",
+            "out-dir",
+        ])
+        .expect("parse migrate cli");
+        let mut buf = Vec::new();
+        assert!(matches!(
+            execute(cli, &EnvOverrides::default(), &mut buf),
+            Err(CliError::MigrationPreflight(_))
+        ));
+
+        let existing_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let out_dir = PathBuf::from("solen-cli-test-out");
+        let cli_ok = Cli::try_parse_from([
+            "solen",
+            "migrate-from-botagent",
+            "--source-db",
+            existing_file.to_str().expect("manifest path str"),
+            "--output-dir",
+            out_dir.to_str().expect("out path str"),
+        ])
+        .expect("parse valid migrate cli");
+        let mut out_buf = Vec::new();
+        let res = execute(cli_ok, &EnvOverrides::default(), &mut out_buf);
+        assert!(res.is_ok(), "preflight should succeed: {res:?}");
+        let text = String::from_utf8(out_buf).expect("utf-8");
+        assert!(text.contains("preflight ok"));
+    }
+
+    #[test]
+    fn cli_help_and_version_parse_cleanly() {
+        let help = Cli::try_parse_from(["solen", "--help"]);
+        assert!(help.is_err());
+        if let Err(err) = help {
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+
+        let ver = Cli::try_parse_from(["solen", "--version"]);
+        assert!(ver.is_err());
+        if let Err(err) = ver {
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        }
+    }
+}

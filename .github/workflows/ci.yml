@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Format, Clippy, Layer Guard & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV (1.95.0)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Enforce Solen crate layer boundaries
+        run: python3 scripts/check-crate-layers.py
+
+      - name: Validate brand SVG and JSON config files
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          root = pathlib.Path(".")
+          svgs = sorted((root / "assets/brand").glob("*.svg"))
+          assert len(svgs) == 4, f"expected 4 brand svgs, got {len(svgs)}"
+          for svg in svgs:
+              ET.parse(svg)
+          json.loads((root / ".github/aster-automation.json").read_text(encoding="utf-8"))
+          print(f"OK: validated {len(svgs)} SVGs and .github/aster-automation.json")
+          PY
+
+      - name: Run Clippy with strict workspace lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --locked
+
+  contracts:
+    name: Repository Automation & Lint Floor Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate aster-automation config, clippy contract & workspace lint floor
+        uses: AsterCommunity/aster-automation@4d98c24422333f2d1044f3a2b7b5fc57d43b13d0 # v0.1.8
+        with:
+          mode: validate-config
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-path: .github/aster-automation.json
+
+  audit:
+    name: Dependency Policy (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check --hide-inclusion-graph

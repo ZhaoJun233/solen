@@ -1,0 +1,32 @@
+# Shared Clippy method/macro restrictions aligned with AsterForge and aster-automation.
+# Entries inside the managed block track the crates locked in Cargo.lock.
+
+disallowed-methods = [
+  # BEGIN aster-automation managed block (sync with scripts/clippy-contract.mjs; do not edit)
+  { path = "chrono::Utc::now", reason = "read time through aster_forge_db::clock::Clock (one handle over SystemClock in production, ManualClock in tests; now(&held) after a lock, now_unlocked(WaitBound) otherwise); a crate without aster_forge_db reads an injected aster_forge_utils::time::TimeSource (after its own lock where one applies)" },
+  { path = "chrono::Local::now", reason = "read time through aster_forge_db::clock::Clock (one handle over SystemClock in production, ManualClock in tests; now(&held) after a lock, now_unlocked(WaitBound) otherwise); a crate without aster_forge_db reads an injected aster_forge_utils::time::TimeSource (after its own lock where one applies)" },
+  { path = "std::time::SystemTime::now", reason = "read time through aster_forge_db::clock::Clock (one handle over SystemClock in production, ManualClock in tests; now(&held) after a lock, now_unlocked(WaitBound) otherwise); a crate without aster_forge_db reads an injected aster_forge_utils::time::TimeSource (after its own lock where one applies); for elapsed time use std::time::Instant" },
+  # END aster-automation managed block
+]
+
+disallowed-types = [
+  { path = "anyhow::Error", reason = "Solen library and runtime errors are typed thiserror enums; add a structured variant instead", allow-invalid = true },
+  { path = "eyre::Report", reason = "Solen library and runtime errors are typed thiserror enums; add a structured variant instead", allow-invalid = true },
+]
+
+disallowed-macros = [
+  { path = "tracing::trace", reason = "use aster_forge_logging::trace!", allow-invalid = true },
+  { path = "tracing::debug", reason = "use aster_forge_logging::debug!", allow-invalid = true },
+  { path = "tracing::info", reason = "use aster_forge_logging::info!", allow-invalid = true },
+  { path = "tracing::warn", reason = "use aster_forge_logging::warn!", allow-invalid = true },
+  { path = "tracing::error", reason = "use aster_forge_logging::error!", allow-invalid = true },
+  { path = "log::log", reason = "use aster_forge_logging level macros", allow-invalid = true },
+  { path = "log::trace", reason = "use aster_forge_logging::trace!", allow-invalid = true },
+  { path = "log::debug", reason = "use aster_forge_logging::debug!", allow-invalid = true },
+  { path = "log::info", reason = "use aster_forge_logging::info!", allow-invalid = true },
+  { path = "log::warn", reason = "use aster_forge_logging::warn!", allow-invalid = true },
+  { path = "log::error", reason = "use aster_forge_logging::error!", allow-invalid = true },
+]
+
+large-error-threshold = 160
+max-fn-params-bools = 0

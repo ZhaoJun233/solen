@@ -1,0 +1,37 @@
+[package]
+name = "solen_server"
+description = "Composition root and solend daemon binary wired to AsterForge runtime and Axum 0.8."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "solend"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aster_forge_logging.workspace = true
+aster_forge_metrics.workspace = true
+aster_forge_panic.workspace = true
+aster_forge_runtime.workspace = true
+aster_forge_utils.workspace = true
+axum.workspace = true
+clap.workspace = true
+solen_channels.workspace = true
+solen_control.workspace = true
+solen_core.workspace = true
+solen_engine.workspace = true
+solen_plugins.workspace = true
+solen_storage.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

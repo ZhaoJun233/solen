@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Solen icon (dark)">
+  <rect x="1" y="1" width="62" height="62" rx="12" fill="#0E1117" stroke="#262E3D" stroke-width="2" />
+  <!-- Upper bus pole -->
+  <path d="M16 12 H48 V20 H24 V32 H16 Z" fill="#60A5FA" />
+  <!-- Lower bus pole -->
+  <path d="M48 52 H16 V44 H40 V32 H48 Z" fill="#60A5FA" />
+  <!-- Energized copper armature core -->
+  <rect x="28" y="28" width="8" height="8" fill="#EA7A4E" />
+</svg>

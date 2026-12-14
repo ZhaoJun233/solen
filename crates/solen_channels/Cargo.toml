@@ -1,0 +1,15 @@
+[package]
+name = "solen_channels"
+description = "Multi-channel messaging adapters and readiness aggregation for Solen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solen_core.workspace = true

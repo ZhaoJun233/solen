@@ -1,0 +1,156 @@
+{
+  "$schema": "https://raw.githubusercontent.com/AsterCommunity/aster-automation/main/schema.json",
+  "version": 1,
+  "gate": {
+    "name": "PR Gate",
+    "commentMarker": "<!-- solen-ci-diagnostics -->",
+    "incidentMarkerPrefix": "solen-ci-incident",
+    "runningLabel": "CI: Running",
+    "passedLabel": "CI: Passed"
+  },
+  "readiness": {
+    "name": "PR Readiness",
+    "commentMarker": "<!-- solen-pr-readiness -->",
+    "requiredChecks": [],
+    "requireResolvedThreads": true,
+    "requireApproval": false,
+    "highRiskLabel": "Risk: High"
+  },
+  "labels": {
+    "definitions": {
+      "Risk: High": {
+        "color": "B60205",
+        "description": "Changes a high-risk security, persistence, migration, or workflow boundary"
+      },
+      "CI: Failure": {
+        "color": "D73A4A",
+        "description": "Tracks a reproducible default-branch CI failure"
+      },
+      "CI: Running": {
+        "color": "FBCA04",
+        "description": "Required CI workflows are still running for the PR head"
+      },
+      "CI: Passed": {
+        "color": "0E8A16",
+        "description": "All required CI workflows passed for the PR head"
+      },
+      "CI: Infrastructure": {
+        "color": "5319E7",
+        "description": "CI failure appears to originate from runner or external infrastructure"
+      },
+      "CI: Flaky": {
+        "color": "D4C5F9",
+        "description": "Recurring CI failure fingerprint"
+      }
+    },
+    "applicability": {
+      "CI: Failure": ["issue"],
+      "CI: Infrastructure": ["issue"],
+      "CI: Flaky": ["issue"],
+      "CI: Running": ["pull_request"],
+      "CI: Passed": ["pull_request"]
+    },
+    "rules": [
+      {
+        "label": "Rust",
+        "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml"]
+      },
+      {
+        "label": "Frontend",
+        "paths": ["frontend/**"]
+      },
+      {
+        "label": "Documentation",
+        "paths": ["docs/**", "README.md", "README.zh.md", "AGENTS.md"]
+      },
+      {
+        "label": "Dependencies",
+        "paths": ["**/Cargo.toml", "Cargo.lock", "deny.toml"]
+      },
+      {
+        "label": "Scope: Core",
+        "paths": ["crates/solen_core/**"]
+      },
+      {
+        "label": "Scope: Storage",
+        "paths": ["crates/solen_storage/**"]
+      },
+      {
+        "label": "Scope: Channels",
+        "paths": ["crates/solen_channels/**"]
+      },
+      {
+        "label": "Scope: Plugins",
+        "paths": ["crates/solen_plugins/**"]
+      },
+      {
+        "label": "Scope: Engine",
+        "paths": ["crates/solen_engine/**"]
+      },
+      {
+        "label": "Scope: Control",
+        "paths": ["crates/solen_control/**"]
+      },
+      {
+        "label": "Scope: Server & CLI",
+        "paths": ["crates/solen_server/**", "crates/solen_cli/**"]
+      },
+      {
+        "label": "Risk: High",
+        "paths": [
+          "crates/solen_storage/**",
+          "crates/solen_control/**",
+          "deny.toml",
+          "clippy.toml",
+          ".github/workflows/**"
+        ]
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "name": "CI",
+      "paths": [
+        "crates/**",
+        "assets/**",
+        "scripts/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "clippy.toml",
+        "deny.toml",
+        ".github/aster-automation.json",
+        ".github/workflows/ci.yml"
+      ]
+    }
+  ],
+  "incidents": {
+    "failureLabel": "CI: Failure",
+    "infrastructureLabel": "CI: Infrastructure",
+    "recoverySuccesses": 2,
+    "flakyLabel": "CI: Flaky",
+    "flakyOccurrences": 3
+  },
+  "diagnosticHints": [
+    {
+      "pattern": "format|clippy|lint|disallowed",
+      "message": "Format or Clippy gate failed. Run `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` locally."
+    },
+    {
+      "pattern": "layer violations|check-crate-layers",
+      "message": "Workspace layer boundary check failed. Run `python3 scripts/check-crate-layers.py` and keep dependencies strictly L0 -> L3."
+    },
+    {
+      "pattern": "cargo deny|advisory|license|RUSTSEC",
+      "message": "Dependency audit failed. Review `deny.toml` and `Cargo.lock`."
+    }
+  ],
+  "clippyContract": {
+    "path": "clippy.toml"
+  },
+  "messageClassificationGuard": {
+    "paths": ["crates/**/src/**/*.rs"]
+  },
+  "testOnlyFeatureGuard": {},
+  "workspaceLintFloor": {}
+}

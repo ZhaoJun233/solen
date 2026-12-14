@@ -1,0 +1,22 @@
+[package]
+name = "solen_cli"
+description = "Command-line administration and offline legacy migration tool (solen)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "solen"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+solen_core.workspace = true
+solen_storage.workspace = true
+thiserror.workspace = true

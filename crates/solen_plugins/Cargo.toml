@@ -1,0 +1,15 @@
+[package]
+name = "solen_plugins"
+description = "Dual-track CLR-free plugin host contracts (Process Protocol v2, MCP, and Rust-native features)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solen_core.workspace = true

@@ -1,0 +1,93 @@
+//! Integration test verifying real `solend` startup via `AsterRuntime`, live TCP `/healthz`,
+//! `/readyz`, `/metrics`, and deterministic graceful shutdown.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aster_forge_utils::time::SystemClock;
+use solen_core::config::{EnvOverrides, PortPolicy, SolenConfig};
+use solen_server::prepare_server;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to bound solend listener");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write HTTP request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read HTTP response");
+    String::from_utf8(response).expect("utf-8 HTTP response")
+}
+
+#[tokio::test]
+async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
+    let env = EnvOverrides {
+        bind_host: Some("127.0.0.1".to_owned()),
+        port: Some("0".to_owned()),
+        ..EnvOverrides::default()
+    };
+    let config =
+        SolenConfig::load(None, &env, PortPolicy::AllowEphemeral).expect("ephemeral config");
+    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend");
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_token();
+
+    let server_task = tokio::spawn(async move { server.run().await });
+
+    let health = http_get(addr, "/healthz").await;
+    assert!(
+        health.starts_with("HTTP/1.1 200 OK"),
+        "unexpected health response: {health}"
+    );
+    assert!(
+        health
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    let (_, body) = health.split_once("\r\n\r\n").expect("HTTP body separator");
+    let json: serde_json::Value = serde_json::from_str(body).expect("healthz JSON");
+    assert_eq!(
+        json.get("status").and_then(serde_json::Value::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        json.get("service").and_then(serde_json::Value::as_str),
+        Some("solend")
+    );
+
+    let ready = http_get(addr, "/readyz").await;
+    assert!(
+        ready.starts_with("HTTP/1.1 200 OK"),
+        "unexpected ready response: {ready}"
+    );
+
+    let metrics = http_get(addr, "/metrics").await;
+    assert!(
+        metrics.starts_with("HTTP/1.1 200 OK"),
+        "unexpected metrics response: {metrics}"
+    );
+
+    let missing = http_get(addr, "/web/assets/does-not-exist.js").await;
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found"),
+        "missing web asset must return 404, got: {missing}"
+    );
+
+    shutdown.cancel();
+    let finished = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("solend should shut down cleanly within 5s")
+        .expect("server task join");
+    assert!(
+        finished.is_ok(),
+        "graceful shutdown returned error: {finished:?}"
+    );
+}
