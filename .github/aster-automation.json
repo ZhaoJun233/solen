@@ -124,6 +124,24 @@
       ]
     }
   ],
+  "linkedIssues": {
+    "priorityPrefix": "Priority: ",
+    "statusPrefix": "Status: ",
+    "waitLabel": "Wait For PR",
+    "readyLabel": "Status: Ready",
+    "inProgressLabel": "Status: In Progress",
+    "mergedLabel": "Merged",
+    "mergedPullLabelsToRemove": [
+      "Status: In Progress",
+      "Status: Needs Decision"
+    ],
+    "trackingPattern": "^Tracking-Issue:\\s*#(\\d+)\\s*$"
+  },
+  "dashboard": {
+    "marker": "<!-- solen-milestone-dashboard -->",
+    "title": "Release readiness dashboard",
+    "milestones": []
+  },
   "incidents": {
     "failureLabel": "CI: Failure",
     "infrastructureLabel": "CI: Infrastructure",
