@@ -75,13 +75,45 @@ def main() -> int:
                     f"{dep_name} (L{LAYERS.get(dep_name, -1)})"
                 )
 
+        # Ensure every library/binary crate root enforces non-test panic-prevention lints.
+        for target in pkg.get("targets", []):
+            kinds = set(target.get("kind", []))
+            if not (kinds & {"lib", "bin"}):
+                continue
+            src_path = target.get("src_path")
+            if not src_path:
+                continue
+            try:
+                with open(src_path, "r", encoding="utf-8") as fh:
+                    source = fh.read()
+            except OSError as exc:
+                violations.append(f"unable to read crate root {src_path}: {exc}")
+                continue
+            required_tokens = (
+                "cfg_attr",
+                "not(test)",
+                "clippy::unwrap_used",
+                "clippy::expect_used",
+                "clippy::panic",
+                "clippy::unreachable",
+                "clippy::unimplemented",
+                "clippy::todo",
+            )
+            missing = [tok for tok in required_tokens if tok not in source]
+            if missing:
+                violations.append(
+                    f"crate root {pkg_name} ({src_path}) missing non-test panic deny attributes: {', '.join(missing)}"
+                )
+
     if violations:
-        sys.stderr.write("Solen crate layer violations detected:\n")
+        sys.stderr.write("Solen crate layer/lint-guard violations detected:\n")
         for item in violations:
             sys.stderr.write(f"  - {item}\n")
         return 1
 
-    print(f"OK: {len(workspace_packages)} workspace crates conform to Solen L0->L3 layer rules.")
+    print(
+        f"OK: {len(workspace_packages)} workspace crates conform to Solen L0->L3 layer and panic-deny rules."
+    )
     return 0
 
 

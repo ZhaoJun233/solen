@@ -2,7 +2,7 @@
 
 > **文档状态**：**已拍板定稿（v1.0）**（主人已就全部 5 项核心决策正式签批，event `e1367`）  
 > **定稿日期**：`2026-12-14`  
-> **配套品牌资产**：[BRAND-AND-ICON-PROPOSAL.md](file:///E:/bot/agent-docs/plans/rust-migration-20261214/BRAND-AND-ICON-PROPOSAL.md) · 新仓品牌规范 `E:/bot/repos/solen/docs/brand/BRAND-GUIDE.md`  
+> **配套品牌资产**：[BRAND-GUIDE.md](../brand/BRAND-GUIDE.md) · [RFC 0001](../rfcs/0001-solen-rust-architecture-baseline.md)  
 > **适用范围**：从既有 C# / .NET 10 仓（`bot-agent`）向全新独立个人 Rust 仓库 **Solen（`ZhaoJun233/solen`）** 的全生命周期演进、契约对等验收与生产切换。
 
 ---
@@ -12,7 +12,7 @@
 | 决策维度 | 正式锁定结论 | 工程约束 |
 | :--- | :--- | :--- |
 | **1. 产品名称与品牌** | **Solen（枢联）** | 独立个人项目，归属 `ZhaoJun233`，**绝不使用 `Aster*` 团队命名或星辰视觉**。服务端 `solend`、CLI `solen`、远端执行节点 `solen-node`、环境变量 `SOLEN_*`、唯一活动库 `solen.db`；主色钴蓝 `#1D4ED8/#60A5FA` + 赤铜 `#C2572C/#EA7A4E` 电磁继电器几何标。 |
-| **2. 仓库路径与可见性** | 本地 `E:/bot/repos/solen`<br>远端 **`ZhaoJun233/solen`（Private）** | 个人私有仓起步（Phase 0–3 封闭演进），严禁创建在 `AsterCommunity` 组织下；严禁修改既有旧主仓与插件仓。 |
+| **2. 仓库归属与可见性** | 个人私有仓 **`ZhaoJun233/solen`（Private）** | 个人私有仓起步（Phase 0–3 封闭演进），严禁创建在 `AsterCommunity` 组织下；严禁修改既有旧主仓与插件仓。 |
 | **3. 插件生态兼容** | **双轨去 CLR 方案** | 100% 线协议兼容现有 `ApiVersion: 2` Python Worker（stdio NDJSON JSON-RPC 2.0）并泛化为语言无关进程外协议 v2（支持 Python / Rust 插件）+ 完整保留 Streamable HTTP MCP 客户端 + 原 13 项官方 `.NET` 插件功能（5,299 LOC）Rust 原生化为可选 feature crate；彻底告别 `.NET CLR`。 |
 | **4. Web 控制台策略** | **复用现行 `src/web`（Vue 3 + TS）+ `rust-embed` 单二进制内嵌 + Solen 换肤** | Phase 0 预留前端目录与 `rust-embed` 边界；Phase 4 正式迁入现行 82k LOC 控制台并替换 Solen 品牌标识、图标与色板 Token，缺失 `/web/assets/*` 严格 `404 no-store`。 |
 | **5. 旧数据迁移** | **离线只读全量迁移 CLI `migrate-from-botagent`** | 只读导入旧 `botagent.db`（Schema `v20` / 40 表）与 `.env`，输出新 `solen.db` + `config.toml` 及完整性校验报告；**绝不原地修改旧库**。Phase 0 固化 CLI 命令与参数契约，Phase 5 完成全量字段迁移与合成演练。 |
@@ -27,7 +27,7 @@
 - **Web 控制台（`src/web`）**：`348` 文件 / `82,681 LOC`（Vue `3.5.46` + TS `6.0.3` + Vite `8.3.8`，3 组 9 项导航，仅 ZBA v1，内存态 Bearer 令牌，`origin === "null"` 沙箱插件 iframe）。
 - **持久化与接口面**：SQLite WAL（`PRAGMA user_version = 20`，`40` 张物理表）；ZBA v1 冻结路由 `130` 条 + 非 ZBA 探针/回调 `8` 条。
 - **测试与契约基线**：`422` 个 `.cs` 测试文件 / `105,030 LOC`（41+ Probe/Eval 工程 + `IntegrationHarness` **100 个独立合成场景 / 102 项注册，`s1`–`s179`** + 11 套合成 Mock 服务）。
-- **生产硬件目标**：`aws-bot` `1 vCPU / ~913 MiB RAM`；Rust 单二进制常驻目标 **`< 50 MiB` RSS**（对比现行 .NET 10 `~150–220 MiB`）。
+- **生产硬件目标**：`1 vCPU / ~1 GiB RAM` Linux 低内存自托管主机；Rust 单二进制常驻目标 **`< 50 MiB` RSS**（对比现行 .NET 10 `~150–220 MiB`）。
 
 ### 1.2 旧插件仓（`bot-agent-plugins`）
 - **13 枚官方功能插件**：`37` `.cs` / `5,299 LOC`（`websearch`、`documents`、`stickers`、`voice`、`token-quota`、`profiles`、`music`、`digest`、`personal-todo`、`knowledge`、`scheduler`、`poke`、`vibes`），将在 Phase 2 逐项 Rust 原生化。
@@ -55,7 +55,7 @@
 - **`AsterForge` 固定版本**：Phase 0 锁定不可变 40 位 `git rev` `147993f91eae56e8957cacf2e171deedb2cef68f`（Edition 2024 / MSRV `1.95.0`），待 `0.1.0-beta.1` 发布至 crates.io 后统一切换精确版本号；
 - **Phase 0 首批接通 Crate**：`aster_forge_runtime`、`aster_forge_logging`、`aster_forge_panic`、`aster_forge_observability`（`axum`）、`aster_forge_metrics`（`backend-prometheus`）、`aster_forge_utils`、`aster_forge_config`、`aster_forge_http`（按阶段启用）；
 - **Phase 1–2 按需扩展**：`aster_forge_db` + `aster_forge_db_migration`（`sqlite` 单后端）、`aster_forge_crypto`、`aster_forge_validation`、`aster_forge_api`、`aster_forge_process`、`aster_forge_tasks`、`aster_forge_cache`（`memory`）、`aster_forge_audit`、`aster_forge_middleware`（`axum`），以及 2 处底层存储边界的 `aster-fs = "=0.1.0"`；
-- **明确永久排除**：`aster_forge_webdav`、`aster_forge_xml`、`aster_forge_mail`、`aster_forge_redis`、`aster_forge_events`、`aster_forge_cloud_files/*`、`aster_forge_auth`、`aster_forge_external_auth`、`aster_forge_storage_core`、`aster_forge_file_classification`。
+- **明确不直接依赖**：`aster_forge_webdav`、`aster_forge_xml`、`aster_forge_mail`、`aster_forge_redis`、`aster_forge_events`（注：仅可能由 `aster_forge_config` 在无 Redis feature 下传递引入，Solen 不直接依赖亦不启用跨进程事件总线）、`aster_forge_cloud_files/*`、`aster_forge_auth`、`aster_forge_external_auth`、`aster_forge_storage_core`、`aster_forge_file_classification`。
 
 ---
 
@@ -63,7 +63,7 @@
 
 ### Phase 0：建仓、品牌定稿与可编译 CI 基线（当前阶段）
 - **交付物**：
-  1. 个人私有仓 `ZhaoJun233/solen`（本地 `E:/bot/repos/solen`）初始化；
+  1. 个人私有仓 `ZhaoJun233/solen` 初始化；
   2. Solen 矢量品牌资产（`assets/brand/solen-*.svg` + `docs/brand/BRAND-GUIDE.md`）与 `docs/rfcs/0001-solen-rust-architecture-baseline.md`；
   3. 完整治理文件：`rust-toolchain.toml`（`1.95.0`）、`clippy.toml`、`deny.toml`、`AGENTS.md`、`config.example.toml`、`LICENSE-MIT`、`LICENSE-APACHE`、`.github/aster-automation.json`、`.github/workflows/ci.yml`（全 SHA pin + 最小权限）；
   4. 8 个 Workspace Crate 骨架 + `solend` 真实启动（`AsterForge` runtime / logging / panic / Axum `/healthz` + 优雅停机信号与集成测试）+ `solen` CLI（`--version`、`--help`、`config check`、`migrate-from-botagent` 契约子命令与单测）+ `scripts/check-crate-layers.py`；
@@ -87,13 +87,13 @@
 - **验收门禁**：`npm run typecheck` + Vitest 单元测试 + Playwright Chromium E2E 全绿；OpenAPI 与路由表 0 漂移；沙箱插件 `origin === "null"` iframe 通信正常。
 
 ### Phase 5：100 场景契约对等验收、旧库迁移工具与生产切换（预计 1–2 周）
-- **交付物**：跨语言黑盒契约回归套件覆盖原 `IntegrationHarness` 100 个合成场景；正式交付 `solen migrate-from-botagent --source-db <path> --source-env <path> --output-dir <dir>`（严格只读旧库 + 字段/计数核验报告）；产出 `linux-x64` 低内存 Docker 镜像与双回滚部署脚本，完成 `aws-bot` 影子验证与原子切换。
-- **验收门禁**：100 场景契约对等清单 100% 闭环；合成 `botagent.db` v20 全量迁移零丢失、零凭据泄露；`aws-bot` 实测常驻 RSS `< 50 MiB`、`qqchat-napcat` 零重启、双回滚验证通过。
+- **交付物**：跨语言黑盒契约回归套件覆盖原 `IntegrationHarness` 100 个合成场景；正式交付 `solen migrate-from-botagent --source-db <path> --source-env <path> --output-dir <dir>`（严格只读旧库 + 字段/计数核验报告）；产出 `linux-x64` 低内存 Docker 镜像与双回滚部署脚本，完成低内存生产主机影子验证与原子切换。
+- **验收门禁**：100 场景契约对等清单 100% 闭环；合成 `botagent.db` v20 全量迁移零丢失、零凭据泄露；生产主机实测常驻 RSS `< 50 MiB`、NapCat 协议端容器零重启、双回滚验证通过。
 
 ---
 
 ## 4. 新旧仓库并行与生产切换规则
 
-1. **Phase 0–4 并行期**：旧 C# 主仓（`bot-agent` `v0.1.0`）与 `aws-bot` 线上容器照常稳定运行，常规线上缺陷与安全修复仍在旧仓闭环；`ZhaoJun233/solen` 私有仓完全独立演进，零互相污染。
+1. **Phase 0–4 并行期**：旧 C# 主仓（`bot-agent` `v0.1.0`）与既有线上容器照常稳定运行，常规线上缺陷与安全修复仍在旧仓闭环；`ZhaoJun233/solen` 私有仓完全独立演进，零互相污染。
 2. **数据只读单向迁移**：迁移 CLI 始终以 SQLite `mode=ro` 打开旧 `botagent.db`，写入全新 `solen.db`，原库与旧容器镜像完整保留作为回滚点。
 3. **开源切换时机**：待 Phase 4–5 全量契约验收与脱敏自审全部闭环后，再由主人决定是否将 `ZhaoJun233/solen` 切换为公开仓库，并对旧 `ZhaoJun233/bot-agent` 挂维护公告。

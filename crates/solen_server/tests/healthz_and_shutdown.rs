@@ -1,6 +1,8 @@
-//! Integration test verifying real `solend` startup via `AsterRuntime`, live TCP `/healthz`,
-//! `/readyz`, `/metrics`, and deterministic graceful shutdown.
+//! Integration tests verifying real `solend` startup via `AsterRuntime` on both IPv4 and IPv6
+//! loopback addresses, live TCP `/healthz`, `/readyz`, `/metrics`, `/web/assets/*` 404, and
+//! deterministic graceful shutdown.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use solen_server::prepare_server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+async fn http_get(addr: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect to bound solend listener");
@@ -34,9 +36,9 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
         port: Some("0".to_owned()),
         ..EnvOverrides::default()
     };
-    let config =
-        SolenConfig::load(None, &env, PortPolicy::AllowEphemeral).expect("ephemeral config");
-    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend");
+    let config = SolenConfig::load_from_str(None, &env, PortPolicy::AllowEphemeral)
+        .expect("ephemeral ipv4 config");
+    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv4");
     let addr = server.local_addr();
     let shutdown = server.shutdown_token();
 
@@ -89,5 +91,38 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
     assert!(
         finished.is_ok(),
         "graceful shutdown returned error: {finished:?}"
+    );
+}
+
+#[tokio::test]
+async fn solend_binds_ipv6_loopback_and_shuts_down_gracefully() {
+    let env = EnvOverrides {
+        bind_host: Some("::1".to_owned()),
+        port: Some("0".to_owned()),
+        ..EnvOverrides::default()
+    };
+    let config = SolenConfig::load_from_str(None, &env, PortPolicy::AllowEphemeral)
+        .expect("ephemeral ipv6 config");
+    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv6");
+    let addr = server.local_addr();
+    assert!(addr.is_ipv6(), "expected IPv6 bound address, got {addr}");
+    let shutdown = server.shutdown_token();
+
+    let server_task = tokio::spawn(async move { server.run().await });
+
+    let health = http_get(addr, "/healthz").await;
+    assert!(
+        health.starts_with("HTTP/1.1 200 OK"),
+        "unexpected IPv6 health response: {health}"
+    );
+
+    shutdown.cancel();
+    let finished = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("IPv6 solend should shut down cleanly within 5s")
+        .expect("IPv6 server task join");
+    assert!(
+        finished.is_ok(),
+        "IPv6 graceful shutdown returned error: {finished:?}"
     );
 }

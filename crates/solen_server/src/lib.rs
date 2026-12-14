@@ -34,11 +34,11 @@ use aster_forge_runtime::{
 use aster_forge_utils::time::{SystemClock, TimeSource};
 use solen_channels::ChannelRegistry;
 use solen_control::{ControlPlaneState, ReadinessState, build_router};
-use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig};
+use solen_core::config::{ConfigError, PortPolicy, SolenConfig};
 use solen_core::ports::ReadinessProbe;
 use solen_engine::EngineRuntime;
 use solen_plugins::PluginHostState;
-use solen_storage::StorageLayout;
+use solen_storage::{StorageLayout, env_overrides_from_process, load_config_file};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -135,9 +135,7 @@ pub fn prepare_server(
         .build()
         .map_err(|err| ServerError::Metrics(err.to_string()))?;
 
-    let address: SocketAddr = format!("{}:{}", config.server.bind_host, config.server.port)
-        .parse()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let address = config.server.socket_addr()?;
 
     let std_listener = std::net::TcpListener::bind(address)?;
     std_listener.set_nonblocking(true)?;
@@ -194,11 +192,15 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         env!("CARGO_PKG_REPOSITORY"),
     ));
 
-    let env = EnvOverrides::from_process_env();
-    let config = SolenConfig::load(config_path, &env, PortPolicy::RequireExplicitPort)?;
+    let env = env_overrides_from_process();
+    let config = load_config_file(config_path, &env, PortPolicy::RequireExplicitPort)?;
 
+    let mut startup_notes = StartupNotes::without_config_file();
+    if let Some(path) = config_path {
+        startup_notes.info(format!("loaded configuration file: {}", path.display()));
+    }
     let _logging_guard = Logging::from_config(&config.logging)
-        .init(StartupNotes::without_config_file())
+        .init(startup_notes)
         .map_err(|err| ServerError::Logging(err.to_string()))?;
 
     let server = prepare_server(&config, Arc::new(SystemClock))?;

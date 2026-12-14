@@ -17,7 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use solen_core::config::StorageConfig;
+use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig, StorageConfig};
 use solen_core::migration::{LegacyMigrationSpec, MigrationSpecError};
 use solen_core::ports::{ReadinessProbe, StoragePort};
 use thiserror::Error;
@@ -90,6 +90,41 @@ pub enum MigrationPreflightError {
         /// Missing env file path.
         path: PathBuf,
     },
+}
+
+/// Captures supported `SOLEN_*` overrides from the current process environment (Layer 1 IO).
+#[must_use]
+pub fn env_overrides_from_process() -> EnvOverrides {
+    EnvOverrides {
+        bind_host: std::env::var("SOLEN_BIND_HOST").ok(),
+        port: std::env::var("SOLEN_PORT").ok(),
+        data_dir: std::env::var("SOLEN_DATA_DIR").ok(),
+        log_level: std::env::var("SOLEN_LOG_LEVEL").ok(),
+    }
+}
+
+/// Loads [`SolenConfig`] from an optional TOML file on disk, applies `SOLEN_*` overrides, and
+/// validates all invariants.
+///
+/// # Errors
+/// Returns [`ConfigError`] on file read, TOML parse, env override, or validation failure.
+pub fn load_config_file(
+    path: Option<&Path>,
+    env: &EnvOverrides,
+    port_policy: PortPolicy,
+) -> Result<SolenConfig, ConfigError> {
+    let raw = match path {
+        Some(file_path) => {
+            let content =
+                std::fs::read_to_string(file_path).map_err(|source| ConfigError::ReadFile {
+                    path: file_path.to_path_buf(),
+                    source,
+                })?;
+            Some(content)
+        }
+        None => None,
+    };
+    SolenConfig::load_from_str(raw.as_deref(), env, port_policy)
 }
 
 /// Read-only preflight check for `solen migrate-from-botagent`.

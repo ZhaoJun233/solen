@@ -17,11 +17,11 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use solen_cli::Cli;
-use solen_core::config::EnvOverrides;
+use solen_storage::env_overrides_from_process;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let env = EnvOverrides::from_process_env();
+    let env = env_overrides_from_process();
     let mut stdout = io::stdout().lock();
     match solen_cli::execute(cli, &env, &mut stdout) {
         Ok(()) => ExitCode::SUCCESS,

@@ -38,4 +38,4 @@ Solen（枢联）是独立个人维护的多通道 Agent 常驻服务与受控�
 
 ## 4. 编译期安全地板
 
-工作区根 `Cargo.toml` 强制开启 `unsafe_code = "deny"` 与 `aster-automation` / `AsterForge` 统一 clippy 规则（`unwrap_used`、`expect_used`、`panic`、`indexing_slicing`、`string_slice`、`arithmetic_side_effects`、`exit`、`print_stdout`、`print_stderr`、`allow_attributes` 等全部在非测试代码 deny），并配合 `clippy.toml` 禁止绕过 Forge 时钟与事务原语。
+工作区根 `Cargo.toml`（`[workspace.lints]`）强制开启 `unsafe_code = "deny"` 与 `aster-automation` / `AsterForge` 统一 clippy 地板（`indexing_slicing`、`string_slice`、`arithmetic_side_effects`、`exit`、`print_stdout`、`print_stderr`、`dbg_macro`、`allow_attributes`、`allow_attributes_without_reason` 等全部 deny，由 `aster-automation` `validate-repository` 自动核验）；各 crate 入口文件（`src/lib.rs`、`src/main.rs`）统一通过 `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::unimplemented, clippy::todo))]` 禁止生产代码 panic，并由 `scripts/check-crate-layers.py` 自动守卫；同时配合 `clippy.toml` 禁止绕过 Forge 时钟与事务原语。

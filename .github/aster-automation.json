@@ -110,18 +110,7 @@
   "workflows": [
     {
       "name": "CI",
-      "paths": [
-        "crates/**",
-        "assets/**",
-        "scripts/**",
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "clippy.toml",
-        "deny.toml",
-        ".github/aster-automation.json",
-        ".github/workflows/ci.yml"
-      ]
+      "paths": ["**"]
     }
   ],
   "linkedIssues": {

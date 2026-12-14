@@ -1,7 +1,10 @@
-//! Typed configuration schema, file loading, environment overrides, and Fail-Closed validation.
+//! Typed configuration schema, pure TOML parsing, environment overrides, and Fail-Closed validation.
+//!
+//! Layer 0 purity: performs zero filesystem or process-environment IO directly; callers in
+//! Layer 1/3 load raw file text and [`EnvOverrides`] and pass them in.
 
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use aster_forge_config::{ConfigCoreError, ConfigSettingProblem, ValidatableConfig};
 use aster_forge_logging::{LevelFilter, LoggingConfig};
@@ -42,7 +45,7 @@ pub struct SolenConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Bind IP address (defaults to loopback `127.0.0.1`).
+    /// Bind IP address (defaults to loopback `127.0.0.1`; IPv4 and IPv6 supported).
     pub bind_host: String,
     /// TCP listen port.
     pub port: u16,
@@ -54,6 +57,21 @@ impl Default for ServerConfig {
             bind_host: DEFAULT_BIND_HOST.to_owned(),
             port: DEFAULT_PORT,
         }
+    }
+}
+
+impl ServerConfig {
+    /// Resolves `(bind_host, port)` into a canonical [`SocketAddr`] for both IPv4 and IPv6.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidBindHost`] if `bind_host` is not a valid IP address.
+    pub fn socket_addr(&self) -> Result<SocketAddr, ConfigError> {
+        let ip = self.bind_host.parse::<IpAddr>().map_err(|_parse_err| {
+            ConfigError::InvalidBindHost {
+                host: self.bind_host.clone(),
+            }
+        })?;
+        Ok(SocketAddr::new(ip, self.port))
     }
 }
 
@@ -81,7 +99,7 @@ impl StorageConfig {
     }
 }
 
-/// Environment overrides parsed from `SOLEN_*` variables.
+/// Environment overrides captured from `SOLEN_*` variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvOverrides {
     /// Optional `SOLEN_BIND_HOST` override.
@@ -92,19 +110,6 @@ pub struct EnvOverrides {
     pub data_dir: Option<String>,
     /// Optional `SOLEN_LOG_LEVEL` override.
     pub log_level: Option<String>,
-}
-
-impl EnvOverrides {
-    /// Captures supported `SOLEN_*` overrides from the current process environment.
-    #[must_use]
-    pub fn from_process_env() -> Self {
-        Self {
-            bind_host: std::env::var("SOLEN_BIND_HOST").ok(),
-            port: std::env::var("SOLEN_PORT").ok(),
-            data_dir: std::env::var("SOLEN_DATA_DIR").ok(),
-            log_level: std::env::var("SOLEN_LOG_LEVEL").ok(),
-        }
-    }
 }
 
 /// Errors produced when loading or validating [`SolenConfig`].
@@ -186,25 +191,18 @@ impl SolenConfig {
         Ok(toml::from_str(raw)?)
     }
 
-    /// Loads configuration from disk (or uses defaults when `path` is `None`), applies
-    /// `SOLEN_*` overrides, and runs strict validation.
+    /// Parses optional raw TOML content (or defaults when `None`), applies `SOLEN_*` overrides,
+    /// and validates all invariants without touching the filesystem.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] on IO, parse, env override, or validation failure.
-    pub fn load(
-        path: Option<&Path>,
+    /// Returns [`ConfigError`] on parse, override, or validation failure.
+    pub fn load_from_str(
+        raw_toml: Option<&str>,
         env: &EnvOverrides,
         port_policy: PortPolicy,
     ) -> Result<Self, ConfigError> {
-        let mut config = match path {
-            Some(file_path) => {
-                let raw =
-                    std::fs::read_to_string(file_path).map_err(|source| ConfigError::ReadFile {
-                        path: file_path.to_path_buf(),
-                        source,
-                    })?;
-                Self::from_toml_str(&raw)?
-            }
+        let mut config = match raw_toml {
+            Some(raw) => Self::from_toml_str(raw)?,
             None => Self::default(),
         };
         config.apply_env(env)?;
@@ -264,11 +262,7 @@ impl SolenConfig {
     /// # Errors
     /// Returns [`ConfigError`] when any invariant fails.
     pub fn validate_with_policy(&self, port_policy: PortPolicy) -> Result<(), ConfigError> {
-        if self.server.bind_host.parse::<IpAddr>().is_err() {
-            return Err(ConfigError::InvalidBindHost {
-                host: self.server.bind_host.clone(),
-            });
-        }
+        let _addr = self.server.socket_addr()?;
         if port_policy == PortPolicy::RequireExplicitPort && self.server.port == 0 {
             return Err(ConfigError::ZeroPortNotAllowed);
         }
@@ -294,7 +288,7 @@ fn parse_log_level(raw: &str) -> Option<LevelFilter> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, EnvOverrides, PortPolicy, SolenConfig};
+    use super::{ConfigError, EnvOverrides, PortPolicy, ServerConfig, SolenConfig};
     use aster_forge_config::ValidatableConfig;
     use aster_forge_logging::LevelFilter;
     use std::path::PathBuf;
@@ -305,10 +299,28 @@ mod tests {
         assert_eq!(cfg.server.bind_host, "127.0.0.1");
         assert_eq!(cfg.server.port, 18_245);
         assert_eq!(
+            cfg.server
+                .socket_addr()
+                .expect("ipv4 socket addr")
+                .to_string(),
+            "127.0.0.1:18245"
+        );
+        assert_eq!(
             cfg.storage.database_path(),
             PathBuf::from("./data/solen.db")
         );
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn socket_addr_handles_ipv6_canonically() {
+        let server = ServerConfig {
+            bind_host: "::1".to_owned(),
+            port: 19_456,
+        };
+        let addr = server.socket_addr().expect("ipv6 socket addr");
+        assert!(addr.is_ipv6());
+        assert_eq!(addr.to_string(), "[::1]:19456");
     }
 
     #[test]
@@ -325,11 +337,15 @@ mod tests {
             data_dir: Some("/tmp/solen-test".to_owned()),
             log_level: Some("debug".to_owned()),
         };
-        let cfg = SolenConfig::load(None, &env, PortPolicy::RequireExplicitPort);
+        let cfg = SolenConfig::load_from_str(None, &env, PortPolicy::RequireExplicitPort);
         assert!(cfg.is_ok());
         if let Ok(loaded) = cfg {
             assert_eq!(loaded.server.bind_host, "::1");
             assert_eq!(loaded.server.port, 19_000);
+            assert_eq!(
+                loaded.server.socket_addr().expect("ipv6 addr").to_string(),
+                "[::1]:19000"
+            );
             assert_eq!(loaded.logging.level, LevelFilter::Debug);
         }
 
@@ -338,7 +354,7 @@ mod tests {
             ..EnvOverrides::default()
         };
         assert!(matches!(
-            SolenConfig::load(None, &bad_env, PortPolicy::RequireExplicitPort),
+            SolenConfig::load_from_str(None, &bad_env, PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidEnv {
                 name: "SOLEN_PORT",
                 ..
@@ -353,9 +369,9 @@ mod tests {
             ..EnvOverrides::default()
         };
         assert!(matches!(
-            SolenConfig::load(None, &env, PortPolicy::RequireExplicitPort),
+            SolenConfig::load_from_str(None, &env, PortPolicy::RequireExplicitPort),
             Err(ConfigError::ZeroPortNotAllowed)
         ));
-        assert!(SolenConfig::load(None, &env, PortPolicy::AllowEphemeral).is_ok());
+        assert!(SolenConfig::load_from_str(None, &env, PortPolicy::AllowEphemeral).is_ok());
     }
 }

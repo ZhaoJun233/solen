@@ -19,8 +19,8 @@
 
 1. **Toolchain & Edition**: Rust Edition `2024`, MSRV `1.95.0` (`rust-toolchain.toml`), Workspace `resolver = "3"`.
 2. **Zero `unsafe` & Zero Production Panic**:
-   - Workspace root enforces `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `indexing_slicing = "deny"`, `string_slice = "deny"`, `arithmetic_side_effects = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `dbg_macro = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`.
-   - Test modules may opt out at module scope with explicit `#[expect(..., reason = "test code")]`.
+   - Workspace root `Cargo.toml` (`[workspace.lints]`) enforces `unsafe_code = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, `indexing_slicing = "deny"`, `string_slice = "deny"`, `arithmetic_side_effects = "deny"`, `exit = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `dbg_macro = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"` (verified by `aster-automation` `workspaceLintFloor`).
+   - Every crate root (`src/lib.rs` and `src/main.rs`) additionally enforces `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::unimplemented, clippy::todo))]` (automatically verified by `scripts/check-crate-layers.py` so new crates cannot omit it).
 3. **Time & Logging Hygiene**:
    - Never call `SystemTime::now()` or `chrono::Utc::now()` directly in business code; inject `aster_forge_utils::time::TimeSource` (or `aster_forge_db::clock::Clock`).
    - All server/library logs go through `aster_forge_logging::{info!, warn!, error!, debug!, trace!}`.

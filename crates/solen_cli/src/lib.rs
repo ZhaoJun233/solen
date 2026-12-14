@@ -17,9 +17,11 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig};
+use solen_core::config::{ConfigError, EnvOverrides, PortPolicy};
 use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
-use solen_storage::{MigrationPreflightError, StorageLayout, preflight_legacy_migration};
+use solen_storage::{
+    MigrationPreflightError, StorageLayout, load_config_file, preflight_legacy_migration,
+};
 use thiserror::Error;
 
 /// Solen (`solen`) command-line interface.
@@ -87,6 +89,11 @@ pub enum CliError {
     /// Legacy migration preflight check failed.
     #[error(transparent)]
     MigrationPreflight(#[from] MigrationPreflightError),
+    /// `--apply` write mode is explicitly refused until Phase 5 implements the v20 converter.
+    #[error(
+        "migrate-from-botagent --apply is not yet implemented in Phase 0 (planned for Phase 5); omit --apply for read-only preflight"
+    )]
+    MigrationApplyNotImplemented,
     /// Output writing failed.
     #[error("failed to write CLI output: {0}")]
     Io(#[from] io::Error),
@@ -101,14 +108,12 @@ pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(),
         Command::Config {
             action: ConfigCommand::Check { config },
         } => {
-            let loaded =
-                SolenConfig::load(config.as_deref(), env, PortPolicy::RequireExplicitPort)?;
+            let loaded = load_config_file(config.as_deref(), env, PortPolicy::RequireExplicitPort)?;
+            let bind_addr = loaded.server.socket_addr()?;
             let layout = StorageLayout::from_config(&loaded.storage);
             writeln!(
                 out,
-                "config ok: bind={}:{} db={} log_level={:?}",
-                loaded.server.bind_host,
-                loaded.server.port,
+                "config ok: bind={bind_addr} db={} log_level={:?}",
                 layout.database_path().display(),
                 loaded.logging.level
             )?;
@@ -139,11 +144,16 @@ pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(),
                 mode,
             };
             preflight_legacy_migration(&spec)?;
-            writeln!(
-                out,
-                "migrate-from-botagent preflight ok (read-only contract verified; mode={mode:?}; full v20 table converter lands in Phase 5)"
-            )?;
-            Ok(())
+            match mode {
+                MigrationMode::DryRun => {
+                    writeln!(
+                        out,
+                        "migrate-from-botagent preflight ok (read-only contract verified; mode=DryRun; full v20 table converter lands in Phase 5)"
+                    )?;
+                    Ok(())
+                }
+                MigrationMode::Apply => Err(CliError::MigrationApplyNotImplemented),
+            }
         }
     }
 }
@@ -156,13 +166,27 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn config_check_succeeds_on_defaults_and_rejects_bad_env() {
+    fn config_check_succeeds_on_defaults_ipv6_and_rejects_bad_env() {
         let cli = Cli::try_parse_from(["solen", "config", "check"]).expect("parse cli");
         let mut buf = Vec::new();
         execute(cli, &EnvOverrides::default(), &mut buf).expect("default config ok");
         let output = String::from_utf8(buf).expect("utf-8 output");
         assert!(output.contains("config ok: bind=127.0.0.1:18245"));
         assert!(output.contains("solen.db"));
+
+        let cli_v6 = Cli::try_parse_from(["solen", "config", "check"]).expect("parse ipv6 cli");
+        let v6_env = EnvOverrides {
+            bind_host: Some("::1".to_owned()),
+            port: Some("19456".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let mut buf_v6 = Vec::new();
+        execute(cli_v6, &v6_env, &mut buf_v6).expect("ipv6 config ok");
+        let output_v6 = String::from_utf8(buf_v6).expect("utf-8 ipv6 output");
+        assert!(
+            output_v6.contains("config ok: bind=[::1]:19456"),
+            "expected bracketed IPv6 display, got: {output_v6}"
+        );
 
         let cli2 = Cli::try_parse_from(["solen", "config", "check"]).expect("parse cli");
         let bad_env = EnvOverrides {
@@ -177,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_command_enforces_readonly_preflight_contract() {
+    fn migrate_command_enforces_readonly_preflight_and_fails_closed_on_apply() {
         let cli = Cli::try_parse_from([
             "solen",
             "migrate-from-botagent",
@@ -194,7 +218,7 @@ mod tests {
         ));
 
         let existing_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let out_dir = PathBuf::from("solen-cli-test-out");
+        let out_dir = PathBuf::from("solen-cli-test-out-never-created");
         let cli_ok = Cli::try_parse_from([
             "solen",
             "migrate-from-botagent",
@@ -206,9 +230,29 @@ mod tests {
         .expect("parse valid migrate cli");
         let mut out_buf = Vec::new();
         let res = execute(cli_ok, &EnvOverrides::default(), &mut out_buf);
-        assert!(res.is_ok(), "preflight should succeed: {res:?}");
+        assert!(res.is_ok(), "dry-run preflight should succeed: {res:?}");
         let text = String::from_utf8(out_buf).expect("utf-8");
         assert!(text.contains("preflight ok"));
+        assert!(!out_dir.exists());
+
+        let cli_apply = Cli::try_parse_from([
+            "solen",
+            "migrate-from-botagent",
+            "--source-db",
+            existing_file.to_str().expect("manifest path str"),
+            "--output-dir",
+            out_dir.to_str().expect("out path str"),
+            "--apply",
+        ])
+        .expect("parse apply migrate cli");
+        let mut apply_buf = Vec::new();
+        let apply_res = execute(cli_apply, &EnvOverrides::default(), &mut apply_buf);
+        assert!(
+            matches!(apply_res, Err(CliError::MigrationApplyNotImplemented)),
+            "--apply must fail closed in Phase 0, got: {apply_res:?}"
+        );
+        assert!(apply_buf.is_empty());
+        assert!(!out_dir.exists());
     }
 
     #[test]
