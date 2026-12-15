@@ -285,6 +285,15 @@ pub async fn prepare_server_with_storage_options(
         guard,
         engine_ports,
     );
+    let reaper_interval_secs = u64::try_from(
+        config
+            .engine
+            .actor_idle_evict_secs
+            .saturating_div(2)
+            .clamp(1, 60),
+    )
+    .unwrap_or(60);
+    engine.start_idle_reaper(Duration::from_secs(reaper_interval_secs));
 
     let probes: Vec<Arc<dyn ReadinessProbe>> = vec![
         Arc::clone(&storage_arc) as Arc<dyn ReadinessProbe>,

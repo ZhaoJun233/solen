@@ -170,6 +170,13 @@ impl EngineRuntime {
         sup.handle_message(inbound, sink, turn_cancel).await
     }
 
+    /// Starts the periodic idle-actor eviction task bound to this runtime's lifecycle.
+    pub fn start_idle_reaper(&self, interval: Duration) {
+        if let Some(sup) = &self.supervisor {
+            sup.start_idle_reaper(interval);
+        }
+    }
+
     /// Reaps idle conversation actors exceeding the configured inactivity timeout.
     pub async fn reap_idle_actors(&self) -> usize {
         match &self.supervisor {
@@ -266,12 +273,13 @@ mod tests {
     use solen_core::config::EngineSettings;
     use solen_core::content::ContentBlock;
     use solen_core::error::{ErrorKind, SolenError};
-    use solen_core::policy::{ChatVisibility, PrincipalRole};
+    use solen_core::policy::{ChatVisibility, PrincipalRole, ToolMutability};
     use solen_core::ports::{
         AccessRule, AccessRuleRepo, BoxFuture, CancelTokenPort, ChannelOutboundPort,
         ConversationRecord, ConversationRepo, ConversationSummary, DedupRepo, DedupStatus,
-        InboundMessage, LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink, MemoryFact,
-        MemoryRepo, OutboundMessage, ReadinessProbe, StoredMessage, TokenUsage,
+        InboundMessage, LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink, LlmToolCall,
+        MemoryFact, MemoryRepo, OutboundMessage, ReadinessProbe, StoredMessage, TokenUsage,
+        ToolCallContext, ToolName, ToolOutput, ToolRegistryPort, ToolSpec,
     };
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
@@ -1110,5 +1118,570 @@ mod tests {
             .expect("rolling summary should be generated");
         assert!(summary.covered_until_msg_id >= 4);
         assert!(!summary.summary_text.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_submit_and_idle_reap_never_loses_messages_and_periodic_reaper_works() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let llm = Arc::new(MockLlm {
+            mode: MockLlmMode::Echo,
+            calls: AtomicUsize::new(0),
+        });
+        let clock = Arc::new(VirtualClock::new(30_000));
+        let settings = EngineSettings {
+            actor_idle_evict_secs: 0,
+            mailbox_capacity: 64,
+            ..EngineSettings::default()
+        };
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                rate_limit_burst: 2_000,
+                rate_limit_refill_per_sec: 1_000,
+                ..IngressGuardConfig::default()
+            },
+            Arc::clone(&repos) as Arc<dyn AccessRuleRepo>,
+            Arc::clone(&repos) as Arc<dyn DedupRepo>,
+        ));
+        let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
+        channels.insert(
+            ChannelKind::Local,
+            Arc::clone(&repos) as Arc<dyn ChannelOutboundPort>,
+        );
+        let ports = Arc::new(EnginePorts {
+            conversations: Arc::clone(&repos) as Arc<dyn ConversationRepo>,
+            memory: Arc::clone(&repos) as Arc<dyn MemoryRepo>,
+            llm,
+            channels,
+            tools: None,
+            time_source: Arc::clone(&clock) as Arc<dyn TimeSource>,
+        });
+        let engine =
+            EngineRuntime::with_ports(settings, ReplyPacingDefaults::default(), guard, ports);
+
+        let reaper_engine = engine.clone();
+        let stop_reap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_reap_clone = Arc::clone(&stop_reap);
+        let reaper_handle = tokio::spawn(async move {
+            let mut total_reaped = 0_usize;
+            while !stop_reap_clone.load(Ordering::Acquire) {
+                total_reaped = total_reaped.saturating_add(reaper_engine.reap_idle_actors().await);
+                tokio::task::yield_now().await;
+            }
+            total_reaped
+        });
+
+        // Hammer submit/handle while the reaper continuously evicts idle actors (exact TOCTOU stress).
+        let mut replied = 0_usize;
+        for i in 0..800_usize {
+            let outcome = engine
+                .handle_message(
+                    local_msg(
+                        "local:race",
+                        &format!("race-evt-{i}"),
+                        &format!("msg {i}"),
+                        ChatVisibility::Direct,
+                        MentionKind::Addressed,
+                    ),
+                    None,
+                    None,
+                )
+                .await
+                .expect("turn must not be spuriously cancelled by reaper");
+            assert!(
+                matches!(outcome, TurnOutcome::Replied { .. }),
+                "event {i} had unexpected outcome {outcome:?}"
+            );
+            replied = replied.saturating_add(1);
+        }
+        assert_eq!(replied, 800);
+        stop_reap.store(true, Ordering::Release);
+        let total_reaped = reaper_handle.await.expect("reaper join");
+        assert!(
+            total_reaped > 0,
+            "reaper must actually exercise actor evictions during race stress"
+        );
+        engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn periodic_idle_reaper_evicts_automatically_and_joins_on_shutdown() {
+        let clock = Arc::new(VirtualClock::new(40_000));
+        let repos = Arc::new(InMemoryRepos::default());
+        let engine = build_engine(
+            EngineSettings {
+                actor_idle_evict_secs: 60,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::new(MockLlm {
+                mode: MockLlmMode::Echo,
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+        );
+        engine.start_idle_reaper(Duration::from_millis(15));
+        let first = engine
+            .handle_message(
+                local_msg(
+                    "local:auto-reap",
+                    "ar-1",
+                    "hello",
+                    ChatVisibility::Direct,
+                    MentionKind::Addressed,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("first turn");
+        assert!(matches!(first, TurnOutcome::Replied { .. }));
+        assert_eq!(engine.active_actor_count(), 1);
+
+        clock.advance(65);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.active_actor_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("periodic reaper must automatically evict idle actor");
+
+        engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    struct MockToolRegistry {
+        invoked_tools: Mutex<Vec<String>>,
+    }
+
+    impl ToolRegistryPort for MockToolRegistry {
+        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
+            vec![
+                ToolSpec {
+                    name: ToolName::parse("read_secret").expect("valid tool"),
+                    description: "Read-only synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::ReadOnly,
+                    timeout_ms: 5_000,
+                },
+                ToolSpec {
+                    name: ToolName::parse("mutate_secret").expect("valid tool"),
+                    description: "Mutating synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::Mutating,
+                    timeout_ms: 5_000,
+                },
+            ]
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            tool_name: &'a str,
+            _args_json: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            Box::pin(async move {
+                self.invoked_tools
+                    .lock()
+                    .expect("lock")
+                    .push(tool_name.to_owned());
+                Ok(ToolOutput {
+                    content: format!("ran:{tool_name}"),
+                    is_error: false,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    struct ToolCallingLlm {
+        tool_to_call: String,
+    }
+
+    impl LlmProviderPort for ToolCallingLlm {
+        fn provider_id(&self) -> &'static str {
+            "tool-llm"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                let already_saw_tool = request.messages.iter().any(|m| m.role == "tool");
+                if !already_saw_tool {
+                    return Ok(LlmResponse {
+                        text: String::new(),
+                        tool_calls: vec![LlmToolCall {
+                            call_id: "call_1".to_owned(),
+                            tool_name: self.tool_to_call.clone(),
+                            arguments: serde_json::json!({}),
+                        }],
+                        usage: TokenUsage::default(),
+                        provider_id: "tool-llm".to_owned(),
+                        model: "mock".to_owned(),
+                    });
+                }
+                let tool_reply = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "tool")
+                    .and_then(|m| m.blocks.first())
+                    .and_then(|b| match b {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        ContentBlock::Image { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::QuoteRef { .. } => None,
+                    })
+                    .unwrap_or_default();
+                Ok(LlmResponse {
+                    text: format!("final:{tool_reply}"),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    provider_id: "tool-llm".to_owned(),
+                    model: "mock".to_owned(),
+                })
+            })
+        }
+    }
+
+    fn build_tool_test_engine(
+        repos: &Arc<InMemoryRepos>,
+        registry: &Arc<MockToolRegistry>,
+        tool_to_call: &str,
+        clock: Arc<dyn TimeSource>,
+    ) -> EngineRuntime {
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig::default(),
+            Arc::clone(repos) as Arc<dyn AccessRuleRepo>,
+            Arc::clone(repos) as Arc<dyn DedupRepo>,
+        ));
+        let channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::from([
+            (
+                ChannelKind::QqOfficial,
+                Arc::clone(repos) as Arc<dyn ChannelOutboundPort>,
+            ),
+            (
+                ChannelKind::QqPrivate,
+                Arc::clone(repos) as Arc<dyn ChannelOutboundPort>,
+            ),
+        ]);
+        EngineRuntime::with_ports(
+            EngineSettings::default(),
+            ReplyPacingDefaults::default(),
+            guard,
+            Arc::new(EnginePorts {
+                conversations: Arc::clone(repos) as Arc<dyn ConversationRepo>,
+                memory: Arc::clone(repos) as Arc<dyn MemoryRepo>,
+                llm: Arc::new(ToolCallingLlm {
+                    tool_to_call: tool_to_call.to_owned(),
+                }),
+                channels,
+                tools: Some(Arc::clone(registry) as Arc<dyn ToolRegistryPort>),
+                time_source: clock,
+            }),
+        )
+    }
+
+    fn scoped_tool_msg(
+        channel: ChannelKind,
+        scope: &str,
+        event_id: &str,
+        sender_id: &str,
+    ) -> InboundMessage {
+        InboundMessage {
+            channel,
+            conversation_key: ConversationKey::parse(scope).expect("key"),
+            event_id: event_id.to_owned(),
+            platform_msg_id: None,
+            sender_id: sender_id.to_owned(),
+            sender_name: sender_id.to_owned(),
+            visibility: ChatVisibility::Group,
+            mentions_bot: true,
+            blocks: vec![ContentBlock::Text {
+                text: "call tool".to_owned(),
+            }],
+            model_alias: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_allowed_tools_is_strictly_fail_closed_across_official_and_private_domains() {
+        let repos = Arc::new(InMemoryRepos::default());
+        repos
+            .upsert_rule(&AccessRule {
+                scope_key: "official:group:10001".to_owned(),
+                principal_id: "u1".to_owned(),
+                role: PrincipalRole::Member,
+                direct_allowlisted: false,
+                allowed_tools: Vec::new(),
+                updated_unix: 1,
+            })
+            .await
+            .expect("seed official zero-grant rule");
+        repos
+            .upsert_rule(&AccessRule {
+                scope_key: "group:10002".to_owned(),
+                principal_id: "u2".to_owned(),
+                role: PrincipalRole::Member,
+                direct_allowlisted: false,
+                allowed_tools: Vec::new(),
+                updated_unix: 1,
+            })
+            .await
+            .expect("seed private zero-grant rule");
+
+        let registry = Arc::new(MockToolRegistry {
+            invoked_tools: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(VirtualClock::new(50_000));
+        let engine = build_tool_test_engine(
+            &repos,
+            &registry,
+            "read_secret",
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+        );
+
+        let official_outcome = engine
+            .handle_message(
+                scoped_tool_msg(
+                    ChannelKind::QqOfficial,
+                    "official:group:10001",
+                    "off-tool-1",
+                    "u1",
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("official turn completes with policy denial");
+        assert!(matches!(
+            official_outcome,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text.contains("denied")
+        ));
+
+        let private_outcome = engine
+            .handle_message(
+                scoped_tool_msg(ChannelKind::QqPrivate, "group:10002", "priv-tool-1", "u2"),
+                None,
+                None,
+            )
+            .await
+            .expect("private turn completes with policy denial");
+        assert!(matches!(
+            private_outcome,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text.contains("denied")
+        ));
+        assert!(
+            registry.invoked_tools.lock().expect("lock").is_empty(),
+            "zero-grant rules must never invoke tools"
+        );
+        engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn official_domain_allows_explicit_readonly_tool_but_still_denies_mutating_tool() {
+        let repos = Arc::new(InMemoryRepos::default());
+        repos
+            .upsert_rule(&AccessRule {
+                scope_key: "official:group:10001".to_owned(),
+                principal_id: "u1".to_owned(),
+                role: PrincipalRole::Member,
+                direct_allowlisted: false,
+                allowed_tools: vec!["read_secret".to_owned(), "mutate_secret".to_owned()],
+                updated_unix: 2,
+            })
+            .await
+            .expect("grant explicit tools");
+
+        let registry = Arc::new(MockToolRegistry {
+            invoked_tools: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(VirtualClock::new(50_000));
+        let engine = build_tool_test_engine(
+            &repos,
+            &registry,
+            "read_secret",
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+        );
+        let allowed = engine
+            .handle_message(
+                scoped_tool_msg(
+                    ChannelKind::QqOfficial,
+                    "official:group:10001",
+                    "off-tool-2",
+                    "u1",
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("explicitly granted read-only tool succeeds");
+        assert!(matches!(
+            allowed,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text.contains("ran:read_secret")
+        ));
+
+        let mut_engine = build_tool_test_engine(&repos, &registry, "mutate_secret", clock);
+        let mut_denied = mut_engine
+            .handle_message(
+                scoped_tool_msg(
+                    ChannelKind::QqOfficial,
+                    "official:group:10001",
+                    "off-tool-3",
+                    "u1",
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("mutating tool must remain denied in official domain");
+        assert!(matches!(
+            mut_denied,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text.contains("denied")
+        ));
+        assert_eq!(
+            *registry.invoked_tools.lock().expect("lock"),
+            vec!["read_secret".to_owned()]
+        );
+
+        engine.shutdown(Duration::from_secs(2)).await;
+        mut_engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    struct FlakyDedupRepo {
+        fail_next: std::sync::atomic::AtomicBool,
+        inner: Arc<InMemoryRepos>,
+    }
+
+    impl DedupRepo for FlakyDedupRepo {
+        fn record_if_new<'a>(
+            &'a self,
+            channel: ChannelKind,
+            event_id: &'a str,
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+            Box::pin(async move {
+                if self.fail_next.swap(false, Ordering::AcqRel) {
+                    return Err(SolenError::Transient {
+                        component: "storage",
+                        detail: "transient dedup fault".to_owned(),
+                    });
+                }
+                self.inner.record_if_new(channel, event_id, seen_unix).await
+            })
+        }
+
+        fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
+            self.inner.prune_before(cutoff_unix)
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_guard_does_not_pollute_dedup_on_unauthorized_rate_limit_or_transient_db_fault()
+    {
+        let repos = Arc::new(InMemoryRepos::default());
+        let flaky_dedup = Arc::new(FlakyDedupRepo {
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+            inner: Arc::clone(&repos),
+        });
+        let guard = IngressGuard::new(
+            IngressGuardConfig {
+                rate_limit_burst: 1,
+                rate_limit_refill_per_sec: 1,
+                ..IngressGuardConfig::default()
+            },
+            Arc::clone(&repos) as Arc<dyn AccessRuleRepo>,
+            Arc::clone(&flaky_dedup) as Arc<dyn DedupRepo>,
+        );
+
+        // 1. Unauthorized message must fail RBAC without writing `inbound_dedup`.
+        let unauth_msg = InboundMessage {
+            channel: ChannelKind::QqPrivate,
+            conversation_key: ConversationKey::parse("group:99999").expect("key"),
+            event_id: "unauth-evt-1".to_owned(),
+            platform_msg_id: None,
+            sender_id: "stranger".to_owned(),
+            sender_name: "Stranger".to_owned(),
+            visibility: ChatVisibility::Group,
+            mentions_bot: true,
+            blocks: vec![ContentBlock::Text {
+                text: "hi".to_owned(),
+            }],
+            model_alias: None,
+        };
+        let err = guard
+            .check(&unauth_msg, 1_000)
+            .await
+            .expect_err("unauthorized must fail");
+        assert_eq!(err.kind(), ErrorKind::PolicyDenied);
+        assert!(repos.dedup.lock().expect("lock").is_empty());
+
+        // 2. Rate-limited event must not be persisted to `inbound_dedup`; retry after refill works.
+        let m1 = local_msg(
+            "local:rl",
+            "rl-evt-1",
+            "first",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        let m2 = local_msg(
+            "local:rl",
+            "rl-evt-2",
+            "second",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        assert!(matches!(
+            guard.check(&m1, 1_000).await.expect("first admitted"),
+            super::IngressDecision::Admitted { .. }
+        ));
+        let rl_err = guard
+            .check(&m2, 1_000)
+            .await
+            .expect_err("second burst immediately hits rate limit");
+        assert_eq!(rl_err.kind(), ErrorKind::PolicyDenied);
+        assert!(
+            !repos
+                .dedup
+                .lock()
+                .expect("lock")
+                .contains(&(ChannelKind::Local, "rl-evt-2".to_owned()))
+        );
+        assert!(matches!(
+            guard.check(&m2, 1_002).await.expect("retry after refill"),
+            super::IngressDecision::Admitted { .. }
+        ));
+
+        // 3. Transient `DedupRepo` failure must not pollute in-memory LRU cache.
+        flaky_dedup.fail_next.store(true, Ordering::Release);
+        let m3 = local_msg(
+            "local:rl",
+            "rl-evt-3",
+            "third",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        let db_err = guard
+            .check(&m3, 1_005)
+            .await
+            .expect_err("transient dedup error propagates");
+        assert_eq!(db_err.kind(), ErrorKind::Transient);
+        assert!(matches!(
+            guard
+                .check(&m3, 1_006)
+                .await
+                .expect("retry succeeds after DB recovers"),
+            super::IngressDecision::Admitted { .. }
+        ));
     }
 }

@@ -681,7 +681,13 @@ async fn read_sse_stream(
         .await?
         .map_err(|err| classify_transport_error(&provider_id, &err))?
     {
-        for frame in parser.push_bytes(&chunk) {
+        let frames = parser
+            .push_bytes(&chunk)
+            .map_err(|err| SolenError::Transient {
+                component: "providers",
+                detail: format!("provider '{provider_id}' SSE framing limit exceeded ({err})"),
+            })?;
+        for frame in frames {
             let events = acc.consume_frame(&frame)?;
             if let Some(target) = sink {
                 for event in events {
@@ -691,7 +697,11 @@ async fn read_sse_stream(
         }
     }
 
-    for frame in parser.finish() {
+    let trailing_frames = parser.finish().map_err(|err| SolenError::Transient {
+        component: "providers",
+        detail: format!("provider '{provider_id}' SSE framing limit exceeded ({err})"),
+    })?;
+    for frame in trailing_frames {
         let events = acc.consume_frame(&frame)?;
         if let Some(target) = sink {
             for event in events {
@@ -910,6 +920,7 @@ mod tests {
             .route("/fail429/chat/completions", post(handle_429))
             .route("/fail401/chat/completions", post(handle_401))
             .route("/slow/chat/completions", post(handle_slow_sse))
+            .route("/oversized/chat/completions", post(handle_oversized_sse))
             .with_state(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1030,6 +1041,25 @@ mod tests {
             .header("content-type", "text/event-stream")
             .body(Body::from_stream(stream))
             .expect("slow sse response")
+    }
+
+    async fn handle_oversized_sse() -> Response {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(4);
+        tokio::spawn(async move {
+            let chunk = "A".repeat(64 * 1024);
+            // Stream up to 8 MiB without any '\n'; client must abort once MAX_SSE_LINE_BYTES is hit.
+            for _ in 0..128 {
+                if tx.send(Ok(chunk.clone())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let stream = tokio_stream_from_mpsc(rx);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .expect("oversized sse response")
     }
 
     fn tokio_stream_from_mpsc(
@@ -1392,6 +1422,37 @@ mod tests {
         let err = res.expect_err("expected cancelled error");
         assert_eq!(err.kind(), ErrorKind::Cancelled);
         assert_eq!(router.circuit_state("slow"), Some(CircuitState::Closed));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_sse_stream_aborts_immediately_without_unbounded_buffering() {
+        let state = Arc::new(MockServerState::default());
+        let (base, server) = spawn_mock_llm_server(Arc::clone(&state)).await;
+        let clock = Arc::new(VirtualClock::new(4_000));
+
+        let providers = vec![ProviderEndpointConfig {
+            id: "rogue_sse".to_owned(),
+            kind: ProviderProtocol::OpenAiCompatible,
+            base_url: format!("{base}/oversized"),
+            default_model: "gpt-4o".to_owned(),
+            api_key_ref: None,
+            priority: 10,
+            supports_vision: false,
+            breaker_failure_threshold: 2,
+            breaker_cooldown_secs: 30,
+            timeout_ms: 5_000,
+        }];
+        let router =
+            ProviderRouter::from_config(&providers, &BTreeMap::new(), None, clock).expect("router");
+
+        let err = router
+            .complete(&multimodal_request("default"))
+            .await
+            .expect_err("oversized SSE line must be rejected");
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        assert!(err.to_string().contains("SSE framing limit exceeded"));
 
         server.abort();
     }

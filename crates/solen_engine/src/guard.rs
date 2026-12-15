@@ -75,10 +75,14 @@ impl MemoryDedupCache {
         }
     }
 
-    fn contains_or_insert(&mut self, channel: ChannelKind, event_id: &str) -> DedupStatus {
+    fn contains(&self, channel: ChannelKind, event_id: &str) -> bool {
+        self.entries.contains(&(channel, event_id.to_owned()))
+    }
+
+    fn insert(&mut self, channel: ChannelKind, event_id: &str) {
         let key = (channel, event_id.to_owned());
         if self.entries.contains(&key) {
-            return DedupStatus::Duplicate;
+            return;
         }
         if self.order.len() >= self.capacity
             && let Some(evicted) = self.order.pop_front()
@@ -87,7 +91,6 @@ impl MemoryDedupCache {
         }
         self.entries.insert(key.clone());
         self.order.push_back(key);
-        DedupStatus::Fresh
     }
 }
 
@@ -148,27 +151,20 @@ impl IngressGuard {
             });
         }
 
-        // 2. Two-layer idempotency deduplication (bounded in-memory LRU + persistent DedupRepo).
-        if self.check_memory_dedup(msg.channel, &msg.event_id) == DedupStatus::Duplicate {
-            return Ok(IngressDecision::Duplicate);
-        }
-        if self
-            .dedup_repo
-            .record_if_new(msg.channel, &msg.event_id, now_unix)
-            .await?
-            == DedupStatus::Duplicate
-        {
-            return Ok(IngressDecision::Duplicate);
-        }
-
-        // 3. Three-tier RBAC with strict `official:` isolation (private wildcard rules never leak in).
+        // 2. Three-tier RBAC with strict `official:` isolation before mutating rate/dedup state.
         let rule = self
             .access_repo
             .resolve_access(&msg.conversation_key, &msg.sender_id)
             .await?;
         let admitted = resolve_effective_access(&msg.conversation_key, msg.channel, rule)?;
 
-        // 4. Per-user token-bucket rate limiter driven by injected wall clock.
+        // 3. Fast read-only in-memory dedup check (never pollutes cache on downstream failure).
+        if self.memory_dedup_contains(msg.channel, &msg.event_id) {
+            return Ok(IngressDecision::Duplicate);
+        }
+
+        // 4. Per-user token-bucket rate limiter before persistent dedup so retries after backoff
+        //    are not permanently recorded as duplicates.
         if !self.consume_rate_limit_token(&msg.conversation_key, &msg.sender_id, now_unix) {
             return Err(SolenError::PolicyDenied {
                 component: "engine",
@@ -176,13 +172,28 @@ impl IngressGuard {
             });
         }
 
+        // 5. Persistent idempotency deduplication; populate in-memory LRU only after DB confirms.
+        let dedup_status = self
+            .dedup_repo
+            .record_if_new(msg.channel, &msg.event_id, now_unix)
+            .await?;
+        self.remember_memory_dedup(msg.channel, &msg.event_id);
+        if dedup_status == DedupStatus::Duplicate {
+            return Ok(IngressDecision::Duplicate);
+        }
+
         Ok(admitted)
     }
 
-    fn check_memory_dedup(&self, channel: ChannelKind, event_id: &str) -> DedupStatus {
-        match self.memory_dedup.lock() {
-            Ok(mut cache) => cache.contains_or_insert(channel, event_id),
-            Err(_) => DedupStatus::Fresh,
+    fn memory_dedup_contains(&self, channel: ChannelKind, event_id: &str) -> bool {
+        self.memory_dedup
+            .lock()
+            .is_ok_and(|cache| cache.contains(channel, event_id))
+    }
+
+    fn remember_memory_dedup(&self, channel: ChannelKind, event_id: &str) {
+        if let Ok(mut cache) = self.memory_dedup.lock() {
+            cache.insert(channel, event_id);
         }
     }
 

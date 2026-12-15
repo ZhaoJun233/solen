@@ -647,6 +647,27 @@ format = "text"
             Some("official:group:10001")
         );
 
+        // Adversarial NUL / control-byte queries must never fail with SQLite Error 1.
+        for hostile in [
+            "a\0b",
+            "abc\0def",
+            "\0\0\0",
+            "\"a\0b\"",
+            "coffee\0",
+            "foo\x01bar\x07baz",
+        ] {
+            let res = storage
+                .search_facts(&private_scope, hostile, 10)
+                .await
+                .expect("hostile NUL/control query must not trigger sqlite error");
+            assert!(res.iter().all(|f| f.scope_key == private_scope));
+        }
+        let nul_coffee = storage
+            .search_facts(&private_scope, "cof\0fee", 10)
+            .await
+            .expect("NUL-stripped coffee search");
+        assert_eq!(nul_coffee.len(), 1);
+
         storage.checkpoint_and_close().await.expect("close");
     }
 
@@ -803,7 +824,6 @@ format = "text"
             overwrite_err,
             Err(StorageError::InvalidBackupTarget { .. })
         ));
-
         let backup_dir = TempDir::new().expect("backup dir");
         let backup_file = backup_dir.path().join("solen.db");
         storage
@@ -831,5 +851,105 @@ format = "text"
             .expect("search in backup");
         assert_eq!(restored_hits.len(), 1);
         restored.checkpoint_and_close().await.expect("close backup");
+    }
+
+    #[tokio::test]
+    async fn backup_rejects_wal_sidecar_paths_including_windows_case_variants() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        for name in ["solen.db-wal", "solen.db-shm", "solen.db-journal"] {
+            assert!(matches!(
+                storage.backup_to(&tmp.path().join(name)).await,
+                Err(StorageError::InvalidBackupTarget { .. })
+            ));
+        }
+        #[cfg(windows)]
+        for name in [
+            "SOLEN.DB",
+            "SOLEN.DB-WAL",
+            "SOLEN.DB-SHM",
+            "SOLEN.DB-JOURNAL",
+        ] {
+            assert!(matches!(
+                storage.backup_to(&tmp.path().join(name)).await,
+                Err(StorageError::InvalidBackupTarget { .. })
+            ));
+        }
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn reader_pool_applies_all_pragmas_on_every_connection() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                reader_pool_size: 4,
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut tasks = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let reader = storage.reader().clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                use sea_orm::sqlx::Row as _;
+                let pool = reader.get_sqlite_connection_pool();
+                let mut conn = pool.acquire().await.expect("acquire reader conn");
+                // Hold all 4 pool connections simultaneously so each slot is distinct.
+                b.wait().await;
+                let busy: i64 = sea_orm::sqlx::query("PRAGMA busy_timeout;")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("busy_timeout")
+                    .get(0);
+                let query_only: i64 = sea_orm::sqlx::query("PRAGMA query_only;")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("query_only")
+                    .get(0);
+                let temp_store: i64 = sea_orm::sqlx::query("PRAGMA temp_store;")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("temp_store")
+                    .get(0);
+                let mmap_size: i64 = sea_orm::sqlx::query("PRAGMA mmap_size;")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("mmap_size")
+                    .get(0);
+                (busy, query_only, temp_store, mmap_size)
+            }));
+        }
+        for handle in tasks {
+            let (busy, query_only, temp_store, mmap_size) = handle.await.expect("join reader task");
+            assert_eq!(busy, 5_000);
+            assert_eq!(query_only, 1);
+            assert_eq!(temp_store, 2);
+            assert_eq!(mmap_size, 33_554_432);
+        }
+        storage.checkpoint_and_close().await.expect("close");
     }
 }

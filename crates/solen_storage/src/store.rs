@@ -7,15 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use aster_forge_db::clock::{Clock, WaitBound};
 use aster_forge_db::retry::RetryConfig;
 use aster_forge_db::transaction::{Attempt, with_transaction_retrying};
-use aster_forge_db::{
-    DatabaseConfig, DatabaseErrorKind, DbError, DbHandles, DbOpenError, ExecuteSql as _,
-};
+use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError, ExecuteSql as _};
 use aster_forge_db_migration::{
     ForgeMigrations, ForgeMigrationsError, MigrationLockOptions, run_product_migrations,
 };
 use aster_forge_utils::time::TimeSource;
 use aster_forge_utils::url::CredentialedUrl;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, Value as SeaValue};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, DatabaseBackend, DatabaseConnection, SqlxSqliteConnector,
+    Statement, Value as SeaValue,
+};
 use serde_json::Value as JsonValue;
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::config::{ProviderProtocol, StorageConfig};
@@ -52,6 +53,9 @@ const WRITER_PRAGMAS: &[&str] = &[
 
 const READER_PRAGMAS: &[&str] = &[
     "PRAGMA busy_timeout = 5000;",
+    "PRAGMA synchronous = NORMAL;",
+    "PRAGMA foreign_keys = ON;",
+    "PRAGMA query_only = ON;",
     "PRAGMA temp_store = MEMORY;",
     "PRAGMA mmap_size = 33554432;",
 ];
@@ -131,11 +135,43 @@ pub enum StorageError {
     Clock(#[from] aster_forge_utils::time::TimestampProblem),
 }
 
+#[derive(Clone)]
+struct StorageHandles {
+    writer: DatabaseConnection,
+    reader: DatabaseConnection,
+    split_reader: bool,
+}
+
+impl StorageHandles {
+    const fn writer(&self) -> &DatabaseConnection {
+        &self.writer
+    }
+
+    const fn reader(&self) -> &DatabaseConnection {
+        &self.reader
+    }
+
+    const fn is_sqlite_read_write_split(&self) -> bool {
+        self.split_reader
+    }
+
+    async fn close(self) -> Result<(), StorageError> {
+        let reader_res = if self.split_reader {
+            self.reader.close().await.map_err(driver_close_error)
+        } else {
+            Ok(())
+        };
+        let writer_res = self.writer.close().await.map_err(driver_close_error);
+        reader_res?;
+        writer_res
+    }
+}
+
 /// Active `SQLite` WAL dual-pool storage kernel holding the single-instance lock and AEAD cipher.
 #[derive(Clone)]
 pub struct SolenStorage {
     layout: StorageLayout,
-    handles: DbHandles,
+    handles: StorageHandles,
     clock: Clock,
     cipher: SecretCipher,
     _instance_lock: Arc<InstanceLock>,
@@ -239,12 +275,24 @@ impl SolenStorage {
 
         restrict_file_permissions_0600(layout.database_path())?;
 
-        let handles = writer
-            .attach_reader()
-            .await
-            .map_err(|err| StorageError::Open(Box::new(err)))?;
-
-        apply_pragmas(handles.reader(), READER_PRAGMAS).await?;
+        // Open a dedicated read-only (`mode=ro`) pool whose `after_connect` hook applies all
+        // reader PRAGMAs (`busy_timeout`, `query_only`, `temp_store`, `mmap_size`, ...) to every
+        // connection opened or recycled by the pool.
+        let reader_conn =
+            match open_sqlite_reader_pool(layout.database_path(), options.reader_pool_size.max(1))
+                .await
+            {
+                Ok(conn) => conn,
+                Err(err) => {
+                    let _closed = writer.close().await;
+                    return Err(err);
+                }
+            };
+        let handles = StorageHandles {
+            writer: writer.writer().clone(),
+            reader: reader_conn,
+            split_reader: true,
+        };
 
         aster_forge_logging::info!(
             db_path = %layout.database_path().display(),
@@ -339,11 +387,7 @@ impl SolenStorage {
             .execute_sql("PRAGMA wal_checkpoint(PASSIVE);")
             .await
             .map_err(driver_op_error);
-        let close_res = self
-            .handles
-            .close()
-            .await
-            .map_err(|err| StorageError::Database(Box::new(err)));
+        let close_res = self.handles.close().await;
         checkpoint_res?;
         close_res
     }
@@ -739,15 +783,15 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
-            let trimmed = query.trim();
-            if trimmed.is_empty() || limit == 0 {
+            let sanitized = sanitize_search_query(query);
+            if sanitized.is_empty() || limit == 0 {
                 return Ok(Vec::new());
             }
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             // Trigram FTS5 indexes sequences >= 3 chars; shorter terms fall back to escaped LIKE
             // while preserving the exact same `mf.scope_key = ?` isolation boundary.
-            let rows = if trimmed.chars().count() >= 3 {
-                let fts_query = build_fts5_phrase_query(trimmed);
+            let rows = if sanitized.chars().count() >= 3 {
+                let fts_query = build_fts5_phrase_query(&sanitized);
                 self.handles
                     .reader()
                     .query_all_raw(Statement::from_sql_and_values(
@@ -763,7 +807,7 @@ impl MemoryRepo for SolenStorage {
                     .await
                     .map_err(map_sea_err)?
             } else {
-                let pattern = format!("%{}%", escape_like_pattern(trimmed));
+                let pattern = format!("%{}%", escape_like_pattern(&sanitized));
                 self.handles
                     .reader()
                     .query_all_raw(Statement::from_sql_and_values(
@@ -1412,6 +1456,32 @@ impl ReminderStorePort for SolenStorage {
     }
 }
 
+async fn open_sqlite_reader_pool(
+    db_path: &Path,
+    pool_size: u32,
+) -> Result<DatabaseConnection, StorageError> {
+    let reader_url = sqlite_reader_url(db_path);
+    let mut opt = ConnectOptions::new(reader_url);
+    opt.max_connections(pool_size.max(1))
+        .min_connections(1)
+        .sqlx_logging(false)
+        .test_before_acquire(true)
+        .map_sqlx_sqlite_pool_opts(|pool_options| {
+            pool_options.after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    use sea_orm::sqlx::Executor as _;
+                    for pragma in READER_PRAGMAS {
+                        conn.execute(*pragma).await?;
+                    }
+                    Ok(())
+                })
+            })
+        });
+    SqlxSqliteConnector::connect(opt)
+        .await
+        .map_err(driver_op_error)
+}
+
 async fn apply_pragmas(db: &DatabaseConnection, pragmas: &[&str]) -> Result<(), StorageError> {
     for pragma in pragmas {
         db.execute_sql(pragma).await.map_err(driver_op_error)?;
@@ -1422,6 +1492,11 @@ async fn apply_pragmas(db: &DatabaseConnection, pragmas: &[&str]) -> Result<(), 
 fn sqlite_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     format!("sqlite://{raw}?mode=rwc")
+}
+
+fn sqlite_reader_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    format!("sqlite://{raw}?mode=ro")
 }
 
 fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, StorageError> {
@@ -1447,9 +1522,11 @@ fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, St
     let resolved_active = crate::resolve_path_without_creating(active_db)?;
     let active_wal = PathBuf::from(format!("{}-wal", resolved_active.display()));
     let active_shm = PathBuf::from(format!("{}-shm", resolved_active.display()));
-    if resolved_target == resolved_active
-        || resolved_target == active_wal
-        || resolved_target == active_shm
+    let active_journal = PathBuf::from(format!("{}-journal", resolved_active.display()));
+    if paths_refer_to_same_file(&resolved_target, &resolved_active)
+        || paths_refer_to_same_file(&resolved_target, &active_wal)
+        || paths_refer_to_same_file(&resolved_target, &active_shm)
+        || paths_refer_to_same_file(&resolved_target, &active_journal)
     {
         return Err(StorageError::InvalidBackupTarget {
             path: target.to_path_buf(),
@@ -1459,8 +1536,37 @@ fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, St
     Ok(resolved_target)
 }
 
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let normalize = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        normalize(left) == normalize(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn opt_str_value(opt: Option<String>) -> SeaValue {
     SeaValue::String(opt)
+}
+
+/// Removes NUL bytes (which truncate C strings inside `SQLite` FTS5) and replaces other ASCII/Unicode
+/// control characters with spaces so user search terms never trigger FTS5 syntax errors.
+fn sanitize_search_query(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch.is_control() {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.trim().to_owned()
 }
 
 fn build_fts5_phrase_query(raw: &str) -> String {
@@ -1572,6 +1678,13 @@ fn driver_db_err(err: sea_orm::DbErr) -> DbError {
 
 fn driver_op_error(err: sea_orm::DbErr) -> StorageError {
     StorageError::Database(Box::new(driver_db_err(err)))
+}
+
+fn driver_close_error(err: sea_orm::DbErr) -> StorageError {
+    StorageError::Database(Box::new(DbError::Driver(aster_forge_db::DriverError::new(
+        aster_forge_db::DriverStage::Close,
+        err,
+    ))))
 }
 
 fn map_sea_err(err: sea_orm::DbErr) -> SolenError {

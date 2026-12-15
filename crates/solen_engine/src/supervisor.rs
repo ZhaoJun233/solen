@@ -273,6 +273,8 @@ pub struct ConversationSupervisor {
     actors: Mutex<BTreeMap<ConversationKey, ActorSlot>>,
     counters: Arc<BackpressureCounters>,
     accepting: AtomicBool,
+    reaper_cancel: CancellationToken,
+    reaper_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ConversationSupervisor {
@@ -285,12 +287,14 @@ impl ConversationSupervisor {
         ports: Arc<EnginePorts>,
     ) -> Self {
         let semaphore = guard.inflight_semaphore();
+        let root_cancel = CancellationToken::new();
+        let reaper_cancel = root_cancel.child_token();
         let shared = Arc::new(ActorSharedContext {
             settings,
             pacing,
             ports,
             semaphore,
-            root_cancel: CancellationToken::new(),
+            root_cancel,
             trace_seq: Arc::new(AtomicU64::new(1)),
             background_tasks: Arc::new(Mutex::new(Vec::new())),
         });
@@ -300,7 +304,44 @@ impl ConversationSupervisor {
             actors: Mutex::new(BTreeMap::new()),
             counters: Arc::new(BackpressureCounters::default()),
             accepting: AtomicBool::new(true),
+            reaper_cancel,
+            reaper_task: Mutex::new(None),
         }
+    }
+
+    /// Starts a periodic idle-actor eviction task bound to this supervisor's lifecycle.
+    ///
+    /// Idempotent: calling more than once keeps the existing reaper task. Stops cleanly and is
+    /// joined inside [`Self::shutdown`].
+    pub fn start_idle_reaper(self: &Arc<Self>, interval: Duration) {
+        let Ok(mut slot) = self.reaper_task.lock() else {
+            return;
+        };
+        if slot.is_some() || !self.accepting.load(Ordering::Acquire) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let cancel = self.reaper_cancel.clone();
+        let tick_every = interval.max(Duration::from_millis(10));
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tick_every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick so reaping starts after one full interval.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Some(sup) = weak.upgrade() else {
+                            break;
+                        };
+                        let _reaped = sup.reap_idle_actors().await;
+                    }
+                }
+            }
+        });
+        *slot = Some(handle);
     }
 
     /// Returns the number of currently active conversation actors.
@@ -367,8 +408,7 @@ impl ConversationSupervisor {
             reply_tx,
         };
 
-        let mailbox = self.get_or_spawn_actor(&inbound.conversation_key, now_unix);
-        if let Err(returned) = mailbox.enqueue(work) {
+        if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, now_unix, work) {
             drop(returned.reply_tx.send(Err(SolenError::Cancelled {
                 component: "engine",
             })));
@@ -426,13 +466,26 @@ impl ConversationSupervisor {
     }
 
     /// Deterministically drains all active turns within `grace`, cancels stragglers, and joins all
-    /// actor and background compaction tasks (zero leaked tasks).
+    /// actor, idle-reaper, and background compaction tasks (zero leaked tasks).
     pub async fn shutdown(&self, grace: Duration) {
-        self.accepting.store(false, Ordering::Release);
+        self.reaper_cancel.cancel();
+        let reaper_handle = self
+            .reaper_task
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = reaper_handle {
+            drop(handle.await);
+        }
 
-        let slots: Vec<ActorSlot> = match self.actors.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard).into_values().collect(),
-            Err(_) => Vec::new(),
+        // Flip `accepting` under `actors` lock so no concurrent `submit()` can spawn an orphan
+        // actor after the map is drained.
+        let slots: Vec<ActorSlot> = if let Ok(mut guard) = self.actors.lock() {
+            self.accepting.store(false, Ordering::Release);
+            std::mem::take(&mut *guard).into_values().collect()
+        } else {
+            self.accepting.store(false, Ordering::Release);
+            Vec::new()
         };
         for slot in &slots {
             slot.mailbox.close();
@@ -476,39 +529,61 @@ impl ConversationSupervisor {
         }
     }
 
-    fn get_or_spawn_actor(&self, key: &ConversationKey, now_unix: i64) -> Arc<BoundedMailbox> {
-        if let Ok(mut guard) = self.actors.lock() {
-            if let Some(existing) = guard.get(key) {
-                existing.last_active_unix.store(now_unix, Ordering::Release);
-                return Arc::clone(&existing.mailbox);
-            }
-            let mailbox = Arc::new(BoundedMailbox::new(
-                self.shared.settings.mailbox_capacity,
-                Arc::clone(&self.counters),
-            ));
-            let last_active_unix = Arc::new(AtomicI64::new(now_unix));
-            let cancel = self.shared.root_cancel.child_token();
-            let handle = spawn_conversation_actor(
-                Arc::clone(&mailbox),
-                Arc::clone(&last_active_unix),
-                cancel.clone(),
-                Arc::clone(&self.shared),
-            );
-            guard.insert(
-                key.clone(),
-                ActorSlot {
-                    mailbox: Arc::clone(&mailbox),
-                    last_active_unix,
-                    cancel,
-                    handle,
-                },
-            );
-            return mailbox;
+    /// Atomically looks up (or spawns) the actor slot and enqueues `work` while holding
+    /// `self.actors`, eliminating the TOCTOU window with [`Self::reap_idle_actors`] and
+    /// [`Self::shutdown`].
+    ///
+    /// Lock order invariant: `self.actors` -> `mailbox.inner` (never reversed).
+    fn enqueue_on_actor(
+        &self,
+        key: &ConversationKey,
+        now_unix: i64,
+        work: TurnWork,
+    ) -> Result<(), Box<TurnWork>> {
+        let Ok(mut guard) = self.actors.lock() else {
+            return Err(Box::new(work));
+        };
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(Box::new(work));
         }
-        Arc::new(BoundedMailbox::new(
+
+        let work = if let Some(existing) = guard.get(key) {
+            existing.last_active_unix.store(now_unix, Ordering::Release);
+            match existing.mailbox.enqueue(work) {
+                Ok(()) => return Ok(()),
+                Err(returned) => {
+                    // Defensive recovery: replace closed slot before releasing `self.actors`.
+                    let _stale = guard.remove(key);
+                    *returned
+                }
+            }
+        } else {
+            work
+        };
+
+        let mailbox = Arc::new(BoundedMailbox::new(
             self.shared.settings.mailbox_capacity,
             Arc::clone(&self.counters),
-        ))
+        ));
+        let last_active_unix = Arc::new(AtomicI64::new(now_unix));
+        let cancel = self.shared.root_cancel.child_token();
+        let handle = spawn_conversation_actor(
+            Arc::clone(&mailbox),
+            Arc::clone(&last_active_unix),
+            cancel.clone(),
+            Arc::clone(&self.shared),
+        );
+        let result = mailbox.enqueue(work);
+        guard.insert(
+            key.clone(),
+            ActorSlot {
+                mailbox,
+                last_active_unix,
+                cancel,
+                handle,
+            },
+        );
+        result
     }
 }
 
@@ -594,8 +669,30 @@ async fn execute_turn(
         }
     };
 
+    let direct_allowlist = if work.direct_allowlisted {
+        DirectAllowlist::Allowlisted
+    } else {
+        DirectAllowlist::NotAllowlisted
+    };
     let visible_tools = shared.ports.tools.as_ref().map_or_else(Vec::new, |reg| {
         reg.list_for_scope(&work.inbound.conversation_key, work.role)
+            .into_iter()
+            .filter(|spec| {
+                let grant = if work.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
+                    ToolGrant::ExplicitlyAllowed
+                } else {
+                    ToolGrant::NotGranted
+                };
+                evaluate_tool_access(&ToolAccessRequest {
+                    conversation_key: &work.inbound.conversation_key,
+                    role: work.role,
+                    chat_visibility: work.inbound.visibility,
+                    direct_allowlist,
+                    tool_mutability: spec.mutability,
+                    tool_grant: grant,
+                }) == ToolAccessDecision::Allow
+            })
+            .collect()
     });
     let assembled = assemble_context(
         &shared.settings,
@@ -705,9 +802,9 @@ async fn run_llm_and_tool_loop(
             let mutability = spec.map_or(solen_core::policy::ToolMutability::Mutating, |s| {
                 s.mutability
             });
-            let grant = if spec.is_some()
-                && (work.allowed_tools.is_empty()
-                    || work.allowed_tools.iter().any(|t| t == &call.tool_name))
+            // Fail-Closed: tools require explicit membership in `work.allowed_tools`;
+            // an empty list (`[]`) never grants implicit access.
+            let grant = if spec.is_some() && work.allowed_tools.iter().any(|t| t == &call.tool_name)
             {
                 ToolGrant::ExplicitlyAllowed
             } else {
