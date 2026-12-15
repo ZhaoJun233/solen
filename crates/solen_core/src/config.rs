@@ -1305,11 +1305,23 @@ fn validate_onebot_v11(ob: &OneBotV11Config) -> Result<(), ConfigError> {
             }
         })?;
     }
-    let rev_path = ob.reverse_ws_path.trim();
-    if !rev_path.starts_with('/') || rev_path.chars().any(char::is_whitespace) {
+    let path = ob.reverse_ws_path.as_str();
+    if !path.starts_with('/')
+        || matches!(
+            path,
+            "/" | "/healthz" | "/readyz" | "/metrics" | "/web/assets"
+        )
+        || path.starts_with("/web/assets/")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+        || path
+            .split('/')
+            .skip(1)
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
         return Err(ConfigError::InvalidChannelSetting {
-            detail: "onebot_v11.reverse_ws_path must start with '/' and contain no whitespace"
-                .to_owned(),
+            detail: "onebot_v11.reverse_ws_path must be a non-reserved literal route".to_owned(),
         });
     }
     validate_onebot_enabled_requirements(ob)
@@ -1537,6 +1549,32 @@ mod tests {
             bad_rounds.validate_with_policy(PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidEngineSetting { .. })
         ));
+    }
+
+    #[test]
+    fn reverse_ws_route_must_be_literal_and_disjoint_from_control_routes() {
+        for path in [
+            "/healthz",
+            "/readyz",
+            "/metrics",
+            "/web/assets",
+            "/web/assets/main.js",
+            "/ws/{id}",
+            "/ws/{*tail}",
+            "/ws/:id",
+            "/ws/*",
+            "/ws/}",
+            "/ws?x",
+            " /ws",
+            "/../metrics",
+        ] {
+            let ob = super::OneBotV11Config {
+                reverse_ws_path: path.into(),
+                ..Default::default()
+            };
+            assert!(super::validate_onebot_v11(&ob).is_err(), "{path}");
+        }
+        assert!(super::validate_onebot_v11(&super::OneBotV11Config::default()).is_ok());
     }
 
     #[test]

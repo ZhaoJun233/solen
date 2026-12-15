@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use futures_util::SinkExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::config::{
@@ -39,6 +39,273 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+struct CaptureWs(tokio::sync::mpsc::Sender<InboundMessage>);
+
+impl solen_core::ports::InboundDispatchPort for CaptureWs {
+    fn dispatch(
+        &self,
+        message: InboundMessage,
+    ) -> solen_core::ports::BoxFuture<'_, Result<(), solen_core::error::SolenError>> {
+        Box::pin(async move {
+            self.0.send(message).await.expect("test receiver");
+            Ok(())
+        })
+    }
+}
+
+fn ws_message(id: i64, message: impl Into<Value>) -> ClientWsMsg {
+    let message = message.into();
+    ClientWsMsg::Text(
+        json!({
+            "post_type":"message", "message_type":"private", "self_id":10000,
+            "user_id":id, "message_id":id, "message":message
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+async fn exchange_quote<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    peer: &mut tokio_tungstenite::WebSocketStream<S>,
+    capture: Option<&mut tokio::sync::mpsc::Receiver<InboundMessage>>,
+) {
+    let reply = json!([{"type":"reply", "data":{"id":"10003"}}, {"type":"text","data":{"text":"question"}}]);
+    peer.send(ws_message(10001, reply))
+        .await
+        .expect("send reply");
+    let request = peer.next().await.expect("get_msg").expect("frame");
+    let action: Value = serde_json::from_str(request.to_text().expect("text")).expect("action");
+    assert_eq!(action.get("action"), Some(&json!("get_msg")));
+    assert_eq!(action.pointer("/params/message_id"), Some(&json!(10003)));
+    let Some(rx) = capture else { return }; // Leave the lookup pending across shutdown.
+    peer.send(ws_message(10002, json!("other conversation")))
+        .await
+        .expect("send interleaved");
+    let other = rx.recv().await.expect("independent dispatch");
+    assert_eq!(other.sender_id, "10002");
+    let response = json!({"status":"ok", "retcode":0, "echo":action.get("echo"), "data":{"message":"preview-10003"}});
+    peer.send(ClientWsMsg::Text(response.to_string().into()))
+        .await
+        .expect("send response");
+    let quoted = rx.recv().await.expect("quoted dispatch");
+    assert!(quoted.blocks.iter().any(|block| matches!(block,
+        ContentBlock::QuoteRef { quoted_message_id, preview: Some(text) } if quoted_message_id == "10003" && text == "preview-10003")));
+}
+
+async fn exercise_pure_ws(mode: OneBotConnectionMode) {
+    let dir = TempDir::new().expect("temp");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let addr = listener.local_addr().expect("addr");
+    let mut cfg = base_config(dir.path().to_path_buf(), addr);
+    cfg.channels.onebot_v11 = OneBotV11Config {
+        enabled: true,
+        mode,
+        http_api_url: None,
+        http_timeout_ms: 10_000,
+        ws_url: (mode == OneBotConnectionMode::ForwardWs).then(|| format!("ws://{addr}/ws")),
+        access_token_ref: (mode == OneBotConnectionMode::ReverseWs)
+            .then(|| "onebot_access_token".to_owned()),
+        ..OneBotV11Config::default()
+    };
+    // First retain the actual engine sink, then re-open the very same directory for capture.
+    for inspect_preview in [false, true] {
+        let server = prepare_server_with_storage_options(
+            &cfg,
+            Arc::new(VirtualClock::new(1_700_000_000)),
+            test_storage_options(),
+        )
+        .await
+        .expect("prepare without stale instance lock");
+        let endpoint = server.local_addr();
+        let shutdown = server.shutdown_token();
+        let onebot = server.onebot_channel().expect("onebot");
+        let weak = Arc::downgrade(onebot);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        if inspect_preview {
+            onebot.set_inbound_sink(Arc::new(CaptureWs(tx)));
+        }
+        if mode == OneBotConnectionMode::ReverseWs {
+            server
+                .storage()
+                .put(
+                    "onebot_access_token",
+                    &SecretValue::new("test-token"),
+                    1_700_000_000,
+                )
+                .await
+                .expect("fixture secret");
+        }
+        let running = tokio::spawn(server.run());
+        let mut peer = if mode == OneBotConnectionMode::ForwardWs {
+            let (stream, _) = listener.accept().await.expect("forward client");
+            tokio_tungstenite::accept_async(tokio_tungstenite::MaybeTlsStream::Plain(stream))
+                .await
+                .expect("upgrade")
+        } else {
+            let mut request = format!("ws://{endpoint}/channels/onebot/ws")
+                .into_client_request()
+                .expect("reverse request");
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                "Bearer test-token".parse().expect("test header"),
+            );
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("reverse client")
+                .0
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            exchange_quote(&mut peer, inspect_preview.then_some(&mut rx)),
+        )
+        .await
+        .expect("quote and other message must finish before API timeout");
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(4), running)
+            .await
+            .expect("shutdown with socket open")
+            .expect("join")
+            .expect("clean shutdown");
+        assert_eq!(weak.strong_count(), 0, "channel retained after shutdown");
+        drop(peer);
+    }
+}
+
+#[tokio::test]
+async fn forward_ws_pure_quote_parallel_dispatch_and_immediate_reopen() {
+    tokio::time::timeout(
+        Duration::from_secs(25),
+        exercise_pure_ws(OneBotConnectionMode::ForwardWs),
+    )
+    .await
+    .expect("forward lifecycle");
+}
+
+#[tokio::test]
+async fn reverse_ws_pure_quote_parallel_dispatch_and_immediate_reopen() {
+    tokio::time::timeout(
+        Duration::from_secs(25),
+        exercise_pure_ws(OneBotConnectionMode::ReverseWs),
+    )
+    .await
+    .expect("reverse lifecycle");
+}
+
+struct HeldImage(tokio::sync::mpsc::Sender<()>, Arc<tokio::sync::Semaphore>);
+
+impl solen_channels::ImageFetchPort for HeldImage {
+    fn fetch_image<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+    ) -> solen_core::ports::BoxFuture<
+        'a,
+        Result<solen_core::content::BoundedImage, solen_channels::ImageFetchError>,
+    > {
+        Box::pin(async move {
+            let _active = self.1.try_acquire().expect("bounded fetch concurrency");
+            self.0.send(()).await.expect("image started");
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn slow_image_does_not_block_ws_quote_and_is_joined_on_cancel() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (started, mut seen) = tokio::sync::mpsc::channel(1);
+    let active = Arc::new(tokio::sync::Semaphore::new(1));
+    let channel = Arc::new(
+        solen_channels::OneBotV11Channel::new(
+            OneBotV11Config {
+                enabled: true,
+                mode: OneBotConnectionMode::ForwardWs,
+                ws_url: Some(format!("ws://{addr}/ws")),
+                ..OneBotV11Config::default()
+            },
+            solen_channels::OneBotChannelDeps {
+                time_source: Arc::new(VirtualClock::new(1_700_000_000)),
+                secret_store: None,
+                inbound_sink: Some(Arc::new(CaptureWs(tx))),
+                image_fetcher: Some(Arc::new(HeldImage(started, Arc::clone(&active)))),
+            },
+        )
+        .expect("channel"),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = channel.spawn_forward_ws(stop.clone());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (stream, _) = listener.accept().await.expect("forward");
+        let mut peer = tokio_tungstenite::accept_async(stream).await.expect("upgrade");
+        peer.send(ws_message(10004, json!([{"type":"image", "data":{"url":"https://example.com/test.png","file":"test.png"}}]))).await.expect("send image");
+        seen.recv().await.expect("fetch started");
+        exchange_quote(&mut peer, Some(&mut rx)).await;
+        assert_eq!(active.available_permits(), 0);
+        stop.cancel();
+        task.await.expect("joined");
+        assert_eq!(active.available_permits(), 1);
+    }).await.expect("image must not stall the socket");
+}
+
+#[tokio::test]
+async fn invalid_forward_header_never_opens_a_socket() {
+    let dir = TempDir::new().expect("temp");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = base_config(dir.path().to_path_buf(), addr);
+    let server = prepare_server_with_storage_options(
+        &cfg,
+        Arc::new(VirtualClock::new(1_700_000_000)),
+        test_storage_options(),
+    )
+    .await
+    .expect("prepare");
+    server
+        .storage()
+        .put(
+            "onebot_access_token",
+            &SecretValue::new("test\r\ninvalid"),
+            1_700_000_000,
+        )
+        .await
+        .expect("fixture secret");
+    let channel = Arc::new(
+        solen_channels::OneBotV11Channel::new(
+            OneBotV11Config {
+                enabled: true,
+                mode: OneBotConnectionMode::ForwardWs,
+                ws_url: Some(format!("ws://{addr}/ws")),
+                access_token_ref: Some("onebot_access_token".into()),
+                reconnect_initial_ms: 50,
+                reconnect_max_ms: 100,
+                ..OneBotV11Config::default()
+            },
+            solen_channels::OneBotChannelDeps {
+                time_source: Arc::new(VirtualClock::new(1_700_000_000)),
+                secret_store: Some(Arc::new(server.storage().clone())),
+                inbound_sink: None,
+                image_fetcher: None,
+            },
+        )
+        .expect("channel"),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = Arc::clone(&channel).spawn_forward_ws(stop.clone());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .is_err()
+    );
+    assert!(channel.metrics_snapshot().reconnects > 0);
+    stop.cancel();
+    task.await.expect("joined");
+    drop(channel);
+    server.shutdown_token().cancel();
+    server.run().await.expect("shutdown");
+}
 
 struct VirtualClock(AtomicI64);
 impl VirtualClock {

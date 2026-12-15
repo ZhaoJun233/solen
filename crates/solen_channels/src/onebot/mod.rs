@@ -23,7 +23,7 @@ use solen_core::ports::{
 };
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -279,9 +279,10 @@ impl OneBotV11Channel {
         };
         match self.resolve_configured_token().await {
             Ok(Some(token)) => {
-                if let Ok(header_val) = format!("Bearer {token}").parse() {
-                    request.headers_mut().insert(AUTHORIZATION, header_val);
-                }
+                let mut header_val =
+                    http::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+                header_val.set_sensitive(true);
+                request.headers_mut().insert(AUTHORIZATION, header_val);
             }
             Ok(None) => {}
             Err(err) => {
@@ -333,6 +334,7 @@ impl OneBotV11Channel {
         let conn_id = self.register_ws_connection(sender);
         let heartbeat_timeout = Duration::from_secs(self.config.heartbeat_timeout_secs.max(5));
         let mut had_traffic = false;
+        let mut inbound = JoinSet::new();
 
         loop {
             tokio::select! {
@@ -341,11 +343,12 @@ impl OneBotV11Channel {
                     drop(tokio::time::timeout(Duration::from_millis(500), ws_sink.send(WsMessage::Close(None))).await);
                     break;
                 }
+                Some(_) = inbound.join_next(), if !inbound.is_empty() => {}
                 maybe_out = out_rx.recv() => {
                     let Some(payload) = maybe_out else {
                         break;
                     };
-                    if ws_sink.send(WsMessage::Text(payload.into())).await.is_err() {
+                    if !matches!(session_cancel.run_until_cancelled(ws_sink.send(WsMessage::Text(payload.into()))).await, Some(Ok(()))) {
                         break;
                     }
                 }
@@ -356,13 +359,16 @@ impl OneBotV11Channel {
                         }
                         break;
                     };
-                    if !self.process_ws_frame(frame_res, &mut ws_sink, &mut had_traffic).await {
+                    if session_cancel.run_until_cancelled(self.process_ws_frame(
+                        frame_res, &mut ws_sink, &mut had_traffic, &mut inbound, conn_id
+                    )).await != Some(true) {
                         break;
                     }
                 }
             }
         }
 
+        inbound.shutdown().await;
         self.unregister_ws_connection(conn_id);
         if had_traffic {
             SessionExit::HadTraffic
@@ -372,10 +378,12 @@ impl OneBotV11Channel {
     }
 
     async fn process_ws_frame<S>(
-        &self,
+        self: &Arc<Self>,
         frame_res: Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
         ws_sink: &mut S,
         had_traffic: &mut bool,
+        inbound: &mut JoinSet<()>,
+        conn_id: u64,
     ) -> bool
     where
         S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -383,12 +391,25 @@ impl OneBotV11Channel {
         match frame_res {
             Ok(WsMessage::Text(text)) => {
                 *had_traffic = true;
-                self.touch_heartbeat();
-                if let Err(err) = self.handle_inbound_text_frame(text.to_string()).await {
-                    aster_forge_logging::warn!(
+                match Arc::clone(self).prepare_text_frame(conn_id, text.to_string()) {
+                    Ok(Some(work)) if inbound.len() < solen_core::ports::MAX_WS_INBOUND_TASKS => {
+                        inbound.spawn(async move {
+                            if let Err(err) = work.await {
+                                aster_forge_logging::warn!(
+                                    error_kind = err.kind().as_str(),
+                                    "onebot inbound dispatch failed"
+                                );
+                            }
+                        });
+                    }
+                    Ok(Some(_)) => aster_forge_logging::warn!(
+                        "onebot inbound capacity exceeded; dropping message"
+                    ),
+                    Ok(None) => {}
+                    Err(err) => aster_forge_logging::warn!(
                         error_kind = err.kind().as_str(),
-                        "onebot forward_ws frame handling error"
-                    );
+                        "invalid onebot frame"
+                    ),
                 }
                 true
             }
@@ -581,6 +602,13 @@ impl OneBotV11Channel {
     /// # Errors
     /// Returns [`SolenError`] if frame size exceeds the hard ceiling or inbound dispatch fails.
     pub async fn handle_inbound_text_frame(&self, raw: String) -> Result<(), SolenError> {
+        if let Some(event) = self.route_frame(&raw)? {
+            self.handle_message_event(event).await?;
+        }
+        Ok(())
+    }
+
+    fn route_frame(&self, raw: &str) -> Result<Option<OneBotMessageEvent>, SolenError> {
         if raw.len() > self.config.max_ws_frame_bytes {
             return Err(SolenError::PolicyDenied {
                 component: "channels",
@@ -588,10 +616,10 @@ impl OneBotV11Channel {
             });
         }
         self.touch_heartbeat();
-        match parse_onebot_frame(&raw) {
+        match parse_onebot_frame(raw) {
             OneBotFrame::Meta(meta) => {
                 self.handle_meta_event(&meta);
-                Ok(())
+                Ok(None)
             }
             OneBotFrame::ApiResponse(resp) => {
                 if let Ok(mut pending) = self.pending_actions.lock()
@@ -599,10 +627,10 @@ impl OneBotV11Channel {
                 {
                     drop(waiter.send(resp));
                 }
-                Ok(())
+                Ok(None)
             }
-            OneBotFrame::Message(event) => self.handle_message_event(event).await,
-            OneBotFrame::Ignored => Ok(()),
+            OneBotFrame::Message(event) => Ok(Some(event)),
+            OneBotFrame::Ignored => Ok(None),
         }
     }
 
@@ -755,6 +783,12 @@ impl OneBotV11Channel {
                 detail: "configured onebot access_token_ref resolved to empty secret".to_owned(),
             });
         };
+        if secret.expose().chars().any(char::is_control) {
+            return Err(SolenError::Permanent {
+                component: "channels",
+                detail: "invalid onebot token characters".to_owned(),
+            });
+        }
         let val = secret.expose().trim();
         if val.is_empty() {
             return Err(SolenError::Permanent {
@@ -875,6 +909,19 @@ impl ChannelOutboundPort for OneBotV11Channel {
 }
 
 impl ReverseWsIngressPort for OneBotV11Channel {
+    fn prepare_text_frame(
+        self: Arc<Self>,
+        _connection_id: u64,
+        payload: String,
+    ) -> Result<Option<BoxFuture<'static, Result<(), SolenError>>>, SolenError> {
+        let Some(event) = self.route_frame(&payload)? else {
+            return Ok(None);
+        };
+        Ok(Some(Box::pin(async move {
+            self.handle_message_event(event).await
+        })))
+    }
+
     fn channel_kind(&self) -> ChannelKind {
         ChannelKind::QqPrivate
     }

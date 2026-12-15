@@ -48,6 +48,7 @@ pub struct ControlPlaneState {
     ready: Arc<AtomicBool>,
     probes: Arc<Vec<Arc<dyn ReadinessProbe>>>,
     reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
+    sessions: tokio::sync::watch::Sender<()>,
     shutdown_token: CancellationToken,
 }
 
@@ -71,6 +72,7 @@ impl ControlPlaneState {
             ready: Arc::new(AtomicBool::new(true)),
             probes: Arc::new(probes),
             reverse_ws: None,
+            sessions: tokio::sync::watch::channel(()).0,
             shutdown_token: CancellationToken::new(),
         }
     }
@@ -87,6 +89,12 @@ impl ControlPlaneState {
     pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
         self.shutdown_token = shutdown_token;
         self
+    }
+
+    /// After HTTP admission stops, wait for upgraded sockets and their message handlers.
+    pub async fn drain_reverse_ws(&self) {
+        self.shutdown_token.cancel();
+        self.sessions.closed().await;
     }
 
     /// Updates the top-level operational readiness gate (for example during graceful shutdown).
@@ -216,11 +224,19 @@ async fn reverse_ws_upgrade(
         return no_store_response(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
+    // Register before handing off to Axum: shutdown may race the upgrade callback itself.
+    let lease = state.sessions.subscribe();
+    if state.shutdown_token.is_cancelled() {
+        return no_store_response(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    }
     let max_bytes = port.max_frame_bytes();
     let shutdown = state.shutdown_token.clone();
     ws.max_frame_size(max_bytes)
         .max_message_size(max_bytes)
-        .on_upgrade(move |socket| drive_reverse_ws_session(socket, port, max_bytes, shutdown))
+        .on_upgrade(move |socket| async move {
+            drive_reverse_ws_session(socket, port, max_bytes, shutdown).await;
+            drop(lease);
+        })
 }
 
 async fn drive_reverse_ws_session(
@@ -237,6 +253,7 @@ async fn drive_reverse_ws_session(
         close_cancel: session_cancel.clone(),
     });
     let conn_id = port.on_connected(sender);
+    let mut inbound = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -245,11 +262,12 @@ async fn drive_reverse_ws_session(
                 drop(tokio::time::timeout(Duration::from_millis(500), ws_sink.send(WsMessage::Close(None))).await);
                 break;
             }
+            Some(_) = inbound.join_next(), if !inbound.is_empty() => {}
             maybe_out = out_rx.recv() => {
                 let Some(payload) = maybe_out else {
                     break;
                 };
-                if ws_sink.send(WsMessage::Text(payload.into())).await.is_err() {
+                if !matches!(session_cancel.run_until_cancelled(ws_sink.send(WsMessage::Text(payload.into()))).await, Some(Ok(()))) {
                     break;
                 }
             }
@@ -263,15 +281,21 @@ async fn drive_reverse_ws_session(
                             aster_forge_logging::warn!("reverse websocket frame exceeded hard byte limit; closing");
                             break;
                         }
-                        if let Err(err) = port.on_text_frame(conn_id, text.to_string()).await {
-                            aster_forge_logging::warn!(
-                                error_kind = err.kind().as_str(),
-                                "reverse websocket inbound frame handler error"
-                            );
+                        match Arc::clone(&port).prepare_text_frame(conn_id, text.to_string()) {
+                            Ok(Some(work)) if inbound.len() < solen_core::ports::MAX_WS_INBOUND_TASKS => {
+                                inbound.spawn(async move {
+                                    if let Err(err) = work.await {
+                                        aster_forge_logging::warn!(error_kind = err.kind().as_str(), "reverse websocket dispatch failed");
+                                    }
+                                });
+                            }
+                            Ok(Some(_)) => aster_forge_logging::warn!("reverse websocket inbound capacity exceeded; dropping message"),
+                            Ok(None) => {}
+                            Err(err) => aster_forge_logging::warn!(error_kind = err.kind().as_str(), "invalid reverse websocket frame"),
                         }
                     }
                     WsMessage::Ping(data) => {
-                        if ws_sink.send(WsMessage::Pong(data)).await.is_err() {
+                        if !matches!(session_cancel.run_until_cancelled(ws_sink.send(WsMessage::Pong(data))).await, Some(Ok(()))) {
                             break;
                         }
                     }
@@ -282,6 +306,7 @@ async fn drive_reverse_ws_session(
         }
     }
 
+    inbound.shutdown().await;
     port.on_disconnected(conn_id);
 }
 

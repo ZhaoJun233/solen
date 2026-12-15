@@ -809,6 +809,9 @@ pub trait ChannelOutboundPort: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, SolenError>>;
 }
 
+/// Maximum number of pending message handlers per socket; control traffic bypasses this limit.
+pub const MAX_WS_INBOUND_TASKS: usize = 16;
+
 /// Inbound message dispatch port decoupling Layer 1 channel adapters from Layer 2 `solen_engine`.
 pub trait InboundDispatchPort: Send + Sync {
     /// Submits a normalized [`InboundMessage`] into the Bot dialogue pipeline.
@@ -836,7 +839,21 @@ pub trait WsFrameSender: Send + Sync {
 }
 
 /// Reverse `WebSocket` ingress port decoupling Layer 2 `solen_control` from Layer 1 channel adapters.
-pub trait ReverseWsIngressPort: Send + Sync {
+pub trait ReverseWsIngressPort: Send + Sync + 'static {
+    /// Handle control frames immediately, returning only deferred work for the session pool.
+    ///
+    /// # Errors
+    /// Returns the adapter's validation error before any work is queued.
+    fn prepare_text_frame(
+        self: std::sync::Arc<Self>,
+        connection_id: u64,
+        payload: String,
+    ) -> Result<Option<BoxFuture<'static, Result<(), SolenError>>>, SolenError> {
+        Ok(Some(Box::pin(async move {
+            self.on_text_frame(connection_id, payload).await
+        })))
+    }
+
     /// Channel kind served by this reverse `WebSocket` endpoint.
     fn channel_kind(&self) -> ChannelKind;
     /// Control-plane route path (for example `"/channels/onebot/ws"`).

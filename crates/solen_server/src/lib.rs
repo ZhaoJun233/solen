@@ -110,6 +110,26 @@ pub enum ServerError {
     Runtime(#[from] AsterRuntimeError),
 }
 
+// The engine owns the outbound channel map, so the return edge must not keep it alive.
+struct EngineSink(std::sync::Weak<EngineRuntime>);
+
+impl InboundDispatchPort for EngineSink {
+    fn dispatch(
+        &self,
+        message: solen_core::ports::InboundMessage,
+    ) -> solen_core::ports::BoxFuture<'_, Result<(), solen_core::error::SolenError>> {
+        Box::pin(async move {
+            let engine = self
+                .0
+                .upgrade()
+                .ok_or(solen_core::error::SolenError::Cancelled {
+                    component: "server",
+                })?;
+            engine.dispatch(message).await
+        })
+    }
+}
+
 /// Prepared `solend` runtime bound to a TCP socket with live storage, providers, tools, and engine.
 pub struct PreparedServer {
     local_addr: SocketAddr,
@@ -118,7 +138,7 @@ pub struct PreparedServer {
     metrics: MetricsProvider,
     control_state: ControlPlaneState,
     storage: SolenStorage,
-    engine: EngineRuntime,
+    engine: Arc<EngineRuntime>,
     tool_registry: Arc<ToolRegistry>,
     #[cfg(feature = "reminders")]
     reminder_dispatcher: Option<Arc<ReminderDispatcher>>,
@@ -146,7 +166,7 @@ impl PreparedServer {
 
     /// Returns a reference to the live Layer 2 [`EngineRuntime`].
     #[must_use]
-    pub const fn engine(&self) -> &EngineRuntime {
+    pub fn engine(&self) -> &EngineRuntime {
         &self.engine
     }
 
@@ -197,6 +217,7 @@ impl PreparedServer {
         let control_state = self.control_state;
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
+        control_state.drain_reverse_ws().await;
 
         // Shutdown order:
         // 1) HTTP/Reverse WS (runtime.run) -> 2) OneBot Forward WS -> 3) ReminderDispatcher
@@ -204,7 +225,7 @@ impl PreparedServer {
         // -> 6) SQLite WAL checkpoint -> 7) Metrics.
         if let Some((ob_cancel, ob_handle)) = self.onebot_forward_task {
             ob_cancel.cancel();
-            drop(tokio::time::timeout(Duration::from_secs(5), ob_handle).await);
+            drop(ob_handle.await);
         }
 
         #[cfg(feature = "reminders")]
@@ -348,16 +369,16 @@ pub async fn prepare_server_with_storage_options(
     );
 
     let outbound_map = channel_router.channel_map();
-    let engine = build_engine_runtime(
+    let engine = Arc::new(build_engine_runtime(
         config,
         &storage_arc,
         &providers,
         &tool_registry,
         outbound_map.clone(),
         Arc::clone(&time_source),
-    );
+    ));
     if let Some(ref onebot) = onebot_channel {
-        onebot.set_inbound_sink(Arc::new(engine.clone()) as Arc<dyn InboundDispatchPort>);
+        onebot.set_inbound_sink(Arc::new(EngineSink(Arc::downgrade(&engine))));
     }
 
     let probes = build_readiness_probes(
