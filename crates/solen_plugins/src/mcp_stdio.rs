@@ -18,8 +18,8 @@ use solen_core::config::{McpServerConfig, McpTransportConfig};
 use solen_core::error::SolenError;
 use solen_core::policy::ToolMutability;
 use solen_core::ports::{
-    BoxFuture, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, ToolCallContext, ToolName, ToolOutput,
-    ToolProvider, ToolSpec,
+    BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, ToolCallContext, ToolName,
+    ToolOutput, ToolProvider, ToolSpec,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -34,14 +34,51 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 struct StdioSession {
     child: Box<dyn ChildWrapper>,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    stderr_task: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        // Synchronously kill the whole process tree (Unix ProcessGroup / Windows JobObject) so
+        // unexpected drops (e.g. startup errors or aborted futures) never leak grandchildren.
+        drop(self.stdin.take());
+        drop(self.child.start_kill());
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Ensures an externally dropped in-flight stdio RPC future immediately tears down the child
+/// process tree and clears the session slot, preventing orphan leaks and stdio pipe desync.
+struct SessionKillOnDrop<'a> {
+    slot: tokio::sync::MutexGuard<'a, Option<StdioSession>>,
+    armed: bool,
+}
+
+impl<'a> SessionKillOnDrop<'a> {
+    const fn new(slot: tokio::sync::MutexGuard<'a, Option<StdioSession>>) -> Self {
+        Self { slot, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionKillOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.slot.take());
+        }
+    }
 }
 
 impl StdioSession {
     async fn terminate_tree(mut self) {
-        drop(self.stdin);
+        drop(self.stdin.take());
         if let Err(err) = Box::into_pin(self.child.kill()).await {
             aster_forge_logging::debug!(
                 error = %err,
@@ -49,8 +86,10 @@ impl StdioSession {
             );
         }
         let _reaped = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        self.stderr_task.abort();
-        let _joined = self.stderr_task.await;
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+            let _joined = task.await;
+        }
     }
 }
 
@@ -209,9 +248,15 @@ impl McpStdioProvider {
             });
         };
         let payload = format!("{line}\n");
+        let Some(stdin) = sess.stdin.as_mut() else {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP stdin closed".to_owned(),
+            });
+        };
         let write_res = tokio::time::timeout(self.timeout, async {
-            sess.stdin.write_all(payload.as_bytes()).await?;
-            sess.stdin.flush().await
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.flush().await
         })
         .await;
         match write_res {
@@ -237,6 +282,20 @@ impl McpStdioProvider {
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
+        self.rpc_call_with_cancel(method, params, None).await
+    }
+
+    async fn rpc_call_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<Value, SolenError> {
+        if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+            return Err(SolenError::Cancelled {
+                component: "mcp_stdio",
+            });
+        }
         let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -250,73 +309,128 @@ impl McpStdioProvider {
         })?;
         let payload = format!("{line}\n");
 
-        let mut guard = self.session.lock().await;
-        let Some(sess) = guard.as_mut() else {
-            return Err(SolenError::Transient {
-                component: "mcp_stdio",
-                detail: "stdio MCP session is no longer running".to_owned(),
-            });
-        };
-
-        let max_bytes = self.max_frame_bytes;
-        let exchange = async {
-            sess.stdin
-                .write_all(payload.as_bytes())
-                .await
-                .map_err(|err| SolenError::Transient {
-                    component: "mcp_stdio",
-                    detail: format!("stdio write failed ({})", err.kind()),
-                })?;
-            sess.stdin
-                .flush()
-                .await
-                .map_err(|err| SolenError::Transient {
-                    component: "mcp_stdio",
-                    detail: format!("stdio flush failed ({})", err.kind()),
-                })?;
-
-            // Read newline-delimited frames, skipping asynchronous server notifications until matching id arrives.
-            for _ in 0..64 {
-                let raw_line = read_bounded_line(&mut sess.stdout, max_bytes).await?;
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let val: Value =
-                    serde_json::from_str(trimmed).map_err(|_json_err| SolenError::Permanent {
+        let guard = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                () = tok.cancelled() => {
+                    return Err(SolenError::Cancelled {
                         component: "mcp_stdio",
-                        detail: "stdio MCP emitted invalid JSON frame".to_owned(),
-                    })?;
-                if val.get("id").and_then(Value::as_u64) == Some(req_id) {
-                    return extract_jsonrpc_result(&val, &self.provider_id);
+                    });
                 }
+                g = self.session.lock() => g,
             }
-            Err(SolenError::Permanent {
-                component: "mcp_stdio",
-                detail: "stdio MCP exceeded frame scan limit without matching response id"
-                    .to_owned(),
-            })
+        } else {
+            self.session.lock().await
         };
 
-        let result = tokio::time::timeout(self.timeout, exchange).await;
-        match result {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => {
-                // Terminate child process tree on protocol/framing violation or broken pipe to guarantee zero orphans.
-                if let Some(dead) = guard.take() {
+        let mut session_guard = SessionKillOnDrop::new(guard);
+        let exchange_res = {
+            let Some(sess) = session_guard.slot.as_mut() else {
+                session_guard.disarm();
+                return Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: "stdio MCP session is no longer running".to_owned(),
+                });
+            };
+            let exchange = perform_stdio_exchange(
+                sess,
+                payload.as_bytes(),
+                req_id,
+                self.max_frame_bytes,
+                &self.provider_id,
+            );
+            race_stdio_timeout_and_cancel(self.timeout, cancel, exchange).await
+        };
+        session_guard.disarm();
+
+        match exchange_res {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                // Hard kill and reap the entire process tree on timeout, cancel, framing, or pipe error.
+                if let Some(dead) = session_guard.slot.take() {
                     dead.terminate_tree().await;
                 }
                 Err(err)
             }
-            Err(_elapsed) => {
-                // Hard kill entire process tree on timeout!
-                if let Some(dead) = guard.take() {
-                    dead.terminate_tree().await;
-                }
-                Err(SolenError::Cancelled {
+        }
+    }
+}
+
+async fn perform_stdio_exchange(
+    sess: &mut StdioSession,
+    payload: &[u8],
+    req_id: u64,
+    max_bytes: usize,
+    provider_id: &str,
+) -> Result<Value, SolenError> {
+    let Some(stdin) = sess.stdin.as_mut() else {
+        return Err(SolenError::Transient {
+            component: "mcp_stdio",
+            detail: "stdio MCP stdin closed".to_owned(),
+        });
+    };
+    stdin
+        .write_all(payload)
+        .await
+        .map_err(|err| SolenError::Transient {
+            component: "mcp_stdio",
+            detail: format!("stdio write failed ({})", err.kind()),
+        })?;
+    stdin.flush().await.map_err(|err| SolenError::Transient {
+        component: "mcp_stdio",
+        detail: format!("stdio flush failed ({})", err.kind()),
+    })?;
+
+    // Read newline-delimited frames, skipping asynchronous server notifications until matching id arrives.
+    for _ in 0..64 {
+        let raw_line = read_bounded_line(&mut sess.stdout, max_bytes).await?;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value =
+            serde_json::from_str(trimmed).map_err(|_json_err| SolenError::Permanent {
+                component: "mcp_stdio",
+                detail: "stdio MCP emitted invalid JSON frame".to_owned(),
+            })?;
+        if val.get("id").and_then(Value::as_u64) == Some(req_id) {
+            return extract_jsonrpc_result(&val, provider_id);
+        }
+    }
+    Err(SolenError::Permanent {
+        component: "mcp_stdio",
+        detail: "stdio MCP exceeded frame scan limit without matching response id".to_owned(),
+    })
+}
+
+async fn race_stdio_timeout_and_cancel<F>(
+    timeout: Duration,
+    cancel: Option<&dyn CancelTokenPort>,
+    fut: F,
+) -> Result<Value, SolenError>
+where
+    F: std::future::Future<Output = Result<Value, SolenError>>,
+{
+    let timed = tokio::time::timeout(timeout, fut);
+    if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            () = tok.cancelled() => Err(SolenError::Cancelled {
+                component: "mcp_stdio",
+            }),
+            res = timed => match res {
+                Ok(inner) => inner,
+                Err(_elapsed) => Err(SolenError::Cancelled {
                     component: "mcp_stdio",
-                })
-            }
+                }),
+            },
+        }
+    } else {
+        match timed.await {
+            Ok(inner) => inner,
+            Err(_elapsed) => Err(SolenError::Cancelled {
+                component: "mcp_stdio",
+            }),
         }
     }
 }
@@ -336,6 +450,16 @@ impl ToolProvider for McpStdioProvider {
         tool_name: &'a str,
         arguments: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        self.call_with_cancel(ctx, tool_name, arguments, None)
+    }
+
+    fn call_with_cancel<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
         Box::pin(async move {
             if !self.allowed_tools.contains(tool_name) {
                 return Err(SolenError::PolicyDenied {
@@ -344,12 +468,13 @@ impl ToolProvider for McpStdioProvider {
                 });
             }
             let result = self
-                .rpc_call(
+                .rpc_call_with_cancel(
                     "tools/call",
                     json!({
                         "name": tool_name,
                         "arguments": arguments,
                     }),
+                    cancel,
                 )
                 .await?;
             Ok(parse_mcp_tool_output(&result, ctx.max_output_bytes))
@@ -434,9 +559,9 @@ fn spawn_isolated_stdio(
 
     Ok(StdioSession {
         child,
-        stdin,
+        stdin: Some(stdin),
         stdout: BufReader::new(stdout),
-        stderr_task,
+        stderr_task: Some(stderr_task),
     })
 }
 
@@ -666,7 +791,7 @@ while True:
             pid_file = args["pid_file"]
             gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             with open(pid_file, "w", encoding="utf-8") as fh:
-                fh.write(str(gc.pid))
+                fh.write(f"{os.getpid()},{gc.pid}")
             time.sleep(60)
             resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "done"}]}}
         else:
@@ -768,20 +893,182 @@ while True:
         assert_eq!(timed_err.kind(), ErrorKind::Cancelled);
         hang_provider.shutdown().await;
 
-        let pid_raw = std::fs::read_to_string(&pid_file).expect("grandchild pid file written");
-        let gc_pid: u32 = pid_raw.trim().parse().expect("valid grandchild pid");
-        // Allow OS a brief moment to finalize process-group / JobObject teardown.
-        let mut alive = is_pid_alive(gc_pid);
-        for _ in 0..20 {
+        let (child_pid, gc_pid) = wait_for_pid_pair(&pid_file).await;
+        assert_pid_dead(child_pid, "child").await;
+        assert_pid_dead(gc_pid, "grandchild").await;
+    }
+
+    async fn wait_for_pid_pair(pid_file: &Path) -> (u32, u32) {
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                let mut parts = raw.trim().split(',');
+                if let (Some(c), Some(g)) = (parts.next(), parts.next())
+                    && let (Ok(cpid), Ok(gpid)) = (c.parse::<u32>(), g.parse::<u32>())
+                {
+                    return (cpid, gpid);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for child,grandchild pid file");
+    }
+
+    async fn assert_pid_dead(pid: u32, label: &str) {
+        let mut alive = is_pid_alive(pid);
+        for _ in 0..25 {
             if !alive {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            alive = is_pid_alive(gc_pid);
+            alive = is_pid_alive(pid);
         }
         assert!(
             !alive,
-            "grandchild process {gc_pid} survived timeout/shutdown (orphan leak!)"
+            "{label} process {pid} survived cancel/timeout (orphan leak!)"
         );
+    }
+
+    struct TestCancel(tokio_util::sync::CancellationToken);
+
+    impl solen_core::ports::CancelTokenPort for TestCancel {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_cancelled()
+        }
+        fn cancelled(&self) -> solen_core::ports::BoxFuture<'_, ()> {
+            Box::pin(self.0.cancelled())
+        }
+    }
+
+    fn hang_server_cfg(id: &str, py: String, script: &Path, timeout_ms: u64) -> McpServerConfig {
+        McpServerConfig {
+            id: id.to_owned(),
+            enabled: true,
+            transport: McpTransportConfig::Stdio {
+                command: py,
+                args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
+                env_allowlist: base_env_for_python(),
+                env_secret_refs: BTreeMap::new(),
+                timeout_ms: Some(timeout_ms),
+                max_frame_bytes: Some(64 * 1024),
+            },
+            allowed_tools: vec![ToolName::parse("spawn_and_hang").expect("name")],
+            read_only_tools: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_external_cancel_via_registry_kills_process_tree_immediately() {
+        use std::sync::Arc;
+
+        use solen_core::config::ToolsConfig;
+        use solen_core::ports::ToolRegistryPort;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::registry::ToolRegistry;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let script = write_mock_mcp_script(tmp.path());
+        let ctx = ToolCallContext {
+            conversation_key: ConversationKey::parse("local:stdio-cancel").expect("key"),
+            caller_role: PrincipalRole::Owner,
+            caller_id: "owner".to_owned(),
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+        };
+        let pid_file = tmp.path().join("cancel_pids.txt");
+        let cfg = hang_server_cfg("stdio_ext_cancel", python_executable(), &script, 30_000);
+        let provider = Arc::new(
+            McpStdioProvider::connect(&cfg, None)
+                .await
+                .expect("connect"),
+        );
+        let reg = Arc::new(
+            ToolRegistry::with_providers(&ToolsConfig::default(), Vec::new(), vec![provider])
+                .expect("registry"),
+        );
+
+        let ext_token = CancellationToken::new();
+        let reg_call = Arc::clone(&reg);
+        let ctx_call = ctx.clone();
+        let pid_arg = pid_file.to_string_lossy().into_owned();
+        let tok_call = ext_token.clone();
+        let call_task = tokio::spawn(async move {
+            let adapter = TestCancel(tok_call);
+            reg_call
+                .invoke_with_cancel(
+                    &ctx_call,
+                    "spawn_and_hang",
+                    json!({"pid_file": pid_arg}),
+                    Some(&adapter),
+                )
+                .await
+        });
+
+        let (child_pid, gc_pid) = wait_for_pid_pair(&pid_file).await;
+        ext_token.cancel();
+        let err = call_task
+            .await
+            .expect("join cancel task")
+            .expect_err("external cancel must fail call");
+        assert_eq!(err.kind(), ErrorKind::Cancelled);
+        // Verify BOTH child and grandchild are dead BEFORE calling shutdown().
+        assert_pid_dead(child_pid, "cancel child").await;
+        assert_pid_dead(gc_pid, "cancel grandchild").await;
+
+        // Session must be cleared so subsequent calls fail cleanly without pipe desync.
+        let follow_err = reg
+            .invoke(&ctx, "spawn_and_hang", json!({"pid_file": "unused"}))
+            .await
+            .expect_err("terminated session must reject follow-up calls cleanly");
+        assert_eq!(follow_err.kind(), ErrorKind::Transient);
+        reg.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_registry_clamped_timeout_kills_process_tree_immediately() {
+        use std::sync::Arc;
+
+        use solen_core::config::ToolsConfig;
+        use solen_core::ports::ToolRegistryPort;
+
+        use crate::registry::ToolRegistry;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let script = write_mock_mcp_script(tmp.path());
+        let ctx = ToolCallContext {
+            conversation_key: ConversationKey::parse("local:stdio-clamp").expect("key"),
+            caller_role: PrincipalRole::Owner,
+            caller_id: "owner".to_owned(),
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+        };
+        let pid_file = tmp.path().join("clamped_pids.txt");
+        let cfg = hang_server_cfg("stdio_clamped", python_executable(), &script, 30_000);
+        let provider = Arc::new(
+            McpStdioProvider::connect(&cfg, None)
+                .await
+                .expect("connect"),
+        );
+        let tools_cfg = ToolsConfig {
+            max_timeout_ms: 1_500,
+            default_timeout_ms: 1_500,
+            ..ToolsConfig::default()
+        };
+        let reg =
+            ToolRegistry::with_providers(&tools_cfg, Vec::new(), vec![provider]).expect("registry");
+
+        let err = reg
+            .invoke_with_cancel(
+                &ctx,
+                "spawn_and_hang",
+                json!({"pid_file": pid_file.to_string_lossy()}),
+                None,
+            )
+            .await
+            .expect_err("clamped registry timeout must cancel");
+        assert_eq!(err.kind(), ErrorKind::Cancelled);
+        let (child_pid, gc_pid) = wait_for_pid_pair(&pid_file).await;
+        // Verify BOTH child and grandchild are dead BEFORE calling shutdown().
+        assert_pid_dead(child_pid, "clamped child").await;
+        assert_pid_dead(gc_pid, "clamped grandchild").await;
+        reg.shutdown().await;
     }
 }

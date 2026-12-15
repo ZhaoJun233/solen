@@ -182,24 +182,84 @@ impl CronExpr {
         None
     }
 
-    /// Estimates the minimum interval in seconds between consecutive firings starting after
-    /// `reference_unix` (samples up to 24 consecutive occurrences to detect high-frequency `DoS` crons).
+    /// Computes the exact global minimum interval in seconds between consecutive firings across
+    /// the full calendar cycle (immune to short-window sampling bypasses such as `06:59 -> 07:00`).
+    ///
+    /// Returns `None` when the expression never matches any calendar date (for example `0 0 31 2 *`)
+    /// or matches fewer than two occurrences within the lookahead cycle.
     #[must_use]
     pub fn min_interval_secs(&self, reference_unix: i64) -> Option<i64> {
-        let mut cursor = self.next_after(reference_unix)?;
-        let mut min_gap: Option<i64> = None;
-        for _ in 0..24 {
-            let Some(next) = self.next_after(cursor) else {
-                break;
-            };
-            let gap = next.saturating_sub(cursor);
-            min_gap = Some(match min_gap {
-                Some(current) => current.min(gap),
-                None => gap,
-            });
-            cursor = next;
+        // Compute all matching minute-of-day offsets (0..1440) directly from the bitsets.
+        let mut day_minutes: Vec<i64> = Vec::new();
+        for hour in 0_u32..24 {
+            if !bit_u32(self.hours, hour) {
+                continue;
+            }
+            for minute in 0_u32..60 {
+                if bit_u64(self.minutes, minute) {
+                    let offset = i64::from(hour)
+                        .saturating_mul(60)
+                        .saturating_add(i64::from(minute));
+                    day_minutes.push(offset);
+                }
+            }
         }
-        min_gap
+        let first_min = *day_minutes.first()?;
+        let last_min = *day_minutes.last()?;
+
+        // Scan one full 4-year leap cycle (~1466 days) to confirm existence and find the exact
+        // minimum calendar-day gap between consecutive matching days.
+        let start_day = reference_unix.div_euclid(SECS_PER_DAY);
+        let mut prev_matching_day: Option<i64> = None;
+        let mut min_day_gap: Option<i64> = None;
+        for day_offset in 0..=MAX_LOOKAHEAD_DAYS {
+            let day_num = start_day.checked_add(day_offset)?;
+            let (_year, month, day) = civil_from_days(day_num);
+            if !bit_u16(self.months, month) {
+                continue;
+            }
+            let weekday = weekday_from_days(day_num);
+            if !self.matches_day(day, weekday) {
+                continue;
+            }
+            if let Some(prev) = prev_matching_day {
+                let gap = day_num.saturating_sub(prev);
+                min_day_gap = Some(match min_day_gap {
+                    Some(cur) => cur.min(gap),
+                    None => gap,
+                });
+                if gap == 1 {
+                    // Consecutive calendar days exist; no smaller day gap is possible.
+                    break;
+                }
+            }
+            prev_matching_day = Some(day_num);
+        }
+        // Reject impossible dates (zero matching days across the entire leap cycle).
+        prev_matching_day?;
+
+        let mut min_gap_mins: Option<i64> = None;
+        for pair in day_minutes.windows(2) {
+            if let [earlier, later] = pair {
+                let gap = later.saturating_sub(*earlier);
+                min_gap_mins = Some(match min_gap_mins {
+                    Some(cur) => cur.min(gap),
+                    None => gap,
+                });
+            }
+        }
+        if let Some(day_gap) = min_day_gap {
+            let wrap_gap = day_gap
+                .saturating_mul(1_440)
+                .saturating_sub(last_min)
+                .saturating_add(first_min);
+            min_gap_mins = Some(match min_gap_mins {
+                Some(cur) => cur.min(wrap_gap),
+                None => wrap_gap,
+            });
+        }
+
+        min_gap_mins.map(|m| m.saturating_mul(SECS_PER_MINUTE))
     }
 
     const fn matches_day(&self, month_day: u32, weekday: u8) -> bool {
@@ -417,6 +477,21 @@ mod tests {
         // Every minute cron reports 60s minimum interval.
         let fast = CronExpr::parse("* * * * *").expect("every min");
         assert_eq!(fast.min_interval_secs(0), Some(60));
+
+        // Adversarial sampling-bypass regression: 06:59 -> 07:00 is 60s even after >24 sparse firings.
+        let sneaky = CronExpr::parse("0,10,20,30,40,50,59 0,2,4,6,7 * * *").expect("sneaky cron");
+        assert_eq!(sneaky.min_interval_secs(0), Some(60));
+
+        // Cross-midnight wrap: 23:59 -> 00:00 is 60s on consecutive days.
+        let midnight_wrap = CronExpr::parse("0,59 0,23 * * *").expect("midnight wrap");
+        assert_eq!(midnight_wrap.min_interval_secs(0), Some(60));
+
+        // Impossible dates return None cleanly without panicking.
+        for impossible in ["0 0 31 2 *", "0 0 31 4 *", "0 0 30 2 *"] {
+            let parsed = CronExpr::parse(impossible).expect("syntactically valid cron");
+            assert_eq!(parsed.next_after(0), None);
+            assert_eq!(parsed.min_interval_secs(0), None);
+        }
     }
 
     #[test]

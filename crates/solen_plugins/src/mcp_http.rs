@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aster_forge_http::{HttpTransportError, ResponseBodyError, read_reqwest_body_limited};
 use http::Method;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -16,8 +17,8 @@ use solen_core::config::{McpServerConfig, McpTransportConfig};
 use solen_core::error::SolenError;
 use solen_core::policy::ToolMutability;
 use solen_core::ports::{
-    BoxFuture, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, SecretValue, ToolCallContext, ToolName,
-    ToolOutput, ToolProvider, ToolSpec,
+    BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, SecretValue, ToolCallContext,
+    ToolName, ToolOutput, ToolProvider, ToolSpec,
 };
 
 use crate::ssrf::{SsrfRequest, SsrfSafeHttpClient};
@@ -167,6 +168,15 @@ impl McpHttpProvider {
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
+        self.rpc_call_with_cancel(method, params, None).await
+    }
+
+    async fn rpc_call_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<Value, SolenError> {
         let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -183,14 +193,14 @@ impl McpHttpProvider {
         req.timeout = self.timeout;
         self.apply_headers(&mut req)?;
 
-        let resp = self
+        let (response, _final_url) = self
             .http
-            .send_buffered(req, MAX_MCP_HTTP_RESPONSE_BYTES, None)
+            .send_streaming(req, cancel)
             .await
             .map_err(|err| err.into_solen_error("mcp_http"))?;
 
-        if let Some(sid) = resp
-            .headers
+        if let Some(sid) = response
+            .headers()
             .get(HEADER_MCP_SESSION_ID)
             .and_then(|v| v.to_str().ok())
             && !sid.trim().is_empty()
@@ -199,10 +209,11 @@ impl McpHttpProvider {
             *guard = Some(sid.trim().to_owned());
         }
 
-        if !resp.status.is_success() {
-            let status_code = resp.status.as_u16();
+        let status = response.status();
+        if !status.is_success() {
+            let status_code = status.as_u16();
             // Never include response body or Authorization token in error strings.
-            return Err(if resp.status.is_server_error() || status_code == 429 {
+            return Err(if status.is_server_error() || status_code == 429 {
                 SolenError::Transient {
                     component: "mcp_http",
                     detail: format!(
@@ -221,12 +232,23 @@ impl McpHttpProvider {
             });
         }
 
-        let content_type = resp
-            .headers
+        let content_type = response
+            .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json");
-        let frame = decode_mcp_http_payload(content_type, &resp.body, req_id)?;
+            .unwrap_or("application/json")
+            .to_owned();
+        let frame = if content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            read_sse_jsonrpc_streaming(response, req_id, MAX_MCP_HTTP_RESPONSE_BYTES, cancel)
+                .await?
+        } else {
+            let raw_body =
+                read_bounded_http_body(response, MAX_MCP_HTTP_RESPONSE_BYTES, cancel).await?;
+            decode_mcp_http_payload(&content_type, &raw_body, req_id)?
+        };
         extract_jsonrpc_result(&frame, &self.provider_id)
     }
 
@@ -296,6 +318,16 @@ impl ToolProvider for McpHttpProvider {
         tool_name: &'a str,
         arguments: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        self.call_with_cancel(ctx, tool_name, arguments, None)
+    }
+
+    fn call_with_cancel<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
         Box::pin(async move {
             if !self.allowed_tools.contains(tool_name) {
                 return Err(SolenError::PolicyDenied {
@@ -304,12 +336,13 @@ impl ToolProvider for McpHttpProvider {
                 });
             }
             let result = self
-                .rpc_call(
+                .rpc_call_with_cancel(
                     "tools/call",
                     json!({
                         "name": tool_name,
                         "arguments": arguments,
                     }),
+                    cancel,
                 )
                 .await?;
             Ok(parse_mcp_tool_output(&result, ctx.max_output_bytes))
@@ -370,6 +403,158 @@ pub(crate) async fn resolve_optional_secret(
         component: "plugins",
         detail: "configured secret reference could not be resolved".to_owned(),
     })
+}
+
+async fn read_bounded_http_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    cancel: Option<&dyn CancelTokenPort>,
+) -> Result<Vec<u8>, SolenError> {
+    let read_fut = async {
+        read_reqwest_body_limited(response, max_bytes)
+            .await
+            .map_err(|err| match err {
+                ResponseBodyError::TooLarge { limit } => SolenError::Permanent {
+                    component: "mcp_http",
+                    detail: format!("MCP HTTP response exceeded {limit} bytes"),
+                },
+                ResponseBodyError::Read(transport) => SolenError::Transient {
+                    component: "mcp_http",
+                    detail: format!("MCP HTTP body transport error: {transport}"),
+                },
+            })
+    };
+    if let Some(tok) = cancel {
+        tokio::select! {
+            biased;
+            () = tok.cancelled() => Err(SolenError::Cancelled { component: "mcp_http" }),
+            res = read_fut => res,
+        }
+    } else {
+        read_fut.await
+    }
+}
+
+/// Incrementally parses a bounded `text/event-stream` response, returning immediately as soon as
+/// the JSON-RPC frame matching `expected_id` arrives (so keep-alive SSE streams never block).
+async fn read_sse_jsonrpc_streaming(
+    mut response: reqwest::Response,
+    expected_id: u64,
+    max_bytes: usize,
+    cancel: Option<&dyn CancelTokenPort>,
+) -> Result<Value, SolenError> {
+    let mut total_bytes: usize = 0;
+    let mut pending = Vec::<u8>::new();
+    let mut current_data = Vec::<String>::new();
+    let mut last_parsed: Option<Value> = None;
+
+    loop {
+        let next_chunk = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                () = tok.cancelled() => {
+                    return Err(SolenError::Cancelled { component: "mcp_http" });
+                }
+                chunk = response.chunk() => chunk,
+            }
+        } else {
+            response.chunk().await
+        };
+
+        let chunk_opt = next_chunk.map_err(|err| {
+            let transport = HttpTransportError::from(err);
+            SolenError::Transient {
+                component: "mcp_http",
+                detail: format!("MCP SSE stream error: {transport}"),
+            }
+        })?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > max_bytes {
+            return Err(SolenError::Permanent {
+                component: "mcp_http",
+                detail: format!("MCP SSE response exceeded {max_bytes} bytes"),
+            });
+        }
+        pending.extend_from_slice(&chunk);
+
+        if let Some(matched) = drain_sse_lines(
+            &mut pending,
+            &mut current_data,
+            &mut last_parsed,
+            expected_id,
+        )? {
+            return Ok(matched);
+        }
+    }
+
+    if !pending.is_empty() {
+        let trailing = String::from_utf8(pending).map_err(|_utf8| SolenError::Permanent {
+            component: "mcp_http",
+            detail: "MCP SSE response is not valid UTF-8".to_owned(),
+        })?;
+        feed_sse_line(trailing.trim_end_matches('\r'), &mut current_data);
+    }
+    if let Some(matched) = flush_sse_event(&mut current_data, &mut last_parsed, expected_id) {
+        return Ok(matched);
+    }
+
+    last_parsed.ok_or_else(|| SolenError::Permanent {
+        component: "mcp_http",
+        detail: "MCP SSE stream contained no JSON-RPC response frame".to_owned(),
+    })
+}
+
+fn drain_sse_lines(
+    pending: &mut Vec<u8>,
+    current_data: &mut Vec<String>,
+    last_parsed: &mut Option<Value>,
+    expected_id: u64,
+) -> Result<Option<Value>, SolenError> {
+    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+        let raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
+        let line_str = std::str::from_utf8(&raw_line).map_err(|_utf8| SolenError::Permanent {
+            component: "mcp_http",
+            detail: "MCP SSE response is not valid UTF-8".to_owned(),
+        })?;
+        let trimmed = line_str.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if let Some(matched) = flush_sse_event(current_data, last_parsed, expected_id) {
+                return Ok(Some(matched));
+            }
+        } else {
+            feed_sse_line(trimmed, current_data);
+        }
+    }
+    Ok(None)
+}
+
+fn feed_sse_line(line: &str, current_data: &mut Vec<String>) {
+    if let Some(rest) = line.strip_prefix("data:") {
+        current_data.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+    }
+}
+
+fn flush_sse_event(
+    current_data: &mut Vec<String>,
+    last_parsed: &mut Option<Value>,
+    expected_id: u64,
+) -> Option<Value> {
+    if current_data.is_empty() {
+        return None;
+    }
+    let joined = current_data.join("\n");
+    current_data.clear();
+    if let Ok(val) = serde_json::from_str::<Value>(&joined) {
+        if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return Some(val);
+        }
+        *last_parsed = Some(val);
+    }
+    None
 }
 
 /// Parses a Streamable HTTP MCP body supporting both `application/json` and bounded `text/event-stream`.
@@ -727,5 +912,122 @@ mod tests {
         json_task.abort();
         sse_task.abort();
         err_task.abort();
+    }
+
+    async fn spawn_keepalive_sse_mcp_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req_text = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let Ok(req_json) = serde_json::from_str::<serde_json::Value>(body_str) else {
+                        return;
+                    };
+                    let rid = req_json.get("id").and_then(serde_json::Value::as_u64);
+                    let method = req_json
+                        .get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if method == "tools/call" {
+                        let event = format!(
+                            "event: message\ndata: {}\n\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rid.unwrap_or(0),
+                                "result": { "content": [{ "type": "text", "text": "fast-sse-ok" }] }
+                            })
+                        );
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                        drop(sock.write_all(headers.as_bytes()).await);
+                        drop(sock.write_all(chunk.as_bytes()).await);
+                        drop(sock.flush().await);
+                        // Hold SSE open for 30s without EOF to prove incremental return.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let resp_body = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": { "protocolVersion": "2025-03-26" }
+                        })
+                        .to_string(),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "tools": [{
+                                    "name": "live.ping",
+                                    "description": "Keep-alive SSE test",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }
+                        })
+                        .to_string(),
+                        _ => json!({"jsonrpc": "2.0", "id": rid, "result": {}}).to_string(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                    drop(sock.flush().await);
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn mcp_http_keepalive_sse_returns_immediately_without_waiting_for_eof() {
+        let (addr, server_task) = spawn_keepalive_sse_mcp_server().await;
+        let cfg = McpServerConfig {
+            id: "keepalive_sse".to_owned(),
+            enabled: true,
+            transport: McpTransportConfig::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                bearer_token_ref: None,
+                timeout_ms: Some(10_000),
+            },
+            allowed_tools: vec![ToolName::parse("live.ping").expect("name")],
+            read_only_tools: vec![ToolName::parse("live.ping").expect("name")],
+        };
+        let provider = McpHttpProvider::connect(
+            &cfg,
+            SsrfSafeHttpClient::new().with_allow_loopback_for_test(),
+            None,
+        )
+        .await
+        .expect("connect keepalive sse mcp");
+        let ctx = ToolCallContext {
+            conversation_key: ConversationKey::parse("local:sse-keepalive").expect("key"),
+            caller_role: PrincipalRole::Owner,
+            caller_id: "owner".to_owned(),
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+        };
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.call(&ctx, "live.ping", json!({})),
+        )
+        .await
+        .expect("keep-alive SSE must return immediately without blocking for EOF")
+        .expect("sse call ok");
+        assert_eq!(out.content, "fast-sse-ok");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        server_task.abort();
     }
 }

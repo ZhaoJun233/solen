@@ -333,16 +333,17 @@ pub async fn prepare_server_with_storage_options(
     let control_state =
         ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), Arc::clone(&time_source), probes);
 
-    let metrics = MetricsProvider::builder()
-        .with_prometheus()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?
-        .build()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?;
-
-    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
-    let local_addr = listener.local_addr()?;
-    let (runtime, shutdown_token) =
-        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
+    let (local_addr, runtime, shutdown_token, metrics) =
+        match setup_http_plane(config, &control_state) {
+            Ok(parts) => parts,
+            Err(err) => {
+                // Guarantee stdio MCP child process trees and engine background tasks are torn
+                // down cleanly if HTTP metrics or TCP bind fails during startup.
+                tool_registry.shutdown().await;
+                engine.shutdown(Duration::from_secs(1)).await;
+                return Err(err);
+            }
+        };
 
     #[cfg(feature = "reminders")]
     let reminders = spawn_optional_reminders(
@@ -369,6 +370,30 @@ pub async fn prepare_server_with_storage_options(
         local_channel,
         shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
     })
+}
+
+fn setup_http_plane(
+    config: &SolenConfig,
+    control_state: &ControlPlaneState,
+) -> Result<
+    (
+        SocketAddr,
+        AsterRuntime<HttpServiceFuture>,
+        CancellationToken,
+        MetricsProvider,
+    ),
+    ServerError,
+> {
+    let metrics = MetricsProvider::builder()
+        .with_prometheus()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?
+        .build()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?;
+    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
+    let local_addr = listener.local_addr()?;
+    let (runtime, shutdown_token) =
+        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
+    Ok((local_addr, runtime, shutdown_token, metrics))
 }
 
 fn build_engine_runtime(

@@ -17,6 +17,7 @@ use solen_core::ports::{
     ToolRegistryPort, ToolSpec,
 };
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 /// Maximum declared tools permitted per provider (prevents tool-list flooding).
 pub const MAX_TOOLS_PER_PROVIDER: usize = 64;
@@ -239,6 +240,22 @@ impl ReadinessProbe for ToolRegistry {
     }
 }
 
+struct RegistryCancelAdapter {
+    token: CancellationToken,
+}
+
+impl CancelTokenPort for RegistryCancelAdapter {
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.token.cancelled().await;
+        })
+    }
+}
+
 impl ToolRegistryPort for ToolRegistry {
     fn list_for_scope(&self, _key: &ConversationKey, role: PrincipalRole) -> Vec<ToolSpec> {
         if role == PrincipalRole::Blocked {
@@ -287,28 +304,57 @@ impl ToolRegistryPort for ToolRegistry {
             };
             let timeout = self.effective_timeout(entry.spec.timeout_ms);
 
-            let call_fut = entry.provider.call(&bounded_ctx, tool_name, arguments);
-            let result = if let Some(tok) = cancel {
+            // Cooperative per-call cancellation token ensures timeout or external cancellation
+            // signals the provider (so stdio MCP runs full process-tree teardown before returning).
+            let call_token = CancellationToken::new();
+            let cancel_adapter = RegistryCancelAdapter {
+                token: call_token.clone(),
+            };
+            let mut call_fut = entry.provider.call_with_cancel(
+                &bounded_ctx,
+                tool_name,
+                arguments,
+                Some(&cancel_adapter),
+            );
+
+            let outcome = if let Some(ext_cancel) = cancel {
                 tokio::select! {
                     biased;
-                    () = tok.cancelled() => return Err(SolenError::Cancelled { component: "plugins" }),
-                    timed = tokio::time::timeout(timeout, call_fut) => timed,
+                    () = ext_cancel.cancelled() => {
+                        call_token.cancel();
+                        let _cleanup = tokio::time::timeout(Duration::from_millis(500), &mut call_fut).await;
+                        return Err(SolenError::Cancelled { component: "plugins" });
+                    }
+                    () = tokio::time::sleep(timeout) => {
+                        call_token.cancel();
+                        let _cleanup = tokio::time::timeout(Duration::from_millis(500), &mut call_fut).await;
+                        aster_forge_logging::warn!(
+                            tool = %tool_name,
+                            timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                            "tool execution timed out"
+                        );
+                        return Err(SolenError::Cancelled { component: "plugins" });
+                    }
+                    res = &mut call_fut => res,
                 }
             } else {
-                tokio::time::timeout(timeout, call_fut).await
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep(timeout) => {
+                        call_token.cancel();
+                        let _cleanup = tokio::time::timeout(Duration::from_millis(500), &mut call_fut).await;
+                        aster_forge_logging::warn!(
+                            tool = %tool_name,
+                            timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                            "tool execution timed out"
+                        );
+                        return Err(SolenError::Cancelled { component: "plugins" });
+                    }
+                    res = &mut call_fut => res,
+                }
             };
 
-            let Ok(inner_res) = result else {
-                aster_forge_logging::warn!(
-                    tool = %tool_name,
-                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                    "tool execution timed out"
-                );
-                return Err(SolenError::Cancelled {
-                    component: "plugins",
-                });
-            };
-            let output = inner_res?;
+            let output = outcome?;
             Ok(output.clamp_bytes(effective_max_bytes))
         })
     }

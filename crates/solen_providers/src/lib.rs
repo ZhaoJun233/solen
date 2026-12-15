@@ -1095,21 +1095,21 @@ mod tests {
         LlmRequest {
             model_alias: alias.to_owned(),
             messages: vec![
-                LlmMessage {
-                    role: "system".to_owned(),
-                    blocks: vec![ContentBlock::Text {
+                LlmMessage::new(
+                    "system",
+                    vec![ContentBlock::Text {
                         text: "You are Solen.".to_owned(),
                     }],
-                },
-                LlmMessage {
-                    role: "user".to_owned(),
-                    blocks: vec![
+                ),
+                LlmMessage::new(
+                    "user",
+                    vec![
                         ContentBlock::Text {
                             text: "Describe image".to_owned(),
                         },
                         ContentBlock::Image { image: img },
                     ],
-                },
+                ),
             ],
             tools: Vec::new(),
             max_output_tokens: Some(128),

@@ -137,18 +137,12 @@ pub async fn assemble_context(
         }
     }
 
-    let system_msg = LlmMessage {
-        role: "system".to_owned(),
-        blocks: vec![ContentBlock::Text { text: system_text }],
-    };
+    let system_msg = LlmMessage::new("system", vec![ContentBlock::Text { text: system_text }]);
     used_tokens = used_tokens.saturating_add(estimate_blocks_tokens(&system_msg.blocks));
     messages.push(system_msg);
 
     // Reserve tokens for the current user message so it is never dropped.
-    let current_msg = LlmMessage {
-        role: "user".to_owned(),
-        blocks: inbound.blocks.clone(),
-    };
+    let current_msg = LlmMessage::new("user", inbound.blocks.clone());
     let current_tokens = estimate_blocks_tokens(&current_msg.blocks);
     let history_budget = budget.saturating_sub(used_tokens.saturating_add(current_tokens));
 
@@ -159,12 +153,12 @@ pub async fn assemble_context(
     let mut selected_history: Vec<LlmMessage> = Vec::new();
     let mut history_tokens: usize = 0;
     for stored in recent.into_iter().rev() {
-        let candidate = LlmMessage {
-            role: stored.role,
-            blocks: vec![ContentBlock::Text {
+        let candidate = LlmMessage::new(
+            stored.role,
+            vec![ContentBlock::Text {
                 text: stored.content,
             }],
-        };
+        );
         let cost = estimate_blocks_tokens(&candidate.blocks);
         if history_tokens.saturating_add(cost) > history_budget {
             break;
@@ -257,10 +251,10 @@ pub async fn maybe_compact_summary(
 
     let request = LlmRequest {
         model_alias: "fast".to_owned(),
-        messages: vec![LlmMessage {
-            role: "user".to_owned(),
-            blocks: vec![ContentBlock::Text { text: prompt }],
-        }],
+        messages: vec![LlmMessage::new(
+            "user",
+            vec![ContentBlock::Text { text: prompt }],
+        )],
         tools: Vec::new(),
         max_output_tokens: Some(512),
     };

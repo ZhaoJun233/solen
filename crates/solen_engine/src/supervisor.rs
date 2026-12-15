@@ -822,24 +822,31 @@ async fn run_llm_and_tool_loop(
             )
             .await?;
 
-            for tool_text in tool_outputs {
-                request.messages.push(LlmMessage {
-                    role: "tool".to_owned(),
-                    blocks: vec![ContentBlock::Text { text: tool_text }],
-                });
+            // Emit the assistant's tool-call turn before paired tool outputs so strict
+            // OpenAI, Anthropic, and Gemini APIs can correlate every tool_call_id.
+            request.messages.push(LlmMessage::assistant_tool_calls(
+                response.text.clone(),
+                response.tool_calls.clone(),
+            ));
+            for (call, tool_text) in response.tool_calls.iter().zip(tool_outputs) {
+                request.messages.push(LlmMessage::tool_result(
+                    call.call_id.clone(),
+                    call.tool_name.clone(),
+                    tool_text,
+                ));
             }
         }
 
         // Bounded convergence: once `max_tool_rounds` is exhausted, strip all tools and request a
         // final direct summary so a looping model can never spin indefinitely.
         request.tools.clear();
-        request.messages.push(LlmMessage {
-            role: "system".to_owned(),
-            blocks: vec![ContentBlock::Text {
+        request.messages.push(LlmMessage::new(
+            "system",
+            vec![ContentBlock::Text {
                 text: "Tool round limit reached. Provide your final answer directly without calling additional tools."
                     .to_owned(),
             }],
-        });
+        ));
         let mut final_response = shared
             .ports
             .llm

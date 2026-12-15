@@ -89,6 +89,46 @@ fn encode_openai(base_url: &str, model: &str, request: &LlmRequest) -> EncodedPr
 }
 
 fn encode_openai_message(msg: &LlmMessage) -> Value {
+    if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+        let tool_calls: Vec<Value> = msg
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "id": tc.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.tool_name,
+                        "arguments": tc.arguments.to_string(),
+                    }
+                })
+            })
+            .collect();
+        let content = if msg.blocks.is_empty() {
+            Value::Null
+        } else {
+            Value::String(join_text_blocks(&msg.blocks))
+        };
+        return json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": tool_calls,
+        });
+    }
+    if msg.role == "tool" {
+        let joined = join_text_blocks(&msg.blocks);
+        let mut obj = json!({
+            "role": "tool",
+            "content": joined,
+        });
+        if let Some(call_id) = &msg.tool_call_id
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("tool_call_id".to_owned(), Value::String(call_id.clone()));
+        }
+        return obj;
+    }
+
     let has_non_text = msg.blocks.iter().any(|block| {
         matches!(
             block,
@@ -155,38 +195,7 @@ fn encode_anthropic(base_url: &str, model: &str, request: &LlmRequest) -> Encode
             }
             continue;
         }
-        let role = if msg.role == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
-        let content: Vec<Value> = msg
-            .blocks
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
-                ContentBlock::QuoteRef {
-                    quoted_message_id,
-                    preview,
-                } => json!({
-                    "type": "text",
-                    "text": format_quote_ref(quoted_message_id, preview.as_deref()),
-                }),
-                ContentBlock::ImageRef { url, .. } => json!({
-                    "type": "image",
-                    "source": { "type": "url", "url": url },
-                }),
-                ContentBlock::Image { image } => json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": image.mime_type(),
-                        "data": BASE64_STANDARD.encode(image.bytes()),
-                    }
-                }),
-            })
-            .collect();
-        messages.push(json!({ "role": role, "content": content }));
+        messages.push(encode_anthropic_message(msg));
     }
 
     let max_tokens = request.max_output_tokens.unwrap_or(1024);
@@ -223,6 +232,63 @@ fn encode_anthropic(base_url: &str, model: &str, request: &LlmRequest) -> Encode
     EncodedProviderRequest { url, body }
 }
 
+fn encode_anthropic_message(msg: &LlmMessage) -> Value {
+    if msg.role == "tool"
+        && let Some(call_id) = &msg.tool_call_id
+    {
+        return json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "content": join_text_blocks(&msg.blocks),
+            }],
+        });
+    }
+    let role = if msg.role == "assistant" {
+        "assistant"
+    } else {
+        "user"
+    };
+    let mut content: Vec<Value> = msg
+        .blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+            ContentBlock::QuoteRef {
+                quoted_message_id,
+                preview,
+            } => json!({
+                "type": "text",
+                "text": format_quote_ref(quoted_message_id, preview.as_deref()),
+            }),
+            ContentBlock::ImageRef { url, .. } => json!({
+                "type": "image",
+                "source": { "type": "url", "url": url },
+            }),
+            ContentBlock::Image { image } => json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.mime_type(),
+                    "data": BASE64_STANDARD.encode(image.bytes()),
+                }
+            }),
+        })
+        .collect();
+    if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+        for tc in &msg.tool_calls {
+            content.push(json!({
+                "type": "tool_use",
+                "id": tc.call_id,
+                "name": tc.tool_name,
+                "input": tc.arguments,
+            }));
+        }
+    }
+    json!({ "role": role, "content": content })
+}
+
 fn encode_gemini(base_url: &str, model: &str, request: &LlmRequest) -> EncodedProviderRequest {
     let url = format!("{base_url}/models/{model}:streamGenerateContent?alt=sse");
     let mut system_parts = Vec::new();
@@ -236,35 +302,7 @@ fn encode_gemini(base_url: &str, model: &str, request: &LlmRequest) -> EncodedPr
             }
             continue;
         }
-        let role = if msg.role == "assistant" {
-            "model"
-        } else {
-            "user"
-        };
-        let parts: Vec<Value> = msg
-            .blocks
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text { text } => json!({ "text": text }),
-                ContentBlock::QuoteRef {
-                    quoted_message_id,
-                    preview,
-                } => json!({ "text": format_quote_ref(quoted_message_id, preview.as_deref()) }),
-                ContentBlock::ImageRef { url, mime_type } => json!({
-                    "file_data": {
-                        "mime_type": mime_type.as_deref().unwrap_or("image/jpeg"),
-                        "file_uri": url,
-                    }
-                }),
-                ContentBlock::Image { image } => json!({
-                    "inline_data": {
-                        "mime_type": image.mime_type(),
-                        "data": BASE64_STANDARD.encode(image.bytes()),
-                    }
-                }),
-            })
-            .collect();
-        contents.push(json!({ "role": role, "parts": parts }));
+        contents.push(encode_gemini_message(msg));
     }
 
     let mut body = json!({ "contents": contents });
@@ -304,6 +342,60 @@ fn encode_gemini(base_url: &str, model: &str, request: &LlmRequest) -> EncodedPr
         );
     }
     EncodedProviderRequest { url, body }
+}
+
+fn encode_gemini_message(msg: &LlmMessage) -> Value {
+    if msg.role == "tool" {
+        let fn_name = msg.tool_name.as_deref().unwrap_or("tool");
+        return json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": fn_name,
+                    "response": { "result": join_text_blocks(&msg.blocks) },
+                }
+            }],
+        });
+    }
+    let role = if msg.role == "assistant" {
+        "model"
+    } else {
+        "user"
+    };
+    let mut parts: Vec<Value> = msg
+        .blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => json!({ "text": text }),
+            ContentBlock::QuoteRef {
+                quoted_message_id,
+                preview,
+            } => json!({ "text": format_quote_ref(quoted_message_id, preview.as_deref()) }),
+            ContentBlock::ImageRef { url, mime_type } => json!({
+                "file_data": {
+                    "mime_type": mime_type.as_deref().unwrap_or("image/jpeg"),
+                    "file_uri": url,
+                }
+            }),
+            ContentBlock::Image { image } => json!({
+                "inline_data": {
+                    "mime_type": image.mime_type(),
+                    "data": BASE64_STANDARD.encode(image.bytes()),
+                }
+            }),
+        })
+        .collect();
+    if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+        for tc in &msg.tool_calls {
+            parts.push(json!({
+                "functionCall": {
+                    "name": tc.tool_name,
+                    "args": tc.arguments,
+                }
+            }));
+        }
+    }
+    json!({ "role": role, "parts": parts })
 }
 
 fn join_text_blocks(blocks: &[ContentBlock]) -> String {
@@ -742,5 +834,160 @@ fn classify_sse_error_object(err_obj: &Value) -> SolenError {
             component: "providers",
             detail: format!("upstream stream reported permanent error '{err_type}'"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use solen_core::config::ProviderProtocol;
+    use solen_core::content::ContentBlock;
+    use solen_core::ports::{LlmMessage, LlmRequest, LlmToolCall};
+
+    use super::encode_request;
+
+    fn sample_multi_round_tool_request() -> LlmRequest {
+        LlmRequest {
+            model_alias: "default".to_owned(),
+            messages: vec![
+                LlmMessage::new(
+                    "user",
+                    vec![ContentBlock::Text {
+                        text: "search solen".to_owned(),
+                    }],
+                ),
+                LlmMessage::assistant_tool_calls(
+                    String::new(),
+                    vec![LlmToolCall {
+                        call_id: "call_42".to_owned(),
+                        tool_name: "websearch".to_owned(),
+                        arguments: json!({"query": "solen"}),
+                    }],
+                ),
+                LlmMessage::tool_result(
+                    "call_42".to_owned(),
+                    "websearch".to_owned(),
+                    "1. Solen Docs".to_owned(),
+                ),
+            ],
+            tools: Vec::new(),
+            max_output_tokens: Some(256),
+        }
+    }
+
+    #[test]
+    fn multi_round_tool_wire_encoding_openai_and_anthropic() {
+        let req = sample_multi_round_tool_request();
+        let openai = encode_request(
+            ProviderProtocol::OpenAiCompatible,
+            "https://example.com/v1",
+            "gpt-test",
+            &req,
+        )
+        .expect("encode openai");
+        let o_msgs = openai
+            .body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("openai messages");
+        assert_eq!(o_msgs.len(), 3);
+        let o_asst = o_msgs.get(1).expect("assistant msg");
+        assert_eq!(
+            o_asst.get("role").and_then(serde_json::Value::as_str),
+            Some("assistant")
+        );
+        assert_eq!(
+            o_asst
+                .get("tool_calls")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("id"))
+                .and_then(serde_json::Value::as_str),
+            Some("call_42")
+        );
+        let o_tool = o_msgs.get(2).expect("tool msg");
+        assert_eq!(
+            o_tool.get("role").and_then(serde_json::Value::as_str),
+            Some("tool")
+        );
+        assert_eq!(
+            o_tool
+                .get("tool_call_id")
+                .and_then(serde_json::Value::as_str),
+            Some("call_42")
+        );
+
+        let anthropic = encode_request(
+            ProviderProtocol::Anthropic,
+            "https://example.com/v1",
+            "claude-test",
+            &req,
+        )
+        .expect("encode anthropic");
+        let a_msgs = anthropic
+            .body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("anthropic messages");
+        assert_eq!(a_msgs.len(), 3);
+        let a_asst = a_msgs.get(1).expect("assistant msg");
+        assert_eq!(
+            a_asst
+                .get("content")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("type"))
+                .and_then(serde_json::Value::as_str),
+            Some("tool_use")
+        );
+        let a_tool = a_msgs.get(2).expect("tool msg");
+        assert_eq!(
+            a_tool
+                .get("content")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("tool_use_id"))
+                .and_then(serde_json::Value::as_str),
+            Some("call_42")
+        );
+    }
+
+    #[test]
+    fn multi_round_tool_wire_encoding_gemini() {
+        let req = sample_multi_round_tool_request();
+        let gemini = encode_request(
+            ProviderProtocol::Gemini,
+            "https://example.com/v1beta",
+            "gemini-test",
+            &req,
+        )
+        .expect("encode gemini");
+        let g_contents = gemini
+            .body
+            .get("contents")
+            .and_then(serde_json::Value::as_array)
+            .expect("gemini contents");
+        assert_eq!(g_contents.len(), 3);
+        let g_model = g_contents.get(1).expect("model msg");
+        assert_eq!(
+            g_model.get("role").and_then(serde_json::Value::as_str),
+            Some("model")
+        );
+        assert_eq!(
+            g_model
+                .get("parts")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("functionCall"))
+                .and_then(|v| v.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("websearch")
+        );
+        let g_tool = g_contents.get(2).expect("tool msg");
+        assert_eq!(
+            g_tool
+                .get("parts")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("functionResponse"))
+                .and_then(|v| v.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("websearch")
+        );
     }
 }

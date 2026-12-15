@@ -63,11 +63,17 @@ jobs:
           print(f"OK: validated {len(svgs)} SVGs and .github/aster-automation.json")
           PY
 
-      - name: Run Clippy with strict workspace lints
+      - name: Run Clippy with strict workspace lints (default features)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace unit and integration tests
+      - name: Run Clippy with strict workspace lints (--no-default-features)
+        run: cargo clippy --workspace --no-default-features --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit and integration tests (default features)
         run: cargo test --workspace --locked
+
+      - name: Run workspace unit and integration tests (--no-default-features)
+        run: cargo test --workspace --no-default-features --locked
 
   contracts:
     name: Repository Automation & Lint Floor Contract

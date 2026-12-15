@@ -507,6 +507,23 @@ pub trait ToolProvider: Send + Sync {
         tool_name: &'a str,
         arguments: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, SolenError>>;
+    /// Invokes a named tool honoring a cooperative runtime-agnostic cancellation token.
+    fn call_with_cancel<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        Box::pin(async move {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return Err(SolenError::Cancelled {
+                    component: "plugins",
+                });
+            }
+            self.call(ctx, tool_name, arguments).await
+        })
+    }
     /// Releases transport sessions or child process trees during hot-reload or daemon shutdown.
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -554,6 +571,58 @@ pub struct LlmMessage {
     pub role: String,
     /// Multimodal content blocks.
     pub blocks: Vec<ContentBlock>,
+    /// Correlation identifier attached to `tool` result messages for OpenAI/Anthropic/Gemini wire APIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional tool name associated with a `tool` result message (used by Gemini `functionResponse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Tool calls requested by an `assistant` turn (preserves strict multi-round wire semantics).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<LlmToolCall>,
+}
+
+impl LlmMessage {
+    /// Constructs a plain role + blocks message with no tool metadata.
+    #[must_use]
+    pub fn new(role: impl Into<String>, blocks: Vec<ContentBlock>) -> Self {
+        Self {
+            role: role.into(),
+            blocks,
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// Constructs an `assistant` turn carrying model-emitted tool calls and optional prose.
+    #[must_use]
+    pub fn assistant_tool_calls(text: String, tool_calls: Vec<LlmToolCall>) -> Self {
+        let blocks = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![ContentBlock::Text { text }]
+        };
+        Self {
+            role: "assistant".to_owned(),
+            blocks,
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls,
+        }
+    }
+
+    /// Constructs a `tool` result message correlated to a specific tool call ID and name.
+    #[must_use]
+    pub fn tool_result(call_id: String, tool_name: String, content: String) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            blocks: vec![ContentBlock::Text { text: content }],
+            tool_call_id: Some(call_id),
+            tool_name: Some(tool_name),
+            tool_calls: Vec::new(),
+        }
+    }
 }
 
 /// Model completion request dispatched across Layer 1 `solen_providers`.

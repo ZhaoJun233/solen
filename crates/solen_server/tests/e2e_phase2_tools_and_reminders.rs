@@ -29,9 +29,9 @@ use solen_core::config::{
 };
 use solen_core::content::ContentBlock;
 use solen_core::policy::{ChatVisibility, PrincipalRole};
-use solen_core::ports::{
-    AccessRule, AccessRuleRepo, InboundMessage, MemoryRepo, ReminderStorePort,
-};
+#[cfg(feature = "reminders")]
+use solen_core::ports::ReminderStorePort;
+use solen_core::ports::{AccessRule, AccessRuleRepo, InboundMessage, MemoryRepo};
 use solen_engine::TurnOutcome;
 use solen_server::prepare_server_with_storage_options;
 use solen_storage::{MasterKeySource, StorageOpenOptions, load_config_file};
@@ -45,6 +45,7 @@ impl VirtualClock {
         Self(AtomicI64::new(unix))
     }
 
+    #[cfg(feature = "reminders")]
     fn advance(&self, delta: i64) {
         self.0.fetch_add(delta, Ordering::AcqRel);
     }
@@ -82,10 +83,25 @@ async fn handle_tool_chat(
         .unwrap_or("");
 
     let sse = if has_tool_result {
-        let last_tool = messages
+        let last_tool_msg = messages
             .iter()
             .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
+        let has_tool_call_id = last_tool_msg
+            .and_then(|m| m.get("tool_call_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let has_assistant_tool_calls = messages.iter().any(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+        });
+        assert!(
+            has_tool_call_id && has_assistant_tool_calls,
+            "multi-round OpenAI wire messages must pair assistant tool_calls with tool_call_id"
+        );
+        let last_tool = last_tool_msg
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -242,6 +258,7 @@ async fn e2e_solend_react_tool_loop_scope_isolation_rbac_and_reminder_dispatch()
     let engine = server.engine().clone();
     let storage = server.storage().clone();
     let local = server.local_channel().clone();
+    #[cfg(feature = "reminders")]
     let dispatcher = server
         .reminder_dispatcher()
         .cloned()
@@ -251,6 +268,7 @@ async fn e2e_solend_react_tool_loop_scope_isolation_rbac_and_reminder_dispatch()
 
     seed_phase2_rules(&storage).await;
     verify_memory_write_and_rbac(&engine, &storage, &local).await;
+    #[cfg(feature = "reminders")]
     verify_reminder_create_and_dispatch(&engine, &storage, &local, &dispatcher, &clock).await;
 
     shutdown.cancel();
@@ -378,6 +396,7 @@ async fn verify_memory_write_and_rbac(
     );
 }
 
+#[cfg(feature = "reminders")]
 async fn verify_reminder_create_and_dispatch(
     engine: &solen_engine::EngineRuntime,
     storage: &solen_storage::SolenStorage,
