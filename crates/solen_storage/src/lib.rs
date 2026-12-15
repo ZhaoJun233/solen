@@ -1,9 +1,6 @@
-//! Layer 1 storage boundary for Solen (`solen.db`, TOML/env configuration loading, secrets
-//! envelope, hot backups, and selective read-only legacy migration guards).
-//!
-//! Phase 0.5 establishes single-binding path resolution, TOML/env loading (moved out of Layer 0
-//! `solen_core`), and selective read-only migration preflight; Phase 1 wires `SeaORM` 2 +
-//! `aster_forge_db` `SQLite` WAL migrations (`10 + 1` tables) and `aster-fs` locks.
+//! Layer 1 storage kernel for Solen (`solen.db`, `SQLite` WAL dual-pool, AEAD secrets, `aster-fs`
+//! exclusive instance lock, `VACUUM INTO` hot backups, TOML/env config loading, and selective
+//! read-only migration preflight).
 
 #![cfg_attr(
     not(test),
@@ -17,12 +14,25 @@
     )
 )]
 
+pub mod lock;
+pub mod migration;
+pub mod secrets;
+pub mod store;
+
 use std::path::{Path, PathBuf};
 
 use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig, StorageConfig};
 use solen_core::migration::{LegacyMigrationSpec, MigrationSpecError};
 use solen_core::ports::{ReadinessProbe, StoragePort};
 use thiserror::Error;
+
+pub use lock::{INSTANCE_LOCK_FILENAME, InstanceLock, LockError, restrict_file_permissions_0600};
+pub use migration::{CURRENT_SCHEMA_VERSION, META_KEY_SCHEMA_VERSION, SolenMigrator};
+pub use secrets::{
+    ENV_MASTER_KEY, EnvLookupFn, MASTER_KEY_FILENAME, MasterKeySource, SecretCipher,
+    SecretEnvelopeError, resolve_env_secret_ref,
+};
+pub use store::{DEFAULT_READER_POOL_SIZE, SolenStorage, StorageError, StorageOpenOptions};
 
 /// Resolved filesystem layout under `<data_dir>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +177,7 @@ pub fn load_config_file(
 }
 
 /// Resolves a possibly non-existent filesystem path by canonicalizing its deepest existing ancestor.
-fn resolve_path_without_creating(path: &Path) -> Result<PathBuf, std::io::Error> {
+pub(crate) fn resolve_path_without_creating(path: &Path) -> Result<PathBuf, std::io::Error> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -235,14 +245,33 @@ pub fn preflight_legacy_migration(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use aster_forge_crypto::MasterKey;
+    use aster_forge_utils::time::SystemClock;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use solen_core::channel::{ChannelKind, ConversationKey};
+    use solen_core::config::{EnvOverrides, PortPolicy, ProviderProtocol, StorageConfig};
+    use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::{
+        AccessRule, AccessRuleRepo, ConfigRepo, ConversationRecord, ConversationRepo,
+        ConversationSummary, DedupRepo, DedupStatus, MemoryFact, MemoryRepo, ModelProviderRecord,
+        ModelProviderRepo, ReadinessProbe, SecretStore, SecretValue, StoragePort, StoredMessage,
+    };
+    use tempfile::TempDir;
+
     use super::{
-        ConfigLoadError, MigrationPreflightError, StorageLayout, load_config_from_str,
+        ConfigLoadError, LockError, MasterKeySource, MigrationPreflightError, SecretCipher,
+        SolenStorage, StorageError, StorageLayout, StorageOpenOptions, load_config_from_str,
         preflight_legacy_migration,
     };
-    use solen_core::config::{EnvOverrides, PortPolicy, StorageConfig};
-    use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
-    use solen_core::ports::{ReadinessProbe, StoragePort};
-    use std::path::PathBuf;
+
+    fn test_master_key() -> MasterKey {
+        MasterKey::new("solen-synthetic-master-key-10001-abcdef0123456789").expect("valid key")
+    }
 
     #[test]
     fn layout_resolves_solen_db() {
@@ -299,7 +328,6 @@ format = "text"
             Err(MigrationPreflightError::MissingSourceDb { .. })
         ));
 
-        // Reject writing output into the same parent directory as the legacy source DB.
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let same_dir = LegacyMigrationSpec {
             source_db: manifest,
@@ -313,5 +341,495 @@ format = "text"
                 solen_core::migration::MigrationSpecError::OutputConflictsWithSource
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn wal_dual_pool_pragmas_and_concurrent_writes_have_zero_sqlite_busy() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+
+        assert!(storage.is_ready());
+        assert!(storage.is_read_write_split());
+
+        // Verify WAL mode and foreign_keys pragma.
+        let mode_row = storage
+            .writer()
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA journal_mode;",
+            ))
+            .await
+            .expect("journal_mode query")
+            .expect("journal_mode row");
+        let mode: String = mode_row.try_get_by_index(0).expect("mode str");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        let conv_key = ConversationKey::parse("local:stress-10001").expect("key");
+        storage
+            .upsert(&ConversationRecord {
+                conversation_key: conv_key.clone(),
+                channel_kind: ChannelKind::Local,
+                title_masked: "stress".to_owned(),
+                persona_id: None,
+                model_override: None,
+                muted: false,
+                last_active_unix: 1_700_000_000,
+            })
+            .await
+            .expect("upsert conv");
+
+        // Concurrent write stress: 48 tasks writing simultaneously through single writer.
+        let mut handles = Vec::new();
+        for idx in 0_i64..48_i64 {
+            let store = storage.clone();
+            let key = conv_key.clone();
+            handles.push(tokio::spawn(async move {
+                let msg = StoredMessage {
+                    id: 0,
+                    conversation_key: key,
+                    platform_msg_id: Some(format!("msg-{idx}")),
+                    sender_id: format!("user-{idx}"),
+                    sender_name: "synthetic".to_owned(),
+                    role: "user".to_owned(),
+                    content: format!("payload-{idx}"),
+                    is_self: false,
+                    created_unix: 1_700_000_000_i64.saturating_add(idx),
+                };
+                store.append_message(&msg).await
+            }));
+        }
+        for handle in handles {
+            let res = handle.await.expect("join write task");
+            assert!(res.is_ok(), "concurrent write failed: {res:?}");
+        }
+
+        let recent = storage
+            .recent_messages(&conv_key, 100)
+            .await
+            .expect("read recent");
+        assert_eq!(recent.len(), 48);
+
+        // Conditional unique index rejects duplicate non-null platform_msg_id.
+        let dup = storage
+            .append_message(&StoredMessage {
+                id: 0,
+                conversation_key: conv_key.clone(),
+                platform_msg_id: Some("msg-0".to_owned()),
+                sender_id: "user-0".to_owned(),
+                sender_name: "synthetic".to_owned(),
+                role: "user".to_owned(),
+                content: "dup".to_owned(),
+                is_self: false,
+                created_unix: 1_700_000_999,
+            })
+            .await;
+        assert!(dup.is_err(), "duplicate platform_msg_id must fail");
+
+        storage
+            .checkpoint_and_close()
+            .await
+            .expect("checkpoint close");
+    }
+
+    #[tokio::test]
+    async fn instance_lock_rejects_double_open_and_newer_schema_version_fails_closed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let opts = StorageOpenOptions {
+            master_key: MasterKeySource::Explicit(test_master_key()),
+            ..StorageOpenOptions::default()
+        };
+        let first = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts.clone())
+            .await
+            .expect("first open");
+
+        // Second concurrent open on the same data_dir must fail closed with AlreadyLocked.
+        let second =
+            SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts.clone()).await;
+        assert!(
+            matches!(
+                second,
+                Err(StorageError::Lock(LockError::AlreadyLocked { .. }))
+            ),
+            "expected AlreadyLocked, got: {second:?}"
+        );
+
+        // Bump meta.schema_version to 99 to simulate a DB created by a newer binary.
+        first
+            .writer()
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            ))
+            .await
+            .expect("bump schema_version");
+        first.checkpoint_and_close().await.expect("close first");
+
+        let reopened = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts).await;
+        assert!(
+            matches!(
+                reopened,
+                Err(StorageError::SchemaVersionTooNew {
+                    found: 99,
+                    supported: 1
+                })
+            ),
+            "expected SchemaVersionTooNew, got: {reopened:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secrets_aead_roundtrip_dual_track_env_and_zero_plaintext_leakage() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let mut fake_env = BTreeMap::new();
+        fake_env.insert(
+            "SYNTHETIC_API_KEY".to_owned(),
+            "sk-env-secret-10001".to_owned(),
+        );
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                env_lookup: Some(SecretCipher::map_env_lookup(fake_env)),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let secret = SecretValue::new("sk-db-supersecret-10001");
+        assert!(!format!("{secret:?}").contains("supersecret"));
+        storage
+            .put("openai_primary", &secret, 1_700_000_000)
+            .await
+            .expect("put secret");
+
+        // Raw DB envelope must NEVER contain plaintext secret.
+        let raw_row = storage
+            .reader()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT envelope FROM secrets WHERE name = ?",
+                vec!["openai_primary".into()],
+            ))
+            .await
+            .expect("query raw envelope")
+            .expect("envelope row");
+        let raw_envelope: String = raw_row.try_get_by_index(0).expect("envelope string");
+        assert!(!raw_envelope.contains("supersecret"));
+        assert!(!raw_envelope.contains("10001"));
+
+        // Decrypt roundtrip.
+        let resolved = storage
+            .resolve("openai_primary")
+            .await
+            .expect("resolve db secret")
+            .expect("some secret");
+        assert_eq!(resolved.expose(), "sk-db-supersecret-10001");
+
+        // Dual-track `${ENV_VAR}` resolution.
+        let from_env = storage
+            .resolve("${SYNTHETIC_API_KEY}")
+            .await
+            .expect("resolve env secret")
+            .expect("some env secret");
+        assert_eq!(from_env.expose(), "sk-env-secret-10001");
+
+        let names = storage.list_names().await.expect("list names");
+        assert_eq!(names, vec!["openai_primary".to_owned()]);
+
+        storage
+            .delete("openai_primary")
+            .await
+            .expect("delete secret");
+        assert!(
+            storage
+                .resolve("openai_primary")
+                .await
+                .expect("resolve deleted")
+                .is_none()
+        );
+
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn fts5_memory_is_strictly_isolated_by_scope_key() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let private_scope = ConversationKey::parse("group:10001").expect("private");
+        let other_group = ConversationKey::parse("group:10002").expect("other group");
+        let official_scope = ConversationKey::parse("official:group:10001").expect("official");
+
+        storage
+            .write_fact(&MemoryFact {
+                id: 0,
+                scope_key: private_scope.clone(),
+                subject_id: Some("u1".to_owned()),
+                category: "preference".to_owned(),
+                content: "User prefers pour-over Ethiopian coffee beans".to_owned(),
+                updated_unix: 1_700_000_010,
+            })
+            .await
+            .expect("write private fact");
+        storage
+            .write_fact(&MemoryFact {
+                id: 0,
+                scope_key: other_group,
+                subject_id: Some("u2".to_owned()),
+                category: "preference".to_owned(),
+                content: "User prefers dark roast coffee in group two".to_owned(),
+                updated_unix: 1_700_000_020,
+            })
+            .await
+            .expect("write other group fact");
+        storage
+            .write_fact(&MemoryFact {
+                id: 0,
+                scope_key: official_scope.clone(),
+                subject_id: Some("u3".to_owned()),
+                category: "preference".to_owned(),
+                content: "Official channel mentions coffee schedule".to_owned(),
+                updated_unix: 1_700_000_030,
+            })
+            .await
+            .expect("write official fact");
+
+        // Search inside `group:10001` must return ONLY its own fact (zero cross-group or official: leak).
+        let hits = storage
+            .search_facts(&private_scope, "coffee", 10)
+            .await
+            .expect("fts5 search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits.first().map(|f| f.scope_key.as_str()),
+            Some("group:10001")
+        );
+
+        let official_hits = storage
+            .search_facts(&official_scope, "coffee", 10)
+            .await
+            .expect("official search");
+        assert_eq!(official_hits.len(), 1);
+        assert_eq!(
+            official_hits.first().map(|f| f.scope_key.as_str()),
+            Some("official:group:10001")
+        );
+
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn core_repos_dedup_config_access_and_providers_roundtrip() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let private_scope = ConversationKey::parse("group:10001").expect("private");
+        assert_eq!(
+            storage
+                .record_if_new(ChannelKind::Local, "evt-1", 100)
+                .await
+                .expect("fresh dedup"),
+            DedupStatus::Fresh
+        );
+        assert_eq!(
+            storage
+                .record_if_new(ChannelKind::Local, "evt-1", 101)
+                .await
+                .expect("dup dedup"),
+            DedupStatus::Duplicate
+        );
+        assert_eq!(storage.prune_before(200).await.expect("prune"), 1);
+
+        storage
+            .set_setting("global", "reply_mode", &serde_json::json!("concise"), 100)
+            .await
+            .expect("set setting");
+        assert_eq!(
+            storage
+                .get_setting("global", "reply_mode")
+                .await
+                .expect("get setting"),
+            Some(serde_json::json!("concise"))
+        );
+
+        storage
+            .upsert_rule(&AccessRule {
+                scope_key: private_scope.as_str().to_owned(),
+                principal_id: "u1".to_owned(),
+                role: PrincipalRole::Admin,
+                direct_allowlisted: false,
+                allowed_tools: vec!["websearch".to_owned()],
+                updated_unix: 100,
+            })
+            .await
+            .expect("upsert rule");
+        let resolved_rule = storage
+            .resolve_access(&private_scope, "u1")
+            .await
+            .expect("resolve rule")
+            .expect("rule exists");
+        assert_eq!(resolved_rule.role, PrincipalRole::Admin);
+
+        storage
+            .upsert_provider(&ModelProviderRecord {
+                id: "openai-primary".to_owned(),
+                kind: ProviderProtocol::OpenAiCompatible,
+                base_url: "https://api.example.com/v1".to_owned(),
+                default_model: "gpt-4o-mini".to_owned(),
+                api_key_ref: Some("${OPENAI_API_KEY}".to_owned()),
+                priority: 10,
+                supports_vision: true,
+                enabled: true,
+                updated_unix: 100,
+            })
+            .await
+            .expect("upsert provider");
+        assert_eq!(
+            storage
+                .list_enabled_providers()
+                .await
+                .expect("list providers")
+                .len(),
+            1
+        );
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn vacuum_into_hot_backup_preserves_integrity_and_blocks_overwrite() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let private_scope = ConversationKey::parse("group:10001").expect("private");
+        storage
+            .upsert(&ConversationRecord {
+                conversation_key: private_scope.clone(),
+                channel_kind: ChannelKind::QqPrivate,
+                title_masked: "g1".to_owned(),
+                persona_id: None,
+                model_override: None,
+                muted: false,
+                last_active_unix: 100,
+            })
+            .await
+            .expect("upsert conv");
+        storage
+            .upsert_summary(&ConversationSummary {
+                conversation_key: private_scope.clone(),
+                summary_text: "Discussed coffee".to_owned(),
+                covered_until_msg_id: 5,
+                updated_unix: 105,
+            })
+            .await
+            .expect("upsert summary");
+        assert_eq!(
+            storage
+                .get_summary(&private_scope)
+                .await
+                .expect("get summary")
+                .map(|s| s.covered_until_msg_id),
+            Some(5)
+        );
+        storage
+            .write_fact(&MemoryFact {
+                id: 0,
+                scope_key: private_scope.clone(),
+                subject_id: Some("u1".to_owned()),
+                category: "note".to_owned(),
+                content: "Backup verification coffee note".to_owned(),
+                updated_unix: 106,
+            })
+            .await
+            .expect("write fact");
+
+        let overwrite_err = storage.backup_to(storage.layout().database_path()).await;
+        assert!(matches!(
+            overwrite_err,
+            Err(StorageError::InvalidBackupTarget { .. })
+        ));
+
+        let backup_dir = TempDir::new().expect("backup dir");
+        let backup_file = backup_dir.path().join("solen.db");
+        storage
+            .backup_to(&backup_file)
+            .await
+            .expect("online VACUUM INTO backup");
+        assert!(backup_file.is_file());
+        storage.checkpoint_and_close().await.expect("close primary");
+
+        let restored = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: backup_dir.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("reopen backup db");
+        let restored_hits = restored
+            .search_facts(&private_scope, "coffee", 10)
+            .await
+            .expect("search in backup");
+        assert_eq!(restored_hits.len(), 1);
+        restored.checkpoint_and_close().await.expect("close backup");
     }
 }

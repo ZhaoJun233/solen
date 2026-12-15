@@ -17,13 +17,34 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use solen_cli::Cli;
-use solen_storage::env_overrides_from_process;
+use solen_storage::{StorageOpenOptions, env_overrides_from_process};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let env = env_overrides_from_process();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            drop(writeln!(
+                io::stderr().lock(),
+                "solen runtime error: {error}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout().lock();
-    match solen_cli::execute(cli, &env, &mut stdout) {
+    match rt.block_on(solen_cli::execute_async(
+        cli,
+        &env,
+        &mut stdin_lock,
+        &mut stdout,
+        StorageOpenOptions::default(),
+    )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             drop(writeln!(io::stderr().lock(), "solen error: {error}"));

@@ -1,6 +1,6 @@
 [package]
 name = "solen_storage"
-description = "SQLite WAL persistence layout, TOML/env config loading, and selective read-only migration guards for Solen."
+description = "SQLite WAL persistence kernel, AEAD secrets, aster-fs instance lock, hot backups, and selective read-only migration guards for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,25 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["reminder"]
+reminder = []
+
 [dependencies]
+aster-fs.workspace = true
+aster_forge_crypto.workspace = true
+aster_forge_db.workspace = true
+aster_forge_db_migration.workspace = true
+aster_forge_logging.workspace = true
+aster_forge_utils.workspace = true
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 solen_core.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

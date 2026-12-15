@@ -1,6 +1,6 @@
 [package]
 name = "solen_providers"
-description = "Layer 1 multi-provider LLM routing, failover, and circuit breaker adapters for Solen."
+description = "Layer 1 multi-provider LLM HTTP/SSE streaming clients, failover routing, and circuit breakers for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,5 +12,19 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+aster_forge_http.workspace = true
+aster_forge_logging.workspace = true
+aster_forge_utils.workspace = true
+base64.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 solen_core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+chrono.workspace = true
+futures-util = "0.3"

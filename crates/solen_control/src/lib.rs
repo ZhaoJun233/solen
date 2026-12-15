@@ -1,8 +1,7 @@
 //! Layer 2 headless HTTP control plane built on Axum 0.8 and `aster_forge_observability`.
 //!
-//! Provides `/healthz`, `/readyz`, `/metrics`, and the Fail-Closed `/web/assets/*` 404
-//! `Cache-Control: no-store` anti-CDN-poisoning guardrail. Per RFC 0002, Solen is permanently
-//! headless (zero frontend code) and exposes a concise `/api/v1/*` admin surface in Phase 4.
+//! Provides `/healthz`, `/readyz` (aggregating live subsystem [`ReadinessProbe`]s), `/metrics`,
+//! and the Fail-Closed `/web/assets/*` 404 `Cache-Control: no-store` anti-CDN-poisoning guardrail.
 
 #![cfg_attr(
     not(test),
@@ -16,6 +15,7 @@
     )
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,6 +28,7 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Serialize;
 use solen_core::DAEMON_NAME;
+use solen_core::ports::ReadinessProbe;
 use tower_http::compression::CompressionLayer;
 
 /// Shared state injected into the Axum control-plane router.
@@ -36,20 +37,32 @@ pub struct ControlPlaneState {
     version: &'static str,
     time_source: Arc<dyn TimeSource>,
     ready: Arc<AtomicBool>,
+    probes: Arc<Vec<Arc<dyn ReadinessProbe>>>,
 }
 
 impl ControlPlaneState {
     /// Creates a new [`ControlPlaneState`] with an explicit [`TimeSource`].
     #[must_use]
     pub fn new(version: &'static str, time_source: Arc<dyn TimeSource>) -> Self {
+        Self::with_probes(version, time_source, Vec::new())
+    }
+
+    /// Creates a new [`ControlPlaneState`] aggregating live subsystem [`ReadinessProbe`]s.
+    #[must_use]
+    pub fn with_probes(
+        version: &'static str,
+        time_source: Arc<dyn TimeSource>,
+        probes: Vec<Arc<dyn ReadinessProbe>>,
+    ) -> Self {
         Self {
             version,
             time_source,
             ready: Arc::new(AtomicBool::new(true)),
+            probes: Arc::new(probes),
         }
     }
 
-    /// Updates readiness reported by `/readyz`.
+    /// Updates the top-level operational readiness gate (for example during graceful shutdown).
     pub fn mark_ready(&self, status: ReadinessState) {
         let value = match status {
             ReadinessState::Ready => true,
@@ -58,10 +71,28 @@ impl ControlPlaneState {
         self.ready.store(value, Ordering::Release);
     }
 
-    /// Returns whether the service currently reports ready.
+    /// Evaluates top-level readiness AND every registered subsystem [`ReadinessProbe`].
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && self.probes.iter().all(|probe| probe.is_ready())
+    }
+
+    /// Returns per-component readiness states keyed by [`ReadinessProbe::component_name`].
+    #[must_use]
+    pub fn component_readiness(&self) -> BTreeMap<&'static str, bool> {
+        let mut map = BTreeMap::new();
+        for probe in self.probes.iter() {
+            map.insert(probe.component_name(), probe.is_ready());
+        }
+        map
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "solen_control has no aster_forge_db dependency; reads injected TimeSource directly"
+    )]
+    fn now_unix(&self) -> i64 {
+        self.time_source.now().timestamp()
     }
 }
 
@@ -80,6 +111,15 @@ struct HealthResponse {
     service: &'static str,
     version: &'static str,
     timestamp_unix: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct ReadyResponse {
+    status: &'static str,
+    service: &'static str,
+    version: &'static str,
+    timestamp_unix: i64,
+    components: BTreeMap<&'static str, bool>,
 }
 
 /// Builds the Axum control-plane router with observability endpoints and strict cache headers.
@@ -101,22 +141,25 @@ async fn healthz(State(state): State<ControlPlaneState>) -> Response {
         status: "ok",
         service: DAEMON_NAME,
         version: state.version,
-        timestamp_unix: state.time_source.now().timestamp(),
+        timestamp_unix: state.now_unix(),
     };
     no_store_response(StatusCode::OK, Json(payload))
 }
 
 async fn readyz(State(state): State<ControlPlaneState>) -> Response {
-    let (status_code, label) = if state.is_ready() {
+    let components = state.component_readiness();
+    let all_ready = state.ready.load(Ordering::Acquire) && components.values().all(|ok| *ok);
+    let (status_code, label) = if all_ready {
         (StatusCode::OK, "ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not_ready")
     };
-    let payload = HealthResponse {
+    let payload = ReadyResponse {
         status: label,
         service: DAEMON_NAME,
         version: state.version,
-        timestamp_unix: state.time_source.now().timestamp(),
+        timestamp_unix: state.now_unix(),
+        components,
     };
     no_store_response(status_code, Json(payload))
 }
@@ -136,17 +179,64 @@ fn no_store_response(status: StatusCode, body: impl IntoResponse) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlPlaneState, ReadinessState, build_router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use aster_forge_metrics::MetricsProvider;
     use aster_forge_utils::time::SystemClock;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
-    use std::sync::Arc;
+    use solen_core::ports::ReadinessProbe;
     use tower::ServiceExt;
 
+    use super::{ControlPlaneState, ReadinessState, build_router};
+
+    struct ToggleProbe {
+        name: &'static str,
+        flag: AtomicBool,
+    }
+
+    impl ReadinessProbe for ToggleProbe {
+        fn component_name(&self) -> &'static str {
+            self.name
+        }
+
+        fn is_ready(&self) -> bool {
+            self.flag.load(Ordering::Acquire)
+        }
+    }
+
+    async fn get_uri(router: &axum::Router, uri: &str) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router response")
+    }
+
     #[tokio::test]
-    async fn healthz_readyz_metrics_and_missing_assets_obey_contracts() {
-        let state = ControlPlaneState::new("0.1.0-alpha.1", Arc::new(SystemClock));
+    async fn healthz_readyz_probes_metrics_and_missing_assets_obey_contracts() {
+        let db_probe = Arc::new(ToggleProbe {
+            name: "storage",
+            flag: AtomicBool::new(true),
+        });
+        let provider_probe = Arc::new(ToggleProbe {
+            name: "providers",
+            flag: AtomicBool::new(true),
+        });
+        let state = ControlPlaneState::with_probes(
+            "0.1.0-alpha.1",
+            Arc::new(SystemClock),
+            vec![
+                Arc::clone(&db_probe) as Arc<dyn ReadinessProbe>,
+                Arc::clone(&provider_probe) as Arc<dyn ReadinessProbe>,
+            ],
+        );
         let metrics = MetricsProvider::builder()
             .with_prometheus()
             .expect("prometheus builder")
@@ -154,16 +244,7 @@ mod tests {
             .expect("metrics provider");
         let router = build_router(state.clone(), metrics.clone());
 
-        let health_res = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/healthz")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("healthz response");
+        let health_res = get_uri(&router, "/healthz").await;
         assert_eq!(health_res.status(), StatusCode::OK);
         assert_eq!(
             health_res
@@ -172,43 +253,37 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
-        let health_bytes = axum::body::to_bytes(health_res.into_body(), 4096)
+
+        let ready_ok = get_uri(&router, "/readyz").await;
+        assert_eq!(ready_ok.status(), StatusCode::OK);
+        let ready_bytes = axum::body::to_bytes(ready_ok.into_body(), 4096)
             .await
-            .expect("healthz body");
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&health_bytes).expect("healthz json");
+            .expect("readyz body");
+        let parsed: serde_json::Value = serde_json::from_slice(&ready_bytes).expect("readyz json");
         assert_eq!(
-            parsed.get("status").and_then(serde_json::Value::as_str),
-            Some("ok")
+            parsed.pointer("/components/storage"),
+            Some(&serde_json::json!(true))
         );
         assert_eq!(
-            parsed.get("service").and_then(serde_json::Value::as_str),
-            Some("solend")
+            parsed.pointer("/components/providers"),
+            Some(&serde_json::json!(true))
         );
+
+        // Flipping a single subsystem probe unhealthy must drive /readyz to 503.
+        provider_probe.flag.store(false, Ordering::Release);
+        assert_eq!(
+            get_uri(&router, "/readyz").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        provider_probe.flag.store(true, Ordering::Release);
 
         state.mark_ready(ReadinessState::NotReady);
-        let not_ready_res = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/readyz")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("readyz response");
-        assert_eq!(not_ready_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            get_uri(&router, "/readyz").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
 
-        let missing_asset = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/web/assets/nonexistent.js")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("asset response");
+        let missing_asset = get_uri(&router, "/web/assets/nonexistent.js").await;
         assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
         assert_eq!(
             missing_asset
@@ -218,16 +293,7 @@ mod tests {
             Some("no-store")
         );
 
-        let metrics_res = router
-            .oneshot(
-                Request::builder()
-                    .uri("/metrics")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("metrics response");
-        assert_eq!(metrics_res.status(), StatusCode::OK);
+        assert_eq!(get_uri(&router, "/metrics").await.status(), StatusCode::OK);
 
         metrics
             .shutdown(std::time::Duration::from_secs(1))

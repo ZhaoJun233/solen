@@ -1,6 +1,6 @@
 [package]
 name = "solen_cli"
-description = "Command-line administration and offline legacy migration tool (solen)."
+description = "Command-line administration, local chat, AEAD secrets, hot backups, and offline legacy migration tool (solen)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,19 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+aster_forge_db.workspace = true
+aster_forge_utils.workspace = true
 clap.workspace = true
+solen_channels.workspace = true
 solen_core.workspace = true
+solen_engine.workspace = true
+solen_providers.workspace = true
 solen_storage.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+aster_forge_crypto.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

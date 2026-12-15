@@ -1,0 +1,275 @@
+//! Stage 2 ingress guards: three-tier RBAC + `official:` isolation, token-bucket rate limiter,
+//! two-layer idempotency deduplication, and global inflight concurrency semaphore.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::error::SolenError;
+use solen_core::policy::PrincipalRole;
+use solen_core::ports::{AccessRule, AccessRuleRepo, DedupRepo, DedupStatus, InboundMessage};
+use tokio::sync::Semaphore;
+
+/// Outcome returned by [`IngressGuard::check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressDecision {
+    /// Event was already observed and must be silently dropped (idempotent no-op).
+    Duplicate,
+    /// Event passed authorization, rate limit, and deduplication checks.
+    Admitted {
+        /// Resolved three-tier principal role for this turn.
+        role: PrincipalRole,
+        /// Direct-message mutating tool allowlist flag.
+        direct_allowlisted: bool,
+        /// Explicitly granted tool names for this principal/scope.
+        allowed_tools: Vec<String>,
+    },
+}
+
+/// Configuration for per-user token-bucket rate limiting and in-memory LRU deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngressGuardConfig {
+    /// Maximum burst tokens per `(conversation_key, sender_id)`.
+    pub rate_limit_burst: u32,
+    /// Refill rate in tokens per second.
+    pub rate_limit_refill_per_sec: u32,
+    /// Bounded in-memory LRU capacity for fast duplicate suppression.
+    pub memory_dedup_capacity: usize,
+    /// Bounded number of tracked user rate-limit buckets to cap memory.
+    pub max_rate_limit_buckets: usize,
+    /// Global maximum concurrent active LLM turns (`Semaphore` permits).
+    pub max_inflight_turns: usize,
+}
+
+impl Default for IngressGuardConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_burst: 10,
+            rate_limit_refill_per_sec: 1,
+            memory_dedup_capacity: 4_096,
+            max_rate_limit_buckets: 4_096,
+            max_inflight_turns: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenBucket {
+    tokens: u32,
+    last_refill_unix: i64,
+}
+
+#[derive(Debug, Default)]
+struct MemoryDedupCache {
+    capacity: usize,
+    order: VecDeque<(ChannelKind, String)>,
+    entries: BTreeSet<(ChannelKind, String)>,
+}
+
+impl MemoryDedupCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            entries: BTreeSet::new(),
+        }
+    }
+
+    fn contains_or_insert(&mut self, channel: ChannelKind, event_id: &str) -> DedupStatus {
+        let key = (channel, event_id.to_owned());
+        if self.entries.contains(&key) {
+            return DedupStatus::Duplicate;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.entries.insert(key.clone());
+        self.order.push_back(key);
+        DedupStatus::Fresh
+    }
+}
+
+/// Pure Layer 2 ingress guard enforcing trust boundaries, RBAC, rate limiting, two-layer dedup,
+/// and global inflight turn concurrency.
+pub struct IngressGuard {
+    config: IngressGuardConfig,
+    access_repo: Arc<dyn AccessRuleRepo>,
+    dedup_repo: Arc<dyn DedupRepo>,
+    buckets: Mutex<BTreeMap<(String, String), TokenBucket>>,
+    memory_dedup: Mutex<MemoryDedupCache>,
+    inflight_semaphore: Arc<Semaphore>,
+}
+
+impl IngressGuard {
+    /// Constructs a new [`IngressGuard`] backed by Layer 0 repositories.
+    #[must_use]
+    pub fn new(
+        config: IngressGuardConfig,
+        access_repo: Arc<dyn AccessRuleRepo>,
+        dedup_repo: Arc<dyn DedupRepo>,
+    ) -> Self {
+        let permits = config.max_inflight_turns.max(1);
+        Self {
+            config,
+            access_repo,
+            dedup_repo,
+            buckets: Mutex::new(BTreeMap::new()),
+            memory_dedup: Mutex::new(MemoryDedupCache::new(config.memory_dedup_capacity)),
+            inflight_semaphore: Arc::new(Semaphore::new(permits)),
+        }
+    }
+
+    /// Returns the shared global inflight concurrency semaphore.
+    #[must_use]
+    pub fn inflight_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inflight_semaphore)
+    }
+
+    /// Evaluates trust-domain isolation, RBAC, rate limit, and two-layer dedup for one inbound event.
+    ///
+    /// # Errors
+    /// Returns [`SolenError::PolicyDenied`] on trust-domain mismatch, blocked/unauthorized principal,
+    /// or rate limit exhaustion; propagates storage errors from ports.
+    pub async fn check(
+        &self,
+        msg: &InboundMessage,
+        now_unix: i64,
+    ) -> Result<IngressDecision, SolenError> {
+        // 1. Strict `official:` <-> channel trust-domain isolation (Fail-Closed).
+        if !msg
+            .conversation_key
+            .matches_channel_trust_domain(msg.channel)
+        {
+            return Err(SolenError::PolicyDenied {
+                component: "engine",
+                reason: "trust_domain_mismatch",
+            });
+        }
+
+        // 2. Two-layer idempotency deduplication (bounded in-memory LRU + persistent DedupRepo).
+        if self.check_memory_dedup(msg.channel, &msg.event_id) == DedupStatus::Duplicate {
+            return Ok(IngressDecision::Duplicate);
+        }
+        if self
+            .dedup_repo
+            .record_if_new(msg.channel, &msg.event_id, now_unix)
+            .await?
+            == DedupStatus::Duplicate
+        {
+            return Ok(IngressDecision::Duplicate);
+        }
+
+        // 3. Three-tier RBAC with strict `official:` isolation (private wildcard rules never leak in).
+        let rule = self
+            .access_repo
+            .resolve_access(&msg.conversation_key, &msg.sender_id)
+            .await?;
+        let admitted = resolve_effective_access(&msg.conversation_key, msg.channel, rule)?;
+
+        // 4. Per-user token-bucket rate limiter driven by injected wall clock.
+        if !self.consume_rate_limit_token(&msg.conversation_key, &msg.sender_id, now_unix) {
+            return Err(SolenError::PolicyDenied {
+                component: "engine",
+                reason: "rate_limited",
+            });
+        }
+
+        Ok(admitted)
+    }
+
+    fn check_memory_dedup(&self, channel: ChannelKind, event_id: &str) -> DedupStatus {
+        match self.memory_dedup.lock() {
+            Ok(mut cache) => cache.contains_or_insert(channel, event_id),
+            Err(_) => DedupStatus::Fresh,
+        }
+    }
+
+    fn consume_rate_limit_token(
+        &self,
+        key: &ConversationKey,
+        sender_id: &str,
+        now_unix: i64,
+    ) -> bool {
+        let Ok(mut guard) = self.buckets.lock() else {
+            return false;
+        };
+        let bucket_key = (key.as_str().to_owned(), sender_id.to_owned());
+        if !guard.contains_key(&bucket_key) && guard.len() >= self.config.max_rate_limit_buckets {
+            // Deterministic eviction of oldest lexicographic key when bucket cap is reached.
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        let burst = self.config.rate_limit_burst.max(1);
+        let entry = guard.entry(bucket_key).or_insert(TokenBucket {
+            tokens: burst,
+            last_refill_unix: now_unix,
+        });
+        let elapsed = now_unix.saturating_sub(entry.last_refill_unix);
+        if elapsed > 0 {
+            let elapsed_u32 = u32::try_from(elapsed).unwrap_or(u32::MAX);
+            let added = elapsed_u32.saturating_mul(self.config.rate_limit_refill_per_sec);
+            entry.tokens = entry.tokens.saturating_add(added).min(burst);
+            entry.last_refill_unix = now_unix;
+        }
+        if entry.tokens == 0 {
+            return false;
+        }
+        entry.tokens = entry.tokens.saturating_sub(1);
+        true
+    }
+}
+
+fn resolve_effective_access(
+    key: &ConversationKey,
+    channel: ChannelKind,
+    rule: Option<AccessRule>,
+) -> Result<IngressDecision, SolenError> {
+    // Reject private wildcard rules when evaluating an `official:` trust-domain conversation.
+    let isolated_rule = rule.filter(|candidate| {
+        if key.is_official() {
+            candidate
+                .scope_key
+                .split_once(':')
+                .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("official"))
+        } else {
+            true
+        }
+    });
+
+    match isolated_rule {
+        Some(matched) => {
+            if matched.role == PrincipalRole::Blocked {
+                return Err(SolenError::PolicyDenied {
+                    component: "engine",
+                    reason: "principal_blocked",
+                });
+            }
+            let effective_role = if key.is_official() {
+                // `official:` trust domain never grants private elevated roles.
+                PrincipalRole::Member
+            } else {
+                matched.role
+            };
+            Ok(IngressDecision::Admitted {
+                role: effective_role,
+                direct_allowlisted: !key.is_official() && matched.direct_allowlisted,
+                allowed_tools: matched.allowed_tools,
+            })
+        }
+        None if channel == ChannelKind::Local && !key.is_official() => {
+            // Synthetic local CLI/test sandbox defaults to Owner when no explicit rule denies it.
+            Ok(IngressDecision::Admitted {
+                role: PrincipalRole::Owner,
+                direct_allowlisted: true,
+                allowed_tools: Vec::new(),
+            })
+        }
+        None => Err(SolenError::PolicyDenied {
+            component: "engine",
+            reason: "unauthorized_scope",
+        }),
+    }
+}

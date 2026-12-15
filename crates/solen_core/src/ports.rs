@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::channel::{ChannelKind, ConversationKey};
+use crate::config::ProviderProtocol;
 use crate::content::ContentBlock;
 use crate::error::SolenError;
-use crate::policy::{PrincipalRole, ToolMutability};
+use crate::policy::{ChatVisibility, PrincipalRole, ToolMutability};
 
 /// Object-safe boxed future alias used across Layer 0 async port traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -96,6 +97,14 @@ pub trait ConversationRepo: Send + Sync {
         key: &'a ConversationKey,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>>;
+
+    /// Reads up to `limit` messages strictly newer than `after_id` in chronological order.
+    fn messages_after<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        after_id: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>>;
 }
 
 /// Rolling conversation summary maintained asynchronously by a fast model.
@@ -140,6 +149,12 @@ pub trait MemoryRepo: Send + Sync {
     fn upsert_summary<'a>(
         &'a self,
         summary: &'a ConversationSummary,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
+
+    /// Deletes any stored rolling summary for a conversation.
+    fn delete_summary<'a>(
+        &'a self,
+        key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<(), SolenError>>;
 
     /// Persists an explicitly requested memory fact (never silent background extraction).
@@ -238,6 +253,78 @@ pub trait SecretStore: Send + Sync {
 
     /// Deletes a stored secret by name.
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), SolenError>>;
+
+    /// Lists stored secret names in deterministic sorted order (never exposes plaintext values).
+    fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>>;
+}
+
+/// Persisted access control rule binding a principal/scope to a three-tier [`PrincipalRole`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRule {
+    /// Scope key (`"*"` for global default or a specific canonical [`ConversationKey`] string).
+    pub scope_key: String,
+    /// Principal identifier (`"*"` for scope default or a platform sender ID).
+    pub principal_id: String,
+    /// Assigned authorization role.
+    pub role: PrincipalRole,
+    /// Whether this scope/principal is explicitly allowlisted for direct-message mutating tools.
+    pub direct_allowlisted: bool,
+    /// Explicitly granted tool names for this scope/principal.
+    pub allowed_tools: Vec<String>,
+    /// Unix timestamp (seconds) of last update.
+    pub updated_unix: i64,
+}
+
+/// Persistence port for RBAC and allowlist rules (`access_rules` table).
+pub trait AccessRuleRepo: Send + Sync {
+    /// Resolves the most specific access rule for `(conversation_key, principal_id)`, if any.
+    fn resolve_access<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        principal_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>>;
+
+    /// Inserts or updates an access rule.
+    fn upsert_rule<'a>(&'a self, rule: &'a AccessRule) -> BoxFuture<'a, Result<(), SolenError>>;
+
+    /// Lists all configured access rules in deterministic order.
+    fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>>;
+}
+
+/// Persisted LLM provider record (`model_providers` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProviderRecord {
+    /// Stable provider identifier.
+    pub id: String,
+    /// Wire protocol family.
+    pub kind: ProviderProtocol,
+    /// Base API URL.
+    pub base_url: String,
+    /// Default model identifier.
+    pub default_model: String,
+    /// Optional dual-track secret reference (`${ENV_VAR}` or `secrets` row name).
+    pub api_key_ref: Option<String>,
+    /// Routing priority (lower tried first).
+    pub priority: u16,
+    /// Whether this provider supports bounded multimodal image inputs.
+    pub supports_vision: bool,
+    /// Whether this provider is enabled for routing.
+    pub enabled: bool,
+    /// Unix timestamp (seconds) of last update.
+    pub updated_unix: i64,
+}
+
+/// Persistence port for configured LLM providers (`model_providers` table).
+pub trait ModelProviderRepo: Send + Sync {
+    /// Inserts or updates a provider record.
+    fn upsert_provider<'a>(
+        &'a self,
+        provider: &'a ModelProviderRecord,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
+
+    /// Lists all enabled providers ordered by ascending `(priority, id)`.
+    fn list_enabled_providers(&self)
+    -> BoxFuture<'_, Result<Vec<ModelProviderRecord>, SolenError>>;
 }
 
 /// Validation failures when constructing or deserializing a [`ToolName`].
@@ -247,7 +334,9 @@ pub enum ToolNameError {
     #[error("tool name must be 1..=64 ASCII characters")]
     InvalidLength,
     /// Tool name contained characters outside `[A-Za-z0-9_.-]` or leading/trailing separators.
-    #[error("tool name must use only ASCII [A-Za-z0-9_.-] and start with an alphanumeric char")]
+    #[error(
+        "tool name must use only ASCII [A-Za-z0-9_.-] and start and end with an alphanumeric char"
+    )]
     InvalidCharacters,
 }
 
@@ -265,20 +354,24 @@ impl TryFrom<String> for ToolName {
 }
 
 impl ToolName {
-    /// Validates and constructs a [`ToolName`] (`1..=64` ASCII `[A-Za-z0-9_.-]`, alphanumeric start).
+    /// Validates and constructs a [`ToolName`] (`1..=64` ASCII `[A-Za-z0-9_.-]`, alphanumeric start and end).
     ///
     /// # Errors
-    /// Returns [`ToolNameError`] when empty, oversized, or containing disallowed characters.
+    /// Returns [`ToolNameError`] when empty, oversized, or containing disallowed characters or leading/trailing separators.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, ToolNameError> {
         let s = raw.as_ref();
         if s.is_empty() || s.len() > 64 {
             return Err(ToolNameError::InvalidLength);
         }
         let valid_first = s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+        let valid_last = s
+            .bytes()
+            .next_back()
+            .is_some_and(|b| b.is_ascii_alphanumeric());
         let valid_all = s
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-        if !valid_first || !valid_all {
+        if !valid_first || !valid_last || !valid_all {
             return Err(ToolNameError::InvalidCharacters);
         }
         Ok(Self(s.to_owned()))
@@ -413,6 +506,74 @@ pub struct LlmResponse {
     pub usage: TokenUsage,
 }
 
+/// Incremental event emitted while streaming an LLM response across providers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmStreamEvent {
+    /// Incremental assistant text fragment.
+    TextDelta(String),
+    /// Incremental tool call fragment.
+    ToolCallDelta {
+        /// Zero-based tool call index within the turn.
+        index: usize,
+        /// Optional provider-assigned call identifier.
+        call_id: Option<String>,
+        /// Optional tool name fragment.
+        tool_name: Option<String>,
+        /// Partial JSON arguments fragment.
+        arguments_delta: String,
+    },
+    /// Token accounting update.
+    Usage(TokenUsage),
+    /// Terminal completion signal.
+    Done {
+        /// Concrete provider identifier that completed the request.
+        provider_id: String,
+        /// Concrete upstream model name.
+        model: String,
+        /// Optional provider finish reason.
+        finish_reason: Option<String>,
+    },
+}
+
+/// Pure event sink receiving incremental [`LlmStreamEvent`] updates during a streaming turn.
+pub trait LlmStreamSink: Send + Sync {
+    /// Consumes a single streaming event without blocking the provider transport.
+    fn on_event(&self, event: LlmStreamEvent);
+}
+
+/// Runtime-agnostic cancellation hook passed across Layer 0 ports (keeps L0 free of `tokio`).
+pub trait CancelTokenPort: Send + Sync {
+    /// Returns `true` when cancellation has already been requested.
+    fn is_cancelled(&self) -> bool;
+    /// Resolves as soon as cancellation is triggered.
+    fn cancelled(&self) -> BoxFuture<'_, ()>;
+}
+
+/// Normalized inbound message delivered from a channel adapter into the Layer 2 engine pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundMessage {
+    /// Originating messaging channel.
+    pub channel: ChannelKind,
+    /// Canonical validated conversation scope key.
+    pub conversation_key: ConversationKey,
+    /// Platform-unique event identifier used for idempotency deduplication.
+    pub event_id: String,
+    /// Optional platform-native message ID for reply threading and message uniqueness.
+    pub platform_msg_id: Option<String>,
+    /// Platform sender identifier.
+    pub sender_id: String,
+    /// Display sender label.
+    pub sender_name: String,
+    /// Group vs direct chat context.
+    pub visibility: ChatVisibility,
+    /// Whether this message explicitly mentioned or addressed the Bot (`@Bot` / direct chat).
+    pub mentions_bot: bool,
+    /// Ordered multimodal content blocks.
+    pub blocks: Vec<ContentBlock>,
+    /// Optional logical model alias override for this turn.
+    pub model_alias: Option<String>,
+}
+
 /// Layer 1 LLM routing and streaming execution port.
 pub trait LlmProviderPort: Send + Sync {
     /// Stable router or provider identifier.
@@ -422,6 +583,37 @@ pub trait LlmProviderPort: Send + Sync {
         &'a self,
         request: &'a LlmRequest,
     ) -> BoxFuture<'a, Result<LlmResponse, SolenError>>;
+
+    /// Executes a streaming completion request, emitting [`LlmStreamEvent`]s and honoring cancellation.
+    fn complete_stream<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        sink: Option<&'a dyn LlmStreamSink>,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        Box::pin(async move {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return Err(SolenError::Cancelled {
+                    component: "providers",
+                });
+            }
+            let response = self.complete(request).await?;
+            if let Some(target) = sink {
+                if !response.text.is_empty() {
+                    target.on_event(LlmStreamEvent::TextDelta(response.text.clone()));
+                }
+                if response.usage.input_tokens > 0 || response.usage.output_tokens > 0 {
+                    target.on_event(LlmStreamEvent::Usage(response.usage));
+                }
+                target.on_event(LlmStreamEvent::Done {
+                    provider_id: response.provider_id.clone(),
+                    model: response.model.clone(),
+                    finish_reason: Some("stop".to_owned()),
+                });
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// Outbound message payload delivered to an IM or local channel.
@@ -579,7 +771,26 @@ mod tests {
             ToolName::parse("bad name"),
             Err(ToolNameError::InvalidCharacters)
         );
+        assert_eq!(
+            ToolName::parse("trailing."),
+            Err(ToolNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            ToolName::parse("trailing-"),
+            Err(ToolNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            ToolName::parse("trailing_"),
+            Err(ToolNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            ToolName::parse("a")
+                .expect("single char tool name")
+                .as_str(),
+            "a"
+        );
         assert!(serde_json::from_str::<ToolName>(r#""bad\nname""#).is_err());
+        assert!(serde_json::from_str::<ToolName>(r#""trailing.""#).is_err());
         assert!(serde_json::from_str::<ToolName>(r#""valid.tool""#).is_ok());
     }
 }

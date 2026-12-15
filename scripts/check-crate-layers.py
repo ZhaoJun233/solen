@@ -40,7 +40,13 @@ ALLOWED_DEPS: dict[str, set[str]] = {
         "solen_engine",
         "solen_control",
     },
-    "solen_cli": {"solen_core", "solen_storage"},
+    "solen_cli": {
+        "solen_core",
+        "solen_storage",
+        "solen_providers",
+        "solen_channels",
+        "solen_engine",
+    },
 }
 
 REQUIRED_PANIC_LINTS: tuple[str, ...] = (
@@ -73,7 +79,15 @@ CFG_ATTR_GUARD_BODY_PATTERN = re.compile(
     re.DOTALL,
 )
 
-SUPPRESSION_CALL_PATTERN = re.compile(r"\b(?:allow|expect|warn)\s*\(")
+SUPPRESSION_CALL_PATTERN = re.compile(r"\b(?:r#)?(?:allow|expect|warn)\s*\(")
+
+
+def _normalize_lint_path(raw: str) -> str:
+    """Normalize whitespace and Rust `r#` raw-identifier prefixes inside a lint path."""
+    compact = "".join(raw.split())
+    if not compact:
+        return ""
+    return "::".join(segment.removeprefix("r#") for segment in compact.split("::"))
 
 
 def _match_raw_string_prefix(source: str, idx: int) -> tuple[int, int] | None:
@@ -260,7 +274,7 @@ def scan_forbidden_suppressions(pkg_name: str, src_path: str, source: str) -> li
                 depth -= 1
             cursor += 1
         body = stripped[start : cursor - 1] if depth == 0 else stripped[start:]
-        normalized_tokens = {"".join(tok.split()) for tok in body.split(",")}
+        normalized_tokens = {_normalize_lint_path(tok) for tok in body.split(",")}
         hits = sorted(FORBIDDEN_SUPPRESSION_TARGETS & normalized_tokens)
         if hits:
             violations.append(

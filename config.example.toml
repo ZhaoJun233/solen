@@ -3,7 +3,7 @@
 # Configuration layering:
 # 1. File defaults (this file, default path: ./config.toml or --config / SOLEN_CONFIG)
 # 2. Environment variables (SOLEN_* override file values)
-# 3. Database runtime source-of-truth (Phase 1+, secrets never written to plaintext settings)
+# 3. Database runtime source-of-truth (secrets stored AEAD-encrypted in `secrets` table or `${ENV_VAR}`)
 
 [server]
 # Bind loopback by default (Fail-Closed). Use 0.0.0.0 only behind TLS reverse proxy + auth token.
@@ -20,3 +20,27 @@ level = "info"
 [[logging.outputs]]
 kind = "console"
 format = "text"
+
+[engine]
+max_inflight_turns = 8
+mailbox_capacity = 32
+actor_idle_evict_secs = 900
+context_token_budget = 6000
+recent_window_messages = 20
+summary_trigger_messages = 16
+memory_recall_limit = 5
+shutdown_grace_secs = 10
+
+# Example multi-provider configuration (uncomment and configure credentials via `${ENV_VAR}` or `solen secrets set`):
+# [[providers]]
+# id = "openai-primary"
+# kind = "openai_compatible"
+# base_url = "https://api.openai.com/v1"
+# default_model = "gpt-4o-mini"
+# api_key_ref = "${OPENAI_API_KEY}"
+# priority = 10
+# supports_vision = true
+#
+# [models]
+# default = [{ provider_id = "openai-primary" }]
+# fast = [{ provider_id = "openai-primary", model = "gpt-4o-mini" }]

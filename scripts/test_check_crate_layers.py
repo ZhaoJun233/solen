@@ -67,7 +67,16 @@ class CheckCrateLayersTests(unittest.TestCase):
                         ("solen_control", None),
                     ],
                 ),
-                make_pkg("solen_cli", [("solen_core", None), ("solen_storage", None)]),
+                make_pkg(
+                    "solen_cli",
+                    [
+                        ("solen_core", None),
+                        ("solen_storage", None),
+                        ("solen_providers", None),
+                        ("solen_channels", None),
+                        ("solen_engine", None),
+                    ],
+                ),
             ]
         }
         self.assertEqual(MOD.validate_metadata(meta, check_sources=False), [])
@@ -204,6 +213,25 @@ pub fn bad() { panic!("boom"); }
         self.assertEqual(
             len(MOD.scan_forbidden_suppressions("solen_cli", "src/sub.rs", sub_warn)), 1
         )
+
+    def test_raw_identifier_suppressions_are_rejected_on_clap_allowlisted_roots(self) -> None:
+        raw_cases = [
+            '#[r#allow(clippy::r#unwrap_used, reason = "raw bypass")]\npub fn f(x: Option<i32>) -> i32 { x.unwrap() }',
+            '#! [r#expect(r#clippy :: r#panic, reason = "raw inner bypass")]\npub fn f() {}',
+            '#[cfg_attr(not(test), r#warn(clippy::r#expect_used))]\npub fn f() {}',
+            '#[r#allow(r#clippy::r#restriction, reason = "raw blanket")]\npub fn f() {}',
+            '#[r#expect(r#warnings, reason = "raw warnings")]\npub fn f() {}',
+        ]
+        for pkg_name, src_path in (("solen_cli", "src/lib.rs"), ("solen_server", "src/main.rs")):
+            for snippet in raw_cases:
+                source = VALID_DENY_HEADER.replace("pub fn borrow", f"{snippet}\npub fn borrow")
+                violations = MOD.check_crate_root_source(
+                    pkg_name, src_path, source, allow_deny=True
+                )
+                self.assertTrue(
+                    any("suppresses protected panic lints" in v for v in violations),
+                    f"expected raw-ident suppression rejection for {pkg_name} ({src_path}): {snippet}",
+                )
 
     def test_outer_attribute_cfg_attr_is_rejected(self) -> None:
         outer = """

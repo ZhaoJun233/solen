@@ -2,8 +2,9 @@
 //!
 //! Assembles all Layer 0–2 crates (`solen_core`, `solen_storage`, `solen_providers`,
 //! `solen_channels`, `solen_plugins`, `solen_engine`, `solen_control`), installs panic and
-//! logging hooks via `AsterForge`, and drives the headless Axum HTTP listener inside
-//! `AsterRuntime` with deterministic graceful shutdown.
+//! logging hooks via `AsterForge`, wires live `ReadinessProbe` aggregation, and drives the
+//! headless Axum HTTP listener inside `AsterRuntime` with deterministic shutdown and
+//! `PRAGMA wal_checkpoint(PASSIVE)`.
 
 #![cfg_attr(
     not(test),
@@ -17,6 +18,7 @@
     )
 )]
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -36,17 +38,26 @@ use aster_forge_runtime::{
     try_runtime_component_with_shutdown,
 };
 use aster_forge_utils::time::{SystemClock, TimeSource};
-use solen_channels::ChannelRegistry;
+use solen_channels::{ChannelRegistry, LocalChannel};
 use solen_control::{ControlPlaneState, ReadinessState, build_router};
+use solen_core::channel::ChannelKind;
 use solen_core::config::{
     ConfigError, LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings, PortPolicy,
     SolenConfig,
 };
-use solen_core::ports::ReadinessProbe;
-use solen_engine::EngineRuntime;
+use solen_core::ports::{
+    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort, MemoryRepo,
+    ReadinessProbe, SecretStore,
+};
+use solen_engine::{
+    EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig, ReplyPacingDefaults,
+};
 use solen_plugins::PluginHostState;
-use solen_providers::ProviderRouter;
-use solen_storage::{ConfigLoadError, StorageLayout, env_overrides_from_process, load_config_file};
+use solen_providers::{ProviderBuildError, ProviderRouter};
+use solen_storage::{
+    ConfigLoadError, SolenStorage, StorageError, StorageOpenOptions, env_overrides_from_process,
+    load_config_file,
+};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +73,12 @@ pub enum ServerError {
     /// Pure domain configuration validation failed.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// Storage lock, migration, schema-version, or shutdown checkpoint failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Multi-provider LLM HTTP client construction failed.
+    #[error(transparent)]
+    Providers(#[from] ProviderBuildError),
     /// Logging initialization failed.
     #[error("logging initialization failed: {0}")]
     Logging(String),
@@ -76,13 +93,17 @@ pub enum ServerError {
     Runtime(#[from] AsterRuntimeError),
 }
 
-/// Prepared `solend` runtime bound to a TCP socket and ready to run.
+/// Prepared `solend` runtime bound to a TCP socket with live storage, providers, and engine.
 pub struct PreparedServer {
     local_addr: SocketAddr,
     runtime: AsterRuntime<HttpServiceFuture>,
     shutdown_token: CancellationToken,
     metrics: MetricsProvider,
     control_state: ControlPlaneState,
+    storage: SolenStorage,
+    engine: EngineRuntime,
+    local_channel: LocalChannel,
+    shutdown_grace: Duration,
 }
 
 impl PreparedServer {
@@ -98,14 +119,35 @@ impl PreparedServer {
         self.shutdown_token.clone()
     }
 
-    /// Runs `AsterRuntime` until termination signal or cancellation, then drains metrics.
+    /// Returns a reference to the live Layer 2 [`EngineRuntime`].
+    #[must_use]
+    pub const fn engine(&self) -> &EngineRuntime {
+        &self.engine
+    }
+
+    /// Returns a reference to the live Layer 1 [`SolenStorage`].
+    #[must_use]
+    pub const fn storage(&self) -> &SolenStorage {
+        &self.storage
+    }
+
+    /// Returns a reference to the in-process [`LocalChannel`] adapter.
+    #[must_use]
+    pub const fn local_channel(&self) -> &LocalChannel {
+        &self.local_channel
+    }
+
+    /// Runs `AsterRuntime` until termination signal or cancellation, then drains engine actors,
+    /// checkpoints `SQLite` WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
     ///
     /// # Errors
-    /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, or metrics shutdown fails.
+    /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, checkpoint, or metrics shutdown fails.
     pub async fn run(self) -> Result<(), ServerError> {
         let control_state = self.control_state;
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
+        self.engine.shutdown(self.shutdown_grace).await;
+        let storage_result = self.storage.checkpoint_and_close().await;
         let metrics_result = self
             .metrics
             .shutdown(Duration::from_secs(5))
@@ -113,6 +155,7 @@ impl PreparedServer {
             .map_err(|err| ServerError::Metrics(err.to_string()));
         let http_result = run_result?;
         http_result?;
+        storage_result?;
         metrics_result
     }
 }
@@ -179,32 +222,79 @@ fn map_log_output(output: &LogOutputConfig) -> OutputConfig {
     }
 }
 
-/// Prepares all subsystems, binds the HTTP listener, and constructs `AsterRuntime`.
+/// Prepares all subsystems with default storage options, binds the HTTP listener, and constructs `AsterRuntime`.
 ///
 /// # Errors
-/// Returns [`ServerError`] on invalid address, socket bind failure, or metrics init failure.
-pub fn prepare_server(
+/// Returns [`ServerError`] on lock contention, migration/DB failure, invalid address, socket bind, or metrics failure.
+pub async fn prepare_server(
     config: &SolenConfig,
     time_source: Arc<dyn TimeSource>,
 ) -> Result<PreparedServer, ServerError> {
-    let storage = StorageLayout::from_config(&config.storage);
-    let providers = ProviderRouter::new();
-    let channels = ChannelRegistry::baseline();
-    let plugins = PluginHostState::new();
-    let engine = EngineRuntime::new();
+    prepare_server_with_storage_options(config, time_source, StorageOpenOptions::default()).await
+}
 
-    let all_ready = storage.is_ready()
-        && providers.is_ready()
-        && channels.is_ready()
-        && plugins.is_ready()
-        && engine.is_ready();
+/// Prepares all subsystems with explicit [`StorageOpenOptions`], binds the HTTP listener, and constructs `AsterRuntime`.
+///
+/// # Errors
+/// Returns [`ServerError`] on lock contention, migration/DB failure, provider setup, socket bind, or metrics failure.
+pub async fn prepare_server_with_storage_options(
+    config: &SolenConfig,
+    time_source: Arc<dyn TimeSource>,
+    storage_options: StorageOpenOptions,
+) -> Result<PreparedServer, ServerError> {
+    let storage =
+        SolenStorage::open_with_options(&config.storage, Arc::clone(&time_source), storage_options)
+            .await?;
+    let storage_arc = Arc::new(storage.clone());
 
-    let control_state = ControlPlaneState::new(env!("CARGO_PKG_VERSION"), time_source);
-    control_state.mark_ready(if all_ready {
-        ReadinessState::Ready
-    } else {
-        ReadinessState::NotReady
+    let providers = Arc::new(ProviderRouter::from_config(
+        &config.providers,
+        &config.models,
+        Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
+        Arc::clone(&time_source),
+    )?);
+    let channels_reg = Arc::new(ChannelRegistry::baseline());
+    let local_channel = LocalChannel::new();
+    let plugins = Arc::new(PluginHostState::new());
+
+    let guard = Arc::new(IngressGuard::new(
+        IngressGuardConfig {
+            max_inflight_turns: config.engine.max_inflight_turns,
+            ..IngressGuardConfig::default()
+        },
+        Arc::clone(&storage_arc) as Arc<dyn AccessRuleRepo>,
+        Arc::clone(&storage_arc) as Arc<dyn DedupRepo>,
+    ));
+
+    let mut outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
+    outbound_map.insert(
+        ChannelKind::Local,
+        Arc::new(local_channel.clone()) as Arc<dyn ChannelOutboundPort>,
+    );
+    let engine_ports = Arc::new(EnginePorts {
+        conversations: Arc::clone(&storage_arc) as Arc<dyn ConversationRepo>,
+        memory: Arc::clone(&storage_arc) as Arc<dyn MemoryRepo>,
+        llm: Arc::clone(&providers) as Arc<dyn LlmProviderPort>,
+        channels: outbound_map,
+        tools: None,
+        time_source: Arc::clone(&time_source),
     });
+    let engine = EngineRuntime::with_ports(
+        config.engine.clone(),
+        ReplyPacingDefaults::default(),
+        guard,
+        engine_ports,
+    );
+
+    let probes: Vec<Arc<dyn ReadinessProbe>> = vec![
+        Arc::clone(&storage_arc) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&providers) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&channels_reg) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&plugins) as Arc<dyn ReadinessProbe>,
+        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
+    ];
+    let control_state =
+        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes);
 
     let metrics = MetricsProvider::builder()
         .with_prometheus()
@@ -212,15 +302,37 @@ pub fn prepare_server(
         .build()
         .map_err(|err| ServerError::Metrics(err.to_string()))?;
 
-    let address = config.server.socket_addr()?;
+    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
+    let local_addr = listener.local_addr()?;
+    let (runtime, shutdown_token) =
+        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
 
+    Ok(PreparedServer {
+        local_addr,
+        runtime,
+        shutdown_token,
+        metrics,
+        control_state,
+        storage,
+        engine,
+        local_channel,
+        shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
+    })
+}
+
+fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
     let std_listener = std::net::TcpListener::bind(address)?;
     std_listener.set_nonblocking(true)?;
-    let local_addr = std_listener.local_addr()?;
-    let listener = TcpListener::from_std(std_listener)?;
+    TcpListener::from_std(std_listener)
+}
 
-    let router = build_router(control_state.clone(), metrics.clone());
-    let ready_flag = control_state.clone();
+fn build_http_runtime(
+    listener: TcpListener,
+    control_state: ControlPlaneState,
+    metrics: MetricsProvider,
+) -> Result<(AsterRuntime<HttpServiceFuture>, CancellationToken), ServerError> {
+    let router = build_router(control_state.clone(), metrics);
+    let ready_flag = control_state;
     let builder = AsterRuntime::builder();
     let shutdown_token = builder.shutdown_token().clone();
     let runtime = builder
@@ -248,20 +360,13 @@ pub fn prepare_server(
             },
         ))?
         .build()?;
-
-    Ok(PreparedServer {
-        local_addr,
-        runtime,
-        shutdown_token,
-        metrics,
-        control_state,
-    })
+    Ok((runtime, shutdown_token))
 }
 
 /// Process entrypoint installing `AsterForge` panic & logging hooks and running `solend`.
 ///
 /// # Errors
-/// Returns [`ServerError`] when config, logging, binding, or runtime execution fails.
+/// Returns [`ServerError`] when config, logging, storage, binding, or runtime execution fails.
 pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> {
     let _outcome = install_panic_hook(PanicHookConfig::new(
         env!("CARGO_PKG_NAME"),
@@ -284,7 +389,7 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         .init(startup_notes)
         .map_err(|err| ServerError::Logging(err.to_string()))?;
 
-    let server = prepare_server(&config, Arc::new(SystemClock))?;
+    let server = prepare_server(&config, Arc::new(SystemClock)).await?;
     let bound = server.local_addr();
     info!(listen_addr = %bound, version = env!("CARGO_PKG_VERSION"), "solend started");
     server.run().await

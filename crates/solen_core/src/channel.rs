@@ -7,7 +7,7 @@ use thiserror::Error;
 pub const OFFICIAL_CHANNEL_PREFIX: &str = "official:";
 
 /// Supported Solen Bot messaging channels (workbench channel retired per RFC 0002).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
     /// QQ private protocol via `OneBot` v11 (`NapCat`).
@@ -57,7 +57,7 @@ pub enum ConversationKeyError {
 ///
 /// Deserialization routes strictly through [`ConversationKey::parse`] via `#[serde(try_from)]`
 /// so untrusted JSON/API/storage inputs cannot bypass `official:` trust-domain invariants.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ConversationKey(String);
 

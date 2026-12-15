@@ -1,0 +1,1621 @@
+//! `SQLite` WAL dual-pool persistence kernel implementing all Layer 0 storage ports.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use aster_forge_db::clock::{Clock, WaitBound};
+use aster_forge_db::retry::RetryConfig;
+use aster_forge_db::transaction::{Attempt, with_transaction_retrying};
+use aster_forge_db::{
+    DatabaseConfig, DatabaseErrorKind, DbError, DbHandles, DbOpenError, ExecuteSql as _,
+};
+use aster_forge_db_migration::{
+    ForgeMigrations, ForgeMigrationsError, MigrationLockOptions, run_product_migrations,
+};
+use aster_forge_utils::time::TimeSource;
+use aster_forge_utils::url::CredentialedUrl;
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, Value as SeaValue};
+use serde_json::Value as JsonValue;
+use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::config::{ProviderProtocol, StorageConfig};
+use solen_core::error::SolenError;
+use solen_core::policy::PrincipalRole;
+use solen_core::ports::{
+    AccessRule, AccessRuleRepo, BoxFuture, ConfigRepo, ConversationRecord, ConversationRepo,
+    ConversationSummary, DedupRepo, DedupStatus, MemoryFact, MemoryRepo, ModelProviderRecord,
+    ModelProviderRepo, ReadinessProbe, SecretStore, SecretValue, StoragePort, StoredMessage,
+};
+#[cfg(feature = "reminder")]
+use solen_core::ports::{ReminderJob, ReminderSchedule, ReminderStorePort};
+use thiserror::Error;
+
+use crate::StorageLayout;
+use crate::lock::{InstanceLock, LockError, restrict_file_permissions_0600};
+use crate::migration::{
+    CURRENT_SCHEMA_VERSION, SolenMigrator, read_schema_version, record_schema_version,
+};
+use crate::secrets::{EnvLookupFn, MasterKeySource, SecretCipher, SecretEnvelopeError};
+
+/// Default `SQLite` read-only connection pool size (`mode=ro`, `query_only=ON`).
+pub const DEFAULT_READER_POOL_SIZE: u32 = 4;
+
+const WRITER_PRAGMAS: &[&str] = &[
+    "PRAGMA journal_mode = WAL;",
+    "PRAGMA synchronous = NORMAL;",
+    "PRAGMA foreign_keys = ON;",
+    "PRAGMA busy_timeout = 5000;",
+    "PRAGMA journal_size_limit = 16777216;",
+    "PRAGMA temp_store = MEMORY;",
+    "PRAGMA mmap_size = 33554432;",
+];
+
+const READER_PRAGMAS: &[&str] = &[
+    "PRAGMA busy_timeout = 5000;",
+    "PRAGMA temp_store = MEMORY;",
+    "PRAGMA mmap_size = 33554432;",
+];
+
+/// Options controlling how [`SolenStorage`] opens `<data_dir>/solen.db`.
+#[derive(Clone)]
+pub struct StorageOpenOptions {
+    /// Master key loading strategy for AEAD secret sealing.
+    pub master_key: MasterKeySource,
+    /// Optional environment variable lookup override (defaults to process env).
+    pub env_lookup: Option<EnvLookupFn>,
+    /// Maximum read-only connections in the split reader pool (clamped to `>= 1`).
+    pub reader_pool_size: u32,
+}
+
+impl Default for StorageOpenOptions {
+    fn default() -> Self {
+        Self {
+            master_key: MasterKeySource::EnvOrKeyFile,
+            env_lookup: None,
+            reader_pool_size: DEFAULT_READER_POOL_SIZE,
+        }
+    }
+}
+
+impl std::fmt::Debug for StorageOpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageOpenOptions")
+            .field("master_key", &self.master_key)
+            .field("has_custom_env_lookup", &self.env_lookup.is_some())
+            .field("reader_pool_size", &self.reader_pool_size)
+            .finish()
+    }
+}
+
+/// Errors produced when opening, migrating, backing up, or closing [`SolenStorage`].
+#[derive(Debug, Error)]
+pub enum StorageError {
+    /// Exclusive single-instance lock could not be acquired.
+    #[error(transparent)]
+    Lock(#[from] LockError),
+    /// AEAD master key or secret cipher setup failed.
+    #[error(transparent)]
+    Secrets(#[from] SecretEnvelopeError),
+    /// Database schema version is newer than this binary supports (Fail-Closed).
+    #[error(
+        "database schema_version {found} is newer than supported version {supported}; refusing to start (Fail-Closed)"
+    )]
+    SchemaVersionTooNew {
+        /// Schema version found in `meta`.
+        found: u32,
+        /// Highest schema version supported by this binary.
+        supported: u32,
+    },
+    /// Database connection opening failed.
+    #[error("failed to open sqlite database: {0}")]
+    Open(#[source] Box<DbOpenError>),
+    /// Forward migration execution failed.
+    #[error("database migration failed: {0}")]
+    Migration(#[source] Box<ForgeMigrationsError>),
+    /// Runtime SQL execution or pool operation failed.
+    #[error("database operation failed: {0}")]
+    Database(#[source] Box<DbError>),
+    /// Invalid hot-backup destination path (empty, existing, or colliding with active database).
+    #[error("invalid backup destination '{path}': {reason}")]
+    InvalidBackupTarget {
+        /// Rejected target path.
+        path: PathBuf,
+        /// Safe validation reason.
+        reason: &'static str,
+    },
+    /// Filesystem permission hardening or parent directory creation failed.
+    #[error("storage filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Clock returned an unstorable timestamp.
+    #[error("invalid wall clock reading: {0}")]
+    Clock(#[from] aster_forge_utils::time::TimestampProblem),
+}
+
+/// Active `SQLite` WAL dual-pool storage kernel holding the single-instance lock and AEAD cipher.
+#[derive(Clone)]
+pub struct SolenStorage {
+    layout: StorageLayout,
+    handles: DbHandles,
+    clock: Clock,
+    cipher: SecretCipher,
+    _instance_lock: Arc<InstanceLock>,
+    ready: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for SolenStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolenStorage")
+            .field("database_path", &self.layout.database_path())
+            .field("split_reader", &self.handles.is_sqlite_read_write_split())
+            .field("ready", &self.ready.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SolenStorage {
+    /// Opens `<data_dir>/solen.db` with default options (`aster-fs` lock, WAL dual-pool, migrations,
+    /// schema-version Fail-Closed check, and AEAD secret cipher).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on lock contention, newer schema version, weak master key, or DB fault.
+    pub async fn open(
+        config: &StorageConfig,
+        time_source: Arc<dyn TimeSource>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_options(config, time_source, StorageOpenOptions::default()).await
+    }
+
+    /// Opens `<data_dir>/solen.db` with explicit [`StorageOpenOptions`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on lock contention, newer schema version, weak master key, or DB fault.
+    pub async fn open_with_options(
+        config: &StorageConfig,
+        time_source: Arc<dyn TimeSource>,
+        options: StorageOpenOptions,
+    ) -> Result<Self, StorageError> {
+        let layout = StorageLayout::from_config(config);
+        let instance_lock = Arc::new(InstanceLock::acquire(layout.data_dir())?);
+        let cipher =
+            SecretCipher::initialize(layout.data_dir(), &options.master_key, options.env_lookup)?;
+
+        let db_url = sqlite_file_url(layout.database_path());
+        let db_cfg = DatabaseConfig {
+            url: CredentialedUrl::from(db_url),
+            pool_size: options.reader_pool_size.max(1),
+            retry_count: 3,
+        };
+
+        let writer = db_cfg
+            .opener()
+            .open()
+            .await
+            .map_err(|err| StorageError::Open(Box::new(err)))?;
+
+        if let Err(err) = apply_pragmas(writer.writer(), WRITER_PRAGMAS).await {
+            let _closed = writer.close().await;
+            return Err(err);
+        }
+
+        // Fail-Closed check before touching any DDL when an existing DB is from a newer binary.
+        match read_schema_version(writer.writer()).await {
+            Ok(Some(found)) if found > CURRENT_SCHEMA_VERSION => {
+                let _closed = writer.close().await;
+                return Err(StorageError::SchemaVersionTooNew {
+                    found,
+                    supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _closed = writer.close().await;
+                return Err(StorageError::Database(Box::new(DbError::Driver(
+                    aster_forge_db::DriverError::new(aster_forge_db::DriverStage::Operation, err),
+                ))));
+            }
+        }
+
+        let clock = Clock::new(time_source);
+        let migration_opts = MigrationLockOptions::new("solen");
+        if let Err(err) = run_product_migrations::<SolenMigrator>(
+            writer.writer(),
+            ForgeMigrations::new(),
+            &migration_opts,
+            clock.clone(),
+        )
+        .await
+        {
+            let _closed = writer.close().await;
+            return Err(StorageError::Migration(Box::new(err)));
+        }
+
+        let now_unix = clock.now_unlocked(WaitBound::NoLock)?.timestamp();
+        if let Err(err) = record_schema_version(writer.writer(), now_unix).await {
+            let _closed = writer.close().await;
+            return Err(StorageError::Database(Box::new(DbError::Driver(
+                aster_forge_db::DriverError::new(aster_forge_db::DriverStage::Operation, err),
+            ))));
+        }
+
+        restrict_file_permissions_0600(layout.database_path())?;
+
+        let handles = writer
+            .attach_reader()
+            .await
+            .map_err(|err| StorageError::Open(Box::new(err)))?;
+
+        apply_pragmas(handles.reader(), READER_PRAGMAS).await?;
+
+        aster_forge_logging::info!(
+            db_path = %layout.database_path().display(),
+            split_reader = handles.is_sqlite_read_write_split(),
+            schema_version = CURRENT_SCHEMA_VERSION,
+            "solen storage initialized"
+        );
+
+        Ok(Self {
+            layout,
+            handles,
+            clock,
+            cipher,
+            _instance_lock: instance_lock,
+            ready: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Returns the resolved filesystem layout.
+    #[must_use]
+    pub const fn layout(&self) -> &StorageLayout {
+        &self.layout
+    }
+
+    /// Returns `true` when the file-backed `SQLite` split reader pool is active.
+    #[must_use]
+    pub fn is_read_write_split(&self) -> bool {
+        self.handles.is_sqlite_read_write_split()
+    }
+
+    /// Returns the single writer connection (primarily for diagnostic verification).
+    #[must_use]
+    pub fn writer(&self) -> &DatabaseConnection {
+        self.handles.writer()
+    }
+
+    /// Returns the read-only reader pool connection.
+    #[must_use]
+    pub fn reader(&self) -> &DatabaseConnection {
+        self.handles.reader()
+    }
+
+    /// Returns the shared validated [`Clock`].
+    #[must_use]
+    pub const fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Creates an atomic online hot backup at `target` via `VACUUM INTO ?`.
+    ///
+    /// Refuses empty paths, existing files/directories, NUL bytes, or paths colliding with the
+    /// active `solen.db` (or its `-wal` / `-shm` sidecar files).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on invalid destination path or `SQLite` backup failure.
+    pub async fn backup_to(&self, target: &Path) -> Result<PathBuf, StorageError> {
+        let validated = validate_backup_target(self.layout.database_path(), target)?;
+        if let Some(parent) = validated.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let target_utf8 = validated
+            .to_str()
+            .ok_or_else(|| StorageError::InvalidBackupTarget {
+                path: target.to_path_buf(),
+                reason: "target path must be valid UTF-8",
+            })?;
+        self.handles
+            .writer()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "VACUUM INTO ?",
+                vec![target_utf8.into()],
+            ))
+            .await
+            .map_err(driver_op_error)?;
+        restrict_file_permissions_0600(&validated)?;
+        aster_forge_logging::info!(backup_path = %validated.display(), "completed online sqlite hot backup");
+        Ok(validated)
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(PASSIVE)` on shutdown and closes both writer and reader pools.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if checkpointing or closing either pool fails.
+    pub async fn checkpoint_and_close(self) -> Result<(), StorageError> {
+        self.ready.store(false, Ordering::Release);
+        let checkpoint_res = self
+            .handles
+            .writer()
+            .execute_sql("PRAGMA wal_checkpoint(PASSIVE);")
+            .await
+            .map_err(driver_op_error);
+        let close_res = self
+            .handles
+            .close()
+            .await
+            .map_err(|err| StorageError::Database(Box::new(err)));
+        checkpoint_res?;
+        close_res
+    }
+}
+
+impl StoragePort for SolenStorage {
+    fn database_location(&self) -> &str {
+        self.layout.database_location()
+    }
+}
+
+impl ReadinessProbe for SolenStorage {
+    fn component_name(&self) -> &'static str {
+        "storage"
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
+impl ConversationRepo for SolenStorage {
+    fn get<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+        Box::pin(async move {
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT conversation_key, channel_kind, title_masked, persona_id, \
+                     model_override, muted, last_active_unix \
+                     FROM conversations WHERE conversation_key = ?",
+                    vec![key.as_str().into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let raw_key: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+            let raw_channel: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+            let title_masked: String = row.try_get_by_index(2).map_err(map_sea_err)?;
+            let persona_id: Option<String> = row.try_get_by_index(3).map_err(map_sea_err)?;
+            let model_override: Option<String> = row.try_get_by_index(4).map_err(map_sea_err)?;
+            let muted_int: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+            let last_active_unix: i64 = row.try_get_by_index(6).map_err(map_sea_err)?;
+
+            let conversation_key =
+                ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+                    component: "storage",
+                    detail: format!("corrupt conversation_key: {err}"),
+                })?;
+            let channel_kind = parse_channel_kind(&raw_channel)?;
+            Ok(Some(ConversationRecord {
+                conversation_key,
+                channel_kind,
+                title_masked,
+                persona_id,
+                model_override,
+                muted: muted_int != 0,
+                last_active_unix,
+            }))
+        })
+    }
+
+    fn upsert<'a>(
+        &'a self,
+        record: &'a ConversationRecord,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            if !record
+                .conversation_key
+                .matches_channel_trust_domain(record.channel_kind)
+            {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "conversation_key_trust_domain_mismatch",
+                });
+            }
+            let record = record.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let record = record.clone();
+                    Box::pin(async move {
+                        let muted_int: i64 = i64::from(record.muted);
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO conversations \
+                             (conversation_key, channel_kind, title_masked, persona_id, model_override, muted, last_active_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?) \
+                             ON CONFLICT(conversation_key) DO UPDATE SET \
+                                channel_kind = excluded.channel_kind, \
+                                title_masked = excluded.title_masked, \
+                                persona_id = excluded.persona_id, \
+                                model_override = excluded.model_override, \
+                                muted = excluded.muted, \
+                                last_active_unix = excluded.last_active_unix",
+                            vec![
+                                record.conversation_key.as_str().into(),
+                                record.channel_kind.as_str().into(),
+                                record.title_masked.into(),
+                                opt_str_value(record.persona_id),
+                                opt_str_value(record.model_override),
+                                muted_int.into(),
+                                record.last_active_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn append_message<'a>(
+        &'a self,
+        message: &'a StoredMessage,
+    ) -> BoxFuture<'a, Result<i64, SolenError>> {
+        Box::pin(async move {
+            let message = message.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let message = message.clone();
+                    Box::pin(async move {
+                        let is_self_int: i64 = i64::from(message.is_self);
+                        let row = txn
+                            .query_one_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "INSERT INTO messages \
+                                 (conversation_key, platform_msg_id, sender_id, sender_name, role, content, is_self, created_unix) \
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                                 RETURNING id",
+                                vec![
+                                    message.conversation_key.as_str().into(),
+                                    opt_str_value(message.platform_msg_id),
+                                    message.sender_id.into(),
+                                    message.sender_name.into(),
+                                    message.role.into(),
+                                    message.content.into(),
+                                    is_self_int.into(),
+                                    message.created_unix.into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        let Some(row) = row else {
+                            return Err(DbError::Inferred {
+                                kind: DatabaseErrorKind::IntegrityConstraint,
+                                what: "insert message returned no id",
+                            });
+                        };
+                        let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
+                        Ok::<i64, DbError>(id)
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn recent_messages<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, conversation_key, platform_msg_id, sender_id, sender_name, \
+                     role, content, is_self, created_unix \
+                     FROM messages WHERE conversation_key = ? \
+                     ORDER BY id DESC LIMIT ?",
+                    vec![key.as_str().into(), limit_i64.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut result = Vec::with_capacity(rows.len());
+            for row in rows.into_iter().rev() {
+                result.push(decode_message_row(&row)?);
+            }
+            Ok(result)
+        })
+    }
+
+    fn messages_after<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        after_id: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, conversation_key, platform_msg_id, sender_id, sender_name, \
+                     role, content, is_self, created_unix \
+                     FROM messages WHERE conversation_key = ? AND id > ? \
+                     ORDER BY id ASC LIMIT ?",
+                    vec![key.as_str().into(), after_id.into(), limit_i64.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut result = Vec::with_capacity(rows.len());
+            for row in rows {
+                result.push(decode_message_row(&row)?);
+            }
+            Ok(result)
+        })
+    }
+}
+
+impl MemoryRepo for SolenStorage {
+    fn get_summary<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<Option<ConversationSummary>, SolenError>> {
+        Box::pin(async move {
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT conversation_key, summary_text, covered_until_msg_id, updated_unix \
+                     FROM conversation_summaries WHERE conversation_key = ?",
+                    vec![key.as_str().into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let raw_key: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+            let summary_text: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+            let covered_until_msg_id: i64 = row.try_get_by_index(2).map_err(map_sea_err)?;
+            let updated_unix: i64 = row.try_get_by_index(3).map_err(map_sea_err)?;
+            let conversation_key =
+                ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+                    component: "storage",
+                    detail: format!("corrupt summary key: {err}"),
+                })?;
+            Ok(Some(ConversationSummary {
+                conversation_key,
+                summary_text,
+                covered_until_msg_id,
+                updated_unix,
+            }))
+        })
+    }
+
+    fn upsert_summary<'a>(
+        &'a self,
+        summary: &'a ConversationSummary,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let summary = summary.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let summary = summary.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO conversation_summaries \
+                             (conversation_key, summary_text, covered_until_msg_id, updated_unix) \
+                             VALUES (?, ?, ?, ?) \
+                             ON CONFLICT(conversation_key) DO UPDATE SET \
+                                summary_text = excluded.summary_text, \
+                                covered_until_msg_id = excluded.covered_until_msg_id, \
+                                updated_unix = excluded.updated_unix",
+                            vec![
+                                summary.conversation_key.as_str().into(),
+                                summary.summary_text.into(),
+                                summary.covered_until_msg_id.into(),
+                                summary.updated_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn delete_summary<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let key_str = key.as_str().to_owned();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let key_str = key_str.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "DELETE FROM conversation_summaries WHERE conversation_key = ?",
+                            vec![key_str.into()],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn write_fact<'a>(&'a self, fact: &'a MemoryFact) -> BoxFuture<'a, Result<i64, SolenError>> {
+        Box::pin(async move {
+            let fact = fact.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let fact = fact.clone();
+                    Box::pin(async move {
+                        let row = txn
+                            .query_one_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "INSERT INTO memory_facts \
+                                 (scope_key, subject_id, category, content, updated_unix) \
+                                 VALUES (?, ?, ?, ?, ?) \
+                                 RETURNING id",
+                                vec![
+                                    fact.scope_key.as_str().into(),
+                                    opt_str_value(fact.subject_id),
+                                    fact.category.into(),
+                                    fact.content.into(),
+                                    fact.updated_unix.into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        let Some(row) = row else {
+                            return Err(DbError::Inferred {
+                                kind: DatabaseErrorKind::IntegrityConstraint,
+                                what: "insert memory_fact returned no id",
+                            });
+                        };
+                        let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
+                        Ok::<i64, DbError>(id)
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn search_facts<'a>(
+        &'a self,
+        scope_key: &'a ConversationKey,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
+        Box::pin(async move {
+            let trimmed = query.trim();
+            if trimmed.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            // Trigram FTS5 indexes sequences >= 3 chars; shorter terms fall back to escaped LIKE
+            // while preserving the exact same `mf.scope_key = ?` isolation boundary.
+            let rows = if trimmed.chars().count() >= 3 {
+                let fts_query = build_fts5_phrase_query(trimmed);
+                self.handles
+                    .reader()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT mf.id, mf.scope_key, mf.subject_id, mf.category, mf.content, mf.updated_unix \
+                         FROM memory_facts_fts fts \
+                         JOIN memory_facts mf ON mf.id = fts.rowid \
+                         WHERE memory_facts_fts MATCH ? AND mf.scope_key = ? \
+                         ORDER BY bm25(memory_facts_fts), mf.updated_unix DESC \
+                         LIMIT ?",
+                        vec![fts_query.into(), scope_key.as_str().into(), limit_i64.into()],
+                    ))
+                    .await
+                    .map_err(map_sea_err)?
+            } else {
+                let pattern = format!("%{}%", escape_like_pattern(trimmed));
+                self.handles
+                    .reader()
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT id, scope_key, subject_id, category, content, updated_unix \
+                         FROM memory_facts \
+                         WHERE scope_key = ? \
+                           AND (content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\') \
+                         ORDER BY updated_unix DESC \
+                         LIMIT ?",
+                        vec![
+                            scope_key.as_str().into(),
+                            pattern.clone().into(),
+                            pattern.into(),
+                            limit_i64.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(map_sea_err)?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id: i64 = row.try_get_by_index(0).map_err(map_sea_err)?;
+                let raw_scope: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+                let subject_id: Option<String> = row.try_get_by_index(2).map_err(map_sea_err)?;
+                let category: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+                let content: String = row.try_get_by_index(4).map_err(map_sea_err)?;
+                let updated_unix: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+                let parsed_scope =
+                    ConversationKey::parse(raw_scope).map_err(|err| SolenError::Internal {
+                        component: "storage",
+                        detail: format!("corrupt memory scope_key: {err}"),
+                    })?;
+                out.push(MemoryFact {
+                    id,
+                    scope_key: parsed_scope,
+                    subject_id,
+                    category,
+                    content,
+                    updated_unix,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl DedupRepo for SolenStorage {
+    fn record_if_new<'a>(
+        &'a self,
+        channel: ChannelKind,
+        event_key: &'a str,
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+        Box::pin(async move {
+            let event_key = event_key.to_owned();
+            let inserted = with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let event_key = event_key.clone();
+                    Box::pin(async move {
+                        let res = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "INSERT OR IGNORE INTO inbound_dedup (channel_kind, event_key, seen_unix) \
+                                 VALUES (?, ?, ?)",
+                                vec![channel.as_str().into(), event_key.into(), seen_unix.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        Ok::<u64, DbError>(res.rows_affected())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))?;
+            Ok(if inserted > 0 {
+                DedupStatus::Fresh
+            } else {
+                DedupStatus::Duplicate
+            })
+        })
+    }
+
+    fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
+        Box::pin(async move {
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    Box::pin(async move {
+                        let res = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "DELETE FROM inbound_dedup WHERE seen_unix < ?",
+                                vec![cutoff_unix.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        Ok::<u64, DbError>(res.rows_affected())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+}
+
+impl ConfigRepo for SolenStorage {
+    fn get_setting<'a>(
+        &'a self,
+        scope_key: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<JsonValue>, SolenError>> {
+        Box::pin(async move {
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT value_json FROM settings WHERE scope_key = ? AND key = ?",
+                    vec![scope_key.into(), key.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let raw: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+            let parsed =
+                serde_json::from_str::<JsonValue>(&raw).map_err(|err| SolenError::Internal {
+                    component: "storage",
+                    detail: format!("corrupt setting JSON: {err}"),
+                })?;
+            Ok(Some(parsed))
+        })
+    }
+
+    fn set_setting<'a>(
+        &'a self,
+        scope_key: &'a str,
+        key: &'a str,
+        value: &'a JsonValue,
+        updated_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let serialized = serde_json::to_string(value).map_err(|err| SolenError::Permanent {
+                component: "storage",
+                detail: format!("failed to serialize setting JSON: {err}"),
+            })?;
+            let scope_key = scope_key.to_owned();
+            let key = key.to_owned();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let scope_key = scope_key.clone();
+                    let key = key.clone();
+                    let serialized = serialized.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO settings (scope_key, key, value_json, updated_unix) \
+                             VALUES (?, ?, ?, ?) \
+                             ON CONFLICT(scope_key, key) DO UPDATE SET \
+                                value_json = excluded.value_json, \
+                                updated_unix = excluded.updated_unix",
+                            vec![
+                                scope_key.into(),
+                                key.into(),
+                                serialized.into(),
+                                updated_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+}
+
+impl SecretStore for SolenStorage {
+    fn resolve<'a>(
+        &'a self,
+        secret_ref: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+        Box::pin(async move {
+            let parsed = SecretCipher::parse_env_reference(secret_ref).map_err(map_secret_err)?;
+            if let Some(env_var) = parsed {
+                return Ok(self.cipher.lookup_env(env_var));
+            }
+            let name = SecretCipher::validate_secret_name(secret_ref).map_err(map_secret_err)?;
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT envelope FROM secrets WHERE name = ?",
+                    vec![name.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let envelope: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+            let secret = self.cipher.open(name, &envelope).map_err(map_secret_err)?;
+            Ok(Some(secret))
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        value: &'a SecretValue,
+        updated_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let valid_name = SecretCipher::validate_secret_name(name)
+                .map_err(map_secret_err)?
+                .to_owned();
+            let envelope = self
+                .cipher
+                .seal(&valid_name, value)
+                .map_err(map_secret_err)?;
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let valid_name = valid_name.clone();
+                    let envelope = envelope.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO secrets (name, envelope, updated_unix) VALUES (?, ?, ?) \
+                             ON CONFLICT(name) DO UPDATE SET \
+                                envelope = excluded.envelope, \
+                                updated_unix = excluded.updated_unix",
+                            vec![valid_name.into(), envelope.into(), updated_unix.into()],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let valid_name = SecretCipher::validate_secret_name(name)
+                .map_err(map_secret_err)?
+                .to_owned();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let valid_name = valid_name.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "DELETE FROM secrets WHERE name = ?",
+                            vec![valid_name.into()],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT name FROM secrets ORDER BY name ASC",
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut names = Vec::with_capacity(rows.len());
+            for row in rows {
+                names.push(row.try_get_by_index::<String>(0).map_err(map_sea_err)?);
+            }
+            Ok(names)
+        })
+    }
+}
+
+impl AccessRuleRepo for SolenStorage {
+    fn resolve_access<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        principal_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+        Box::pin(async move {
+            // Deterministic precedence: exact (scope, principal) > (scope, *) > (*, principal) > (*, *).
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT scope_key, principal_id, role, direct_allowlisted, allowed_tools_json, updated_unix \
+                     FROM access_rules \
+                     WHERE (scope_key = ? OR scope_key = '*') \
+                       AND (principal_id = ? OR principal_id = '*') \
+                     ORDER BY \
+                       CASE WHEN scope_key = ? THEN 0 ELSE 1 END, \
+                       CASE WHEN principal_id = ? THEN 0 ELSE 1 END \
+                     LIMIT 1",
+                    vec![
+                        key.as_str().into(),
+                        principal_id.into(),
+                        key.as_str().into(),
+                        principal_id.into(),
+                    ],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            row.map(|r| decode_access_rule(&r)).transpose()
+        })
+    }
+
+    fn upsert_rule<'a>(&'a self, rule: &'a AccessRule) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let tools_json = serde_json::to_string(&rule.allowed_tools).map_err(|err| {
+                SolenError::Permanent {
+                    component: "storage",
+                    detail: format!("failed to serialize allowed_tools: {err}"),
+                }
+            })?;
+            let rule = rule.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let rule = rule.clone();
+                    let tools_json = tools_json.clone();
+                    Box::pin(async move {
+                        let role_str = role_to_str(rule.role);
+                        let direct_int: i64 = i64::from(rule.direct_allowlisted);
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO access_rules \
+                             (scope_key, principal_id, role, direct_allowlisted, allowed_tools_json, updated_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?) \
+                             ON CONFLICT(scope_key, principal_id) DO UPDATE SET \
+                                role = excluded.role, \
+                                direct_allowlisted = excluded.direct_allowlisted, \
+                                allowed_tools_json = excluded.allowed_tools_json, \
+                                updated_unix = excluded.updated_unix",
+                            vec![
+                                rule.scope_key.into(),
+                                rule.principal_id.into(),
+                                role_str.into(),
+                                direct_int.into(),
+                                tools_json.into(),
+                                rule.updated_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT scope_key, principal_id, role, direct_allowlisted, allowed_tools_json, updated_unix \
+                     FROM access_rules ORDER BY scope_key ASC, principal_id ASC",
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut rules = Vec::with_capacity(rows.len());
+            for row in rows {
+                rules.push(decode_access_rule(&row)?);
+            }
+            Ok(rules)
+        })
+    }
+}
+
+impl ModelProviderRepo for SolenStorage {
+    fn upsert_provider<'a>(
+        &'a self,
+        provider: &'a ModelProviderRecord,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let provider = provider.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let provider = provider.clone();
+                    Box::pin(async move {
+                        let priority_i64 = i64::from(provider.priority);
+                        let vision_i64 = i64::from(provider.supports_vision);
+                        let enabled_i64 = i64::from(provider.enabled);
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO model_providers \
+                             (id, kind, base_url, default_model, api_key_ref, priority, supports_vision, enabled, updated_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                             ON CONFLICT(id) DO UPDATE SET \
+                                kind = excluded.kind, \
+                                base_url = excluded.base_url, \
+                                default_model = excluded.default_model, \
+                                api_key_ref = excluded.api_key_ref, \
+                                priority = excluded.priority, \
+                                supports_vision = excluded.supports_vision, \
+                                enabled = excluded.enabled, \
+                                updated_unix = excluded.updated_unix",
+                            vec![
+                                provider.id.into(),
+                                provider.kind.as_str().into(),
+                                provider.base_url.into(),
+                                provider.default_model.into(),
+                                opt_str_value(provider.api_key_ref),
+                                priority_i64.into(),
+                                vision_i64.into(),
+                                enabled_i64.into(),
+                                provider.updated_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn list_enabled_providers(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<ModelProviderRecord>, SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, kind, base_url, default_model, api_key_ref, priority, supports_vision, enabled, updated_unix \
+                     FROM model_providers WHERE enabled = 1 ORDER BY priority ASC, id ASC",
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+                let kind_raw: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+                let kind =
+                    ProviderProtocol::parse_str(&kind_raw).ok_or_else(|| SolenError::Internal {
+                        component: "storage",
+                        detail: format!("unknown provider protocol '{kind_raw}'"),
+                    })?;
+                let base_url: String = row.try_get_by_index(2).map_err(map_sea_err)?;
+                let default_model: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+                let api_key_ref: Option<String> = row.try_get_by_index(4).map_err(map_sea_err)?;
+                let priority_raw: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+                let priority = u16::try_from(priority_raw).unwrap_or(u16::MAX);
+                let supports_vision: i64 = row.try_get_by_index(6).map_err(map_sea_err)?;
+                let enabled: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
+                let updated_unix: i64 = row.try_get_by_index(8).map_err(map_sea_err)?;
+                out.push(ModelProviderRecord {
+                    id,
+                    kind,
+                    base_url,
+                    default_model,
+                    api_key_ref,
+                    priority,
+                    supports_vision: supports_vision != 0,
+                    enabled: enabled != 0,
+                    updated_unix,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(feature = "reminder")]
+impl ReminderStorePort for SolenStorage {
+    fn create_job<'a>(&'a self, job: &'a ReminderJob) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let schedule_json =
+                serde_json::to_string(&job.schedule).map_err(|err| SolenError::Permanent {
+                    component: "storage",
+                    detail: format!("failed to serialize reminder schedule: {err}"),
+                })?;
+            let job = job.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let job = job.clone();
+                    let schedule_json = schedule_json.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO scheduled_jobs \
+                             (id, conversation_key, creator_id, prompt, schedule_json, next_fire_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?)",
+                            vec![
+                                job.id.into(),
+                                job.conversation_key.as_str().into(),
+                                job.creator_id.into(),
+                                job.prompt.into(),
+                                schedule_json.into(),
+                                job.next_fire_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn list_due_jobs(&self, now_unix: i64) -> BoxFuture<'_, Result<Vec<ReminderJob>, SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, conversation_key, creator_id, prompt, schedule_json, next_fire_unix \
+                     FROM scheduled_jobs WHERE next_fire_unix <= ? ORDER BY next_fire_unix ASC, id ASC",
+                    vec![now_unix.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut jobs = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+                let raw_key: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+                let creator_id: String = row.try_get_by_index(2).map_err(map_sea_err)?;
+                let prompt: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+                let schedule_raw: String = row.try_get_by_index(4).map_err(map_sea_err)?;
+                let next_fire_unix: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+                let conversation_key =
+                    ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+                        component: "storage",
+                        detail: format!("corrupt reminder conversation_key: {err}"),
+                    })?;
+                let schedule: ReminderSchedule =
+                    serde_json::from_str(&schedule_raw).map_err(|err| SolenError::Internal {
+                        component: "storage",
+                        detail: format!("corrupt reminder schedule JSON: {err}"),
+                    })?;
+                jobs.push(ReminderJob {
+                    id,
+                    conversation_key,
+                    creator_id,
+                    prompt,
+                    schedule,
+                    next_fire_unix,
+                });
+            }
+            Ok(jobs)
+        })
+    }
+
+    fn advance_or_complete<'a>(
+        &'a self,
+        job_id: &'a str,
+        next_fire_unix: Option<i64>,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let job_id = job_id.to_owned();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let job_id = job_id.clone();
+                    Box::pin(async move {
+                        if let Some(next_ts) = next_fire_unix {
+                            txn.execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "UPDATE scheduled_jobs SET next_fire_unix = ? WHERE id = ?",
+                                vec![next_ts.into(), job_id.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        } else {
+                            txn.execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "DELETE FROM scheduled_jobs WHERE id = ?",
+                                vec![job_id.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        }
+                        Ok::<(), DbError>(())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn delete_job<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+        self.advance_or_complete(job_id, None)
+    }
+}
+
+async fn apply_pragmas(db: &DatabaseConnection, pragmas: &[&str]) -> Result<(), StorageError> {
+    for pragma in pragmas {
+        db.execute_sql(pragma).await.map_err(driver_op_error)?;
+    }
+    Ok(())
+}
+
+fn sqlite_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    format!("sqlite://{raw}?mode=rwc")
+}
+
+fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, StorageError> {
+    if target.as_os_str().is_empty() {
+        return Err(StorageError::InvalidBackupTarget {
+            path: target.to_path_buf(),
+            reason: "backup target path must not be empty",
+        });
+    }
+    if target.to_string_lossy().contains('\0') {
+        return Err(StorageError::InvalidBackupTarget {
+            path: target.to_path_buf(),
+            reason: "backup target path contains NUL byte",
+        });
+    }
+    if target.exists() {
+        return Err(StorageError::InvalidBackupTarget {
+            path: target.to_path_buf(),
+            reason: "backup destination already exists; specify a fresh file path",
+        });
+    }
+    let resolved_target = crate::resolve_path_without_creating(target)?;
+    let resolved_active = crate::resolve_path_without_creating(active_db)?;
+    let active_wal = PathBuf::from(format!("{}-wal", resolved_active.display()));
+    let active_shm = PathBuf::from(format!("{}-shm", resolved_active.display()));
+    if resolved_target == resolved_active
+        || resolved_target == active_wal
+        || resolved_target == active_shm
+    {
+        return Err(StorageError::InvalidBackupTarget {
+            path: target.to_path_buf(),
+            reason: "backup destination must not overwrite the active database or WAL sidecars",
+        });
+    }
+    Ok(resolved_target)
+}
+
+fn opt_str_value(opt: Option<String>) -> SeaValue {
+    SeaValue::String(opt)
+}
+
+fn build_fts5_phrase_query(raw: &str) -> String {
+    let escaped = raw.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_channel_kind(raw: &str) -> Result<ChannelKind, SolenError> {
+    match raw {
+        "qq_private" => Ok(ChannelKind::QqPrivate),
+        "qq_official" => Ok(ChannelKind::QqOfficial),
+        "feishu" => Ok(ChannelKind::Feishu),
+        "local" => Ok(ChannelKind::Local),
+        other => Err(SolenError::Internal {
+            component: "storage",
+            detail: format!("unknown channel_kind '{other}'"),
+        }),
+    }
+}
+
+const fn role_to_str(role: PrincipalRole) -> &'static str {
+    match role {
+        PrincipalRole::Owner => "owner",
+        PrincipalRole::Admin => "admin",
+        PrincipalRole::Member => "member",
+        PrincipalRole::Blocked => "blocked",
+    }
+}
+
+fn parse_role(raw: &str) -> Result<PrincipalRole, SolenError> {
+    match raw {
+        "owner" => Ok(PrincipalRole::Owner),
+        "admin" => Ok(PrincipalRole::Admin),
+        "member" => Ok(PrincipalRole::Member),
+        "blocked" => Ok(PrincipalRole::Blocked),
+        other => Err(SolenError::Internal {
+            component: "storage",
+            detail: format!("unknown principal role '{other}'"),
+        }),
+    }
+}
+
+fn decode_message_row(row: &sea_orm::QueryResult) -> Result<StoredMessage, SolenError> {
+    let id: i64 = row.try_get_by_index(0).map_err(map_sea_err)?;
+    let raw_key: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+    let platform_msg_id: Option<String> = row.try_get_by_index(2).map_err(map_sea_err)?;
+    let sender_id: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+    let sender_name: String = row.try_get_by_index(4).map_err(map_sea_err)?;
+    let role: String = row.try_get_by_index(5).map_err(map_sea_err)?;
+    let content: String = row.try_get_by_index(6).map_err(map_sea_err)?;
+    let is_self_int: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
+    let created_unix: i64 = row.try_get_by_index(8).map_err(map_sea_err)?;
+    let conversation_key = ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+        component: "storage",
+        detail: format!("corrupt message conversation_key: {err}"),
+    })?;
+    Ok(StoredMessage {
+        id,
+        conversation_key,
+        platform_msg_id,
+        sender_id,
+        sender_name,
+        role,
+        content,
+        is_self: is_self_int != 0,
+        created_unix,
+    })
+}
+
+fn decode_access_rule(row: &sea_orm::QueryResult) -> Result<AccessRule, SolenError> {
+    let scope_key: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+    let principal_id: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+    let role_raw: String = row.try_get_by_index(2).map_err(map_sea_err)?;
+    let direct_int: i64 = row.try_get_by_index(3).map_err(map_sea_err)?;
+    let tools_raw: String = row.try_get_by_index(4).map_err(map_sea_err)?;
+    let updated_unix: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+    let allowed_tools: Vec<String> =
+        serde_json::from_str(&tools_raw).map_err(|err| SolenError::Internal {
+            component: "storage",
+            detail: format!("corrupt access_rules.allowed_tools_json: {err}"),
+        })?;
+    Ok(AccessRule {
+        scope_key,
+        principal_id,
+        role: parse_role(&role_raw)?,
+        direct_allowlisted: direct_int != 0,
+        allowed_tools,
+        updated_unix,
+    })
+}
+
+fn driver_db_err(err: sea_orm::DbErr) -> DbError {
+    DbError::Driver(aster_forge_db::DriverError::new(
+        aster_forge_db::DriverStage::Operation,
+        err,
+    ))
+}
+
+fn driver_op_error(err: sea_orm::DbErr) -> StorageError {
+    StorageError::Database(Box::new(driver_db_err(err)))
+}
+
+fn map_sea_err(err: sea_orm::DbErr) -> SolenError {
+    map_db_err(&driver_db_err(err))
+}
+
+fn map_db_err(err: &DbError) -> SolenError {
+    if err.is_retryable() {
+        return SolenError::Transient {
+            component: "storage",
+            detail: err.to_string(),
+        };
+    }
+    match err.database_error_kind() {
+        Some(
+            DatabaseErrorKind::UniqueConstraint
+            | DatabaseErrorKind::ForeignKeyConstraint
+            | DatabaseErrorKind::IntegrityConstraint,
+        ) => SolenError::Permanent {
+            component: "storage",
+            detail: err.to_string(),
+        },
+        _ => SolenError::Internal {
+            component: "storage",
+            detail: err.to_string(),
+        },
+    }
+}
+
+fn map_secret_err(err: SecretEnvelopeError) -> SolenError {
+    match err {
+        SecretEnvelopeError::InvalidSecretRef { detail } => SolenError::Permanent {
+            component: "storage",
+            detail,
+        },
+        SecretEnvelopeError::InvalidMasterKey(problem) => SolenError::Permanent {
+            component: "storage",
+            detail: problem.to_string(),
+        },
+        SecretEnvelopeError::KeyFileIo { .. }
+        | SecretEnvelopeError::Crypto(_)
+        | SecretEnvelopeError::InvalidUtf8 => SolenError::Internal {
+            component: "storage",
+            detail: err.to_string(),
+        },
+    }
+}

@@ -1,16 +1,29 @@
 //! Integration tests verifying real `solend` startup via `AsterRuntime` on both IPv4 and IPv6
-//! loopback addresses, live TCP `/healthz`, `/readyz`, `/metrics`, `/web/assets/*` 404, and
-//! deterministic graceful shutdown.
+//! loopback addresses, real `SolenStorage` WAL + `aster-fs` lock wiring, live TCP `/healthz`,
+//! `/readyz` (real component aggregation), `/metrics`, `/web/assets/*` 404, and deterministic
+//! graceful shutdown with `wal_checkpoint(PASSIVE)`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aster_forge_crypto::MasterKey;
 use aster_forge_utils::time::SystemClock;
 use solen_core::config::{EnvOverrides, PortPolicy, SolenConfig};
-use solen_server::prepare_server;
+use solen_server::prepare_server_with_storage_options;
+use solen_storage::{MasterKeySource, StorageOpenOptions};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+fn test_storage_options() -> StorageOpenOptions {
+    let key = MasterKey::new("solen-server-test-master-key-10001-abcdef0123456789")
+        .expect("valid test master key");
+    StorageOpenOptions {
+        master_key: MasterKeySource::Explicit(key),
+        ..StorageOpenOptions::default()
+    }
+}
 
 async fn http_get(addr: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(addr)
@@ -31,15 +44,20 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
 
 #[tokio::test]
 async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
+    let tmp = TempDir::new().expect("tempdir");
     let env = EnvOverrides {
         bind_host: Some("127.0.0.1".to_owned()),
         port: Some("0".to_owned()),
+        data_dir: Some(tmp.path().to_string_lossy().into_owned()),
         ..EnvOverrides::default()
     };
     let config = SolenConfig::default()
         .finalize(&env, PortPolicy::AllowEphemeral)
         .expect("ephemeral ipv4 config");
-    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv4");
+    let server =
+        prepare_server_with_storage_options(&config, Arc::new(SystemClock), test_storage_options())
+            .await
+            .expect("prepare solend ipv4");
     let addr = server.local_addr();
     let shutdown = server.shutdown_token();
 
@@ -71,6 +89,16 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
         ready.starts_with("HTTP/1.1 200 OK"),
         "unexpected ready response: {ready}"
     );
+    let (_, ready_body) = ready.split_once("\r\n\r\n").expect("ready body");
+    let ready_json: serde_json::Value = serde_json::from_str(ready_body).expect("readyz json");
+    assert_eq!(
+        ready_json.pointer("/components/storage"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        ready_json.pointer("/components/providers"),
+        Some(&serde_json::json!(true))
+    );
 
     let metrics = http_get(addr, "/metrics").await;
     assert!(
@@ -97,15 +125,20 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
 
 #[tokio::test]
 async fn solend_binds_ipv6_loopback_and_shuts_down_gracefully() {
+    let tmp = TempDir::new().expect("tempdir");
     let env = EnvOverrides {
         bind_host: Some("::1".to_owned()),
         port: Some("0".to_owned()),
+        data_dir: Some(tmp.path().to_string_lossy().into_owned()),
         ..EnvOverrides::default()
     };
     let config = SolenConfig::default()
         .finalize(&env, PortPolicy::AllowEphemeral)
         .expect("ephemeral ipv6 config");
-    let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv6");
+    let server =
+        prepare_server_with_storage_options(&config, Arc::new(SystemClock), test_storage_options())
+            .await
+            .expect("prepare solend ipv6");
     let addr = server.local_addr();
     assert!(addr.is_ipv6(), "expected IPv6 bound address, got {addr}");
     let shutdown = server.shutdown_token();

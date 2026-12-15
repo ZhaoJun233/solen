@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 solen_core.workspace = true
+uuid.workspace = true

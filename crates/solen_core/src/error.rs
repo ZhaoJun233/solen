@@ -20,6 +20,18 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Returns the stable lowercase classification identifier for structured logs and metrics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Permanent => "permanent",
+            Self::PolicyDenied => "policy_denied",
+            Self::Cancelled => "cancelled",
+            Self::Internal => "internal",
+        }
+    }
+
     /// Returns `true` only for [`ErrorKind::Transient`], ensuring Fail-Fast on permanent or policy errors.
     #[must_use]
     pub const fn is_retryable(self) -> bool {

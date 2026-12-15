@@ -30,6 +30,145 @@ pub enum PortPolicy {
     AllowEphemeral,
 }
 
+/// Supported upstream LLM protocol families declared in static configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    /// `OpenAI` Chat Completions compatible HTTP+SSE protocol.
+    #[serde(
+        rename = "openai_compatible",
+        alias = "open_ai_compatible",
+        alias = "openai"
+    )]
+    OpenAiCompatible,
+    /// Anthropic Messages HTTP+SSE protocol.
+    Anthropic,
+    /// Google Gemini `streamGenerateContent` HTTP+SSE protocol.
+    Gemini,
+}
+
+impl ProviderProtocol {
+    /// Returns the canonical machine-readable wire protocol name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Parses a wire protocol identifier string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_compatible" => Some(Self::OpenAiCompatible),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+}
+
+/// Static declaration of a single upstream LLM provider endpoint in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEndpointConfig {
+    /// Stable provider identifier (for example `openai-primary`).
+    pub id: String,
+    /// Wire protocol family.
+    pub kind: ProviderProtocol,
+    /// Base API URL (for example `https://api.openai.com/v1`).
+    pub base_url: String,
+    /// Default upstream model identifier for this provider.
+    pub default_model: String,
+    /// Dual-track secret reference (`${ENV_VAR}` or secret name in encrypted `secrets` table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_ref: Option<String>,
+    /// Lower priority value is tried first when no explicit alias route overrides order.
+    #[serde(default = "default_provider_priority")]
+    pub priority: u16,
+    /// Whether this provider accepts bounded multimodal image inputs.
+    #[serde(default)]
+    pub supports_vision: bool,
+    /// Consecutive transient failures before tripping the circuit breaker.
+    #[serde(default = "default_breaker_threshold")]
+    pub breaker_failure_threshold: u32,
+    /// Cooldown seconds while the circuit breaker stays open.
+    #[serde(default = "default_breaker_cooldown_secs")]
+    pub breaker_cooldown_secs: i64,
+    /// Per-request read/connect timeout in milliseconds.
+    #[serde(default = "default_provider_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+const fn default_provider_priority() -> u16 {
+    10
+}
+
+const fn default_breaker_threshold() -> u32 {
+    3
+}
+
+const fn default_breaker_cooldown_secs() -> i64 {
+    30
+}
+
+const fn default_provider_timeout_ms() -> u64 {
+    30_000
+}
+
+/// Single candidate `(provider_id, optional model)` in a logical model alias chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRouteCandidate {
+    /// Target [`ProviderEndpointConfig::id`].
+    pub provider_id: String,
+    /// Optional model override (falls back to provider `default_model` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Pure engine pipeline tunables under `[engine]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngineSettings {
+    /// Default system persona prompt prepended to conversations.
+    pub system_prompt: String,
+    /// Global maximum concurrent active LLM turns (`Semaphore` permits).
+    pub max_inflight_turns: usize,
+    /// Per-conversation bounded actor mailbox capacity.
+    pub mailbox_capacity: usize,
+    /// Idle seconds before an inactive conversation actor is evicted.
+    pub actor_idle_evict_secs: i64,
+    /// Token budget ceiling for assembled prompt context.
+    pub context_token_budget: usize,
+    /// Maximum recent raw messages included in the sliding window.
+    pub recent_window_messages: usize,
+    /// Unsummarized message threshold that triggers async `fast` model summary compaction.
+    pub summary_trigger_messages: usize,
+    /// Maximum FTS5 memory facts injected per turn.
+    pub memory_recall_limit: usize,
+    /// Graceful shutdown drain timeout in seconds.
+    pub shutdown_grace_secs: u64,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            system_prompt: "You are Solen, a concise and helpful assistant.".to_owned(),
+            max_inflight_turns: 8,
+            mailbox_capacity: 32,
+            actor_idle_evict_secs: 900,
+            context_token_budget: 6_000,
+            recent_window_messages: 20,
+            summary_trigger_messages: 16,
+            memory_recall_limit: 5,
+            shutdown_grace_secs: 10,
+        }
+    }
+}
+
 /// Top-level Solen static configuration loaded from `config.toml` and `SOLEN_*` overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -40,6 +179,12 @@ pub struct SolenConfig {
     pub storage: StorageConfig,
     /// Structured logging settings (framework-agnostic DTO).
     pub logging: LoggingSettings,
+    /// Configured upstream LLM providers.
+    pub providers: Vec<ProviderEndpointConfig>,
+    /// Logical model aliases (for example `default`, `fast`, `vision`) to ordered candidate chains.
+    pub models: BTreeMap<String, Vec<ModelRouteCandidate>>,
+    /// Core dialogue engine bounds and context budgets.
+    pub engine: EngineSettings,
 }
 
 /// HTTP server bind settings.
@@ -295,6 +440,18 @@ pub enum ConfigError {
     /// Blank target key in `logging.targets`.
     #[error("logging.targets must not contain an empty target key")]
     EmptyLogTarget,
+    /// Provider configuration contained an invalid or duplicate identifier, URL, or model.
+    #[error("invalid provider configuration: {detail}")]
+    InvalidProvider {
+        /// Safe validation reason.
+        detail: String,
+    },
+    /// Engine tunables contained an out-of-range value.
+    #[error("invalid engine configuration: {detail}")]
+    InvalidEngineSetting {
+        /// Safe validation reason.
+        detail: String,
+    },
 }
 
 impl SolenConfig {
@@ -357,6 +514,68 @@ impl SolenConfig {
             return Err(ConfigError::EmptyDataDir);
         }
         self.logging.validate()?;
+        self.validate_providers_and_engine()?;
+        Ok(())
+    }
+
+    fn validate_providers_and_engine(&self) -> Result<(), ConfigError> {
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for provider in &self.providers {
+            let id = provider.id.trim();
+            if id.is_empty() {
+                return Err(ConfigError::InvalidProvider {
+                    detail: "provider id must not be empty".to_owned(),
+                });
+            }
+            if !seen_ids.insert(id) {
+                return Err(ConfigError::InvalidProvider {
+                    detail: format!("duplicate provider id '{id}'"),
+                });
+            }
+            let base = provider.base_url.trim();
+            if !(base.starts_with("http://") || base.starts_with("https://")) {
+                return Err(ConfigError::InvalidProvider {
+                    detail: format!("provider '{id}' base_url must start with http:// or https://"),
+                });
+            }
+            if provider.default_model.trim().is_empty() {
+                return Err(ConfigError::InvalidProvider {
+                    detail: format!("provider '{id}' default_model must not be empty"),
+                });
+            }
+        }
+        for (alias, chain) in &self.models {
+            if alias.trim().is_empty() || chain.is_empty() {
+                return Err(ConfigError::InvalidProvider {
+                    detail: format!("model alias '{alias}' must be non-empty with >= 1 candidate"),
+                });
+            }
+            for candidate in chain {
+                if !seen_ids.contains(candidate.provider_id.as_str()) {
+                    return Err(ConfigError::InvalidProvider {
+                        detail: format!(
+                            "model alias '{alias}' references unknown provider '{}'",
+                            candidate.provider_id
+                        ),
+                    });
+                }
+            }
+        }
+        if self.engine.max_inflight_turns == 0 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "max_inflight_turns must be >= 1".to_owned(),
+            });
+        }
+        if self.engine.mailbox_capacity == 0 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "mailbox_capacity must be >= 1".to_owned(),
+            });
+        }
+        if self.engine.context_token_budget < 256 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "context_token_budget must be >= 256".to_owned(),
+            });
+        }
         Ok(())
     }
 
