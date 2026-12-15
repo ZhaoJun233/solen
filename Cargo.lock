@@ -3412,7 +3412,7 @@ dependencies = [
  "aster_forge_logging",
  "aster_forge_utils",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "reqwest",

@@ -77,7 +77,7 @@ aster_forge_utils = { git = "https://github.com/AsterCommunity/AsterForge", rev 
 # Core async, persistence & HTTP stack
 aster-fs = "=0.1.0"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 reqwest = { version = "0.13", default-features = false }
