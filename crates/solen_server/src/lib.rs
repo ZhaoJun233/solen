@@ -231,7 +231,7 @@ impl PreparedServer {
         #[cfg(feature = "reminders")]
         if let Some((rem_cancel, rem_handle)) = self.reminder_task {
             rem_cancel.cancel();
-            drop(tokio::time::timeout(Duration::from_secs(5), rem_handle).await);
+            drop(rem_handle.await);
         }
 
         self.engine.shutdown(self.shutdown_grace).await;

@@ -217,18 +217,19 @@ async fn reverse_ws_upgrade(
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let decision = port
-        .authorize(auth_header, query.access_token.as_deref())
-        .await;
+    // Register before the first yield, including authorization and the Axum upgrade handoff.
+    let lease = state.sessions.subscribe();
+    let Some(decision) = state
+        .shutdown_token
+        .run_until_cancelled(port.authorize(auth_header, query.access_token.as_deref()))
+        .await
+    else {
+        return no_store_response(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    };
     if !matches!(decision, Ok(WsAuthDecision::Authorized)) {
         return no_store_response(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    // Register before handing off to Axum: shutdown may race the upgrade callback itself.
-    let lease = state.sessions.subscribe();
-    if state.shutdown_token.is_cancelled() {
-        return no_store_response(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
-    }
     let max_bytes = port.max_frame_bytes();
     let shutdown = state.shutdown_token.clone();
     ws.max_frame_size(max_bytes)
@@ -391,6 +392,21 @@ mod tests {
             )
             .await
             .expect("router response")
+    }
+
+    #[tokio::test]
+    async fn reverse_ws_shutdown_waits_for_last_upgrade_lease() {
+        let state = ControlPlaneState::new("test", Arc::new(SystemClock));
+        let first = state.sessions.subscribe();
+        let last = state.sessions.subscribe();
+        let drain = state.drain_reverse_ws();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert!(state.shutdown_token.is_cancelled());
+        drop(first);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(last);
+        drain.await;
     }
 
     #[tokio::test]

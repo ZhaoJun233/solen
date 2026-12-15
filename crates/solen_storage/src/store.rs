@@ -518,6 +518,59 @@ impl ConversationRepo for SolenStorage {
         })
     }
 
+    fn set_muted<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        state: solen_core::ports::MuteState,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .writer()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE conversations SET muted = ? WHERE conversation_key = ?",
+                    vec![
+                        i64::from(state == solen_core::ports::MuteState::Muted).into(),
+                        key.as_str().into(),
+                    ],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            if rows.rows_affected() == 0 {
+                return Err(SolenError::Permanent {
+                    component: "storage",
+                    detail: "conversation not found".to_owned(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn touch<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        channel: ChannelKind,
+        title: String,
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            if !key.matches_channel_trust_domain(channel) {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "conversation_key_trust_domain_mismatch",
+                });
+            }
+            self.handles.writer().execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO conversations (conversation_key, channel_kind, title_masked, muted, last_active_unix) VALUES (?, ?, ?, 0, ?) \
+                 ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
+                vec![key.as_str().into(),channel.as_str().into(), title.into(), now.into()],
+            )).await.map_err(map_sea_err)?;
+            Ok(())
+        })
+    }
+
     fn append_message<'a>(
         &'a self,
         message: &'a StoredMessage,
@@ -690,7 +743,8 @@ impl MemoryRepo for SolenStorage {
                              ON CONFLICT(conversation_key) DO UPDATE SET \
                                 summary_text = excluded.summary_text, \
                                 covered_until_msg_id = excluded.covered_until_msg_id, \
-                                updated_unix = excluded.updated_unix",
+                                updated_unix = excluded.updated_unix \
+                             WHERE excluded.covered_until_msg_id > conversation_summaries.covered_until_msg_id",
                             vec![
                                 summary.conversation_key.as_str().into(),
                                 summary.summary_text.into(),
@@ -897,6 +951,22 @@ impl DedupRepo for SolenStorage {
             } else {
                 DedupStatus::Duplicate
             })
+        })
+    }
+
+    fn release_if_seen<'a>(
+        &'a self,
+        channel: ChannelKind,
+        event_key: &'a str,
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            self.handles.writer().execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "DELETE FROM inbound_dedup WHERE channel_kind = ? AND event_key = ? AND seen_unix = ?",
+                vec![channel.as_str().into(), event_key.into(), seen_unix.into()],
+            )).await.map_err(map_sea_err)?;
+            Ok(())
         })
     }
 

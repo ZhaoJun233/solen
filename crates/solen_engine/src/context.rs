@@ -213,6 +213,7 @@ pub async fn maybe_compact_summary(
     memory_repo: Arc<dyn MemoryRepo>,
     llm: Arc<dyn LlmProviderPort>,
     cancel: Option<&dyn CancelTokenPort>,
+    commit_gate: &tokio::sync::Mutex<()>,
 ) {
     let SummaryCompactionRequest {
         key,
@@ -280,6 +281,8 @@ pub async fn maybe_compact_summary(
 
     match llm.complete_stream(&request, None, cancel).await {
         Ok(resp) if !resp.text.trim().is_empty() => {
+            // Serialize only the final validation and write with clear; never hold across generation.
+            let _commit = commit_gate.lock().await;
             if cancel.is_some_and(CancelTokenPort::is_cancelled) {
                 return;
             }

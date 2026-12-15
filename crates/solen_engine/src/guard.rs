@@ -1,7 +1,7 @@
 //! Stage 2 ingress guards: three-tier RBAC + `official:` isolation, token-bucket rate limiter,
 //! two-layer idempotency deduplication, and global inflight concurrency semaphore.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use solen_core::channel::{ChannelKind, ConversationKey};
@@ -62,8 +62,8 @@ struct TokenBucket {
 #[derive(Debug, Default)]
 struct MemoryDedupCache {
     capacity: usize,
-    order: VecDeque<(ChannelKind, String)>,
-    entries: BTreeSet<(ChannelKind, String)>,
+    order: VecDeque<(ChannelKind, String, i64)>,
+    entries: BTreeMap<(ChannelKind, String), i64>,
 }
 
 impl MemoryDedupCache {
@@ -71,26 +71,52 @@ impl MemoryDedupCache {
         Self {
             capacity: capacity.max(1),
             order: VecDeque::new(),
-            entries: BTreeSet::new(),
+            entries: BTreeMap::new(),
         }
     }
 
-    fn contains(&self, channel: ChannelKind, event_id: &str) -> bool {
-        self.entries.contains(&(channel, event_id.to_owned()))
+    fn contains(&mut self, channel: ChannelKind, event_id: &str, now_unix: i64, ttl: i64) -> bool {
+        while let Some((_, _, seen)) = self.order.front()
+            && now_unix.saturating_sub(*seen) > ttl
+        {
+            let Some((channel, id, seen)) = self.order.pop_front() else {
+                break;
+            };
+            let key = (channel, id);
+            if self.entries.get(&key) == Some(&seen) {
+                self.entries.remove(&key);
+            }
+        }
+        self.entries
+            .get(&(channel, event_id.to_owned()))
+            .is_some_and(|seen| now_unix.saturating_sub(*seen) <= ttl)
     }
 
-    fn insert(&mut self, channel: ChannelKind, event_id: &str) {
+    fn remove(&mut self, channel: ChannelKind, event_id: &str, seen: i64) {
         let key = (channel, event_id.to_owned());
-        if self.entries.contains(&key) {
+        if self.entries.get(&key) != Some(&seen) {
+            return;
+        }
+        self.entries.remove(&key);
+        self.order
+            .retain(|(item_channel, item_id, _)| *item_channel != channel || item_id != event_id);
+    }
+
+    fn insert(&mut self, channel: ChannelKind, event_id: &str, now_unix: i64) {
+        let key = (channel, event_id.to_owned());
+        if self.entries.contains_key(&key) {
             return;
         }
         if self.order.len() >= self.capacity
-            && let Some(evicted) = self.order.pop_front()
+            && let Some((evicted_channel, evicted_id, seen)) = self.order.pop_front()
         {
-            self.entries.remove(&evicted);
+            let evicted = (evicted_channel, evicted_id);
+            if self.entries.get(&evicted) == Some(&seen) {
+                self.entries.remove(&evicted);
+            }
         }
-        self.entries.insert(key.clone());
-        self.order.push_back(key);
+        self.entries.insert(key.clone(), now_unix);
+        self.order.push_back((key.0, key.1, now_unix));
     }
 }
 
@@ -146,6 +172,20 @@ impl IngressGuard {
         msg: &InboundMessage,
         now_unix: i64,
     ) -> Result<IngressDecision, SolenError> {
+        self.check_with_ttl(
+            msg,
+            now_unix,
+            solen_core::config::EngineSettings::default().inbound_dedup_ttl_secs,
+        )
+        .await
+    }
+
+    pub(crate) async fn check_with_ttl(
+        &self,
+        msg: &InboundMessage,
+        now_unix: i64,
+        ttl: i64,
+    ) -> Result<IngressDecision, SolenError> {
         // 1. Strict `official:` <-> channel trust-domain isolation (Fail-Closed).
         if !msg
             .conversation_key
@@ -165,7 +205,7 @@ impl IngressGuard {
         let admitted = resolve_effective_access(&msg.conversation_key, msg.channel, rule)?;
 
         // 3. Fast read-only in-memory dedup check (never pollutes cache on downstream failure).
-        if self.memory_dedup_contains(msg.channel, &msg.event_id) {
+        if self.memory_dedup_contains(msg.channel, &msg.event_id, now_unix, ttl) {
             return Ok(IngressDecision::Duplicate);
         }
 
@@ -183,23 +223,44 @@ impl IngressGuard {
             .dedup_repo
             .record_if_new(msg.channel, &msg.event_id, now_unix)
             .await?;
-        self.remember_memory_dedup(msg.channel, &msg.event_id);
         if dedup_status == DedupStatus::Duplicate {
             return Ok(IngressDecision::Duplicate);
         }
 
+        // A duplicate does not carry the original timestamp and must never extend retention.
+        self.remember_memory_dedup(msg.channel, &msg.event_id, now_unix);
         Ok(admitted)
     }
 
-    fn memory_dedup_contains(&self, channel: ChannelKind, event_id: &str) -> bool {
+    fn memory_dedup_contains(
+        &self,
+        channel: ChannelKind,
+        event_id: &str,
+        now_unix: i64,
+        ttl: i64,
+    ) -> bool {
         self.memory_dedup
             .lock()
-            .is_ok_and(|cache| cache.contains(channel, event_id))
+            .is_ok_and(|mut cache| cache.contains(channel, event_id, now_unix, ttl))
     }
 
-    fn remember_memory_dedup(&self, channel: ChannelKind, event_id: &str) {
+    pub(crate) async fn release_event(
+        &self,
+        msg: &InboundMessage,
+        seen: i64,
+    ) -> Result<(), SolenError> {
+        self.dedup_repo
+            .release_if_seen(msg.channel, &msg.event_id, seen)
+            .await?;
         if let Ok(mut cache) = self.memory_dedup.lock() {
-            cache.insert(channel, event_id);
+            cache.remove(msg.channel, &msg.event_id, seen);
+        }
+        Ok(())
+    }
+
+    fn remember_memory_dedup(&self, channel: ChannelKind, event_id: &str, now_unix: i64) {
+        if let Ok(mut cache) = self.memory_dedup.lock() {
+            cache.insert(channel, event_id, now_unix);
         }
     }
 

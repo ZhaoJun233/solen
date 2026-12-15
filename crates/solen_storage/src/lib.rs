@@ -762,6 +762,59 @@ format = "text"
     }
 
     #[tokio::test]
+    async fn summary_watermark_is_monotone_and_activity_preserves_mute() {
+        let tmp = TempDir::new().expect("tempdir");
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open");
+        let key = ConversationKey::parse("local:summary").expect("key");
+        storage
+            .touch(&key, ChannelKind::Local, "scope".to_owned(), 1)
+            .await
+            .expect("create");
+        storage
+            .set_muted(&key, solen_core::ports::MuteState::Muted)
+            .await
+            .expect("mute");
+        storage
+            .touch(&key, ChannelKind::Local, "stale".to_owned(), 2)
+            .await
+            .expect("activity");
+        let current = storage.get(&key).await.expect("read").expect("scope");
+        assert!(current.muted);
+        assert_eq!(current.last_active_unix, 2);
+        assert_eq!(current.title_masked, "scope");
+        for (id, text) in [(8, "new"), (4, "old"), (8, "equal")] {
+            storage
+                .upsert_summary(&ConversationSummary {
+                    conversation_key: key.clone(),
+                    summary_text: text.to_owned(),
+                    covered_until_msg_id: id,
+                    updated_unix: id,
+                })
+                .await
+                .expect("save");
+        }
+        let saved = storage
+            .get_summary(&key)
+            .await
+            .expect("read")
+            .expect("summary");
+        assert_eq!(saved.covered_until_msg_id, 8);
+        assert_eq!(saved.summary_text, "new");
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
     async fn vacuum_into_hot_backup_preserves_integrity_and_blocks_overwrite() {
         let tmp = TempDir::new().expect("tempdir");
         let cfg = StorageConfig {

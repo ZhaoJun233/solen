@@ -305,14 +305,7 @@ impl BotControlPort for EngineRuntime {
                     detail: "engine ports not initialized".to_owned(),
                 });
             };
-            let Some(mut record) = ports.conversations.get(key).await? else {
-                return Err(SolenError::Permanent {
-                    component: "engine",
-                    detail: "conversation not found".to_owned(),
-                });
-            };
-            record.muted = matches!(state, MuteState::Muted);
-            ports.conversations.upsert(&record).await
+            ports.conversations.set_muted(key, state).await
         })
     }
 
@@ -321,13 +314,14 @@ impl BotControlPort for EngineRuntime {
         key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
-            let Some(ports) = &self.ports else {
-                return Err(SolenError::Internal {
+            let supervisor = self
+                .supervisor
+                .as_ref()
+                .ok_or_else(|| SolenError::Internal {
                     component: "engine",
-                    detail: "engine ports not initialized".to_owned(),
-                });
-            };
-            ports.memory.delete_summary(key).await
+                    detail: "engine supervisor not initialized".to_owned(),
+                })?;
+            supervisor.clear_summary(key).await
         })
     }
 }
@@ -405,6 +399,47 @@ mod tests {
                     .lock()
                     .expect("lock")
                     .insert(record.conversation_key.as_str().to_owned(), record.clone());
+                Ok(())
+            })
+        }
+        fn set_muted<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            state: solen_core::ports::MuteState,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                let mut convs = self.convs.lock().expect("lock");
+                let record = convs.get_mut(key.as_str()).ok_or(SolenError::Permanent {
+                    component: "test",
+                    detail: "conversation missing".to_owned(),
+                })?;
+                record.muted = state == solen_core::ports::MuteState::Muted;
+                Ok(())
+            })
+        }
+        fn touch<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            channel: ChannelKind,
+            title: String,
+            now: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                self.convs
+                    .lock()
+                    .expect("lock")
+                    .entry(key.as_str().to_owned())
+                    .or_insert_with(|| ConversationRecord {
+                        conversation_key: key.clone(),
+                        channel_kind: channel,
+                        title_masked: title,
+                        persona_id: None,
+                        model_override: None,
+                        pacing_json: None,
+                        muted: false,
+                        last_active_unix: now,
+                    })
+                    .last_active_unix = now;
                 Ok(())
             })
         }
@@ -543,6 +578,21 @@ mod tests {
                 } else {
                     Ok(DedupStatus::Duplicate)
                 }
+            })
+        }
+        fn release_if_seen<'a>(
+            &'a self,
+            channel: ChannelKind,
+            event_key: &'a str,
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                let mut rows = self.dedup.lock().expect("lock");
+                let key = (channel, event_key.to_owned());
+                if rows.get(&key) == Some(&seen_unix) {
+                    rows.remove(&key);
+                }
+                Ok(())
             })
         }
         fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
@@ -723,6 +773,22 @@ mod tests {
         llm: Arc<dyn LlmProviderPort>,
         clock: Arc<dyn TimeSource>,
     ) -> EngineRuntime {
+        build_with_decider(
+            settings,
+            repos,
+            llm,
+            clock,
+            Arc::new(super::DeterministicInterjectionDecider),
+        )
+    }
+
+    fn build_with_decider(
+        settings: EngineSettings,
+        repos: &Arc<InMemoryRepos>,
+        llm: Arc<dyn LlmProviderPort>,
+        clock: Arc<dyn TimeSource>,
+        decider: Arc<dyn super::InterjectionDecider>,
+    ) -> EngineRuntime {
         let guard = Arc::new(IngressGuard::new(
             IngressGuardConfig {
                 max_inflight_turns: settings.max_inflight_turns,
@@ -746,7 +812,7 @@ mod tests {
             time_source: clock,
         });
         let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
-        EngineRuntime::with_ports(settings, pacing, guard, ports)
+        EngineRuntime::with_ports_and_decider(settings, pacing, guard, ports, decider)
     }
 
     fn local_msg(
@@ -1327,7 +1393,9 @@ mod tests {
         engine.shutdown(Duration::from_secs(2)).await;
     }
 
+    #[derive(Default)]
     struct MockToolRegistry {
+        callers: Mutex<Vec<String>>,
         invoked_tools: Mutex<Vec<String>>,
     }
 
@@ -1353,11 +1421,15 @@ mod tests {
 
         fn invoke<'a>(
             &'a self,
-            _ctx: &'a ToolCallContext,
+            ctx: &'a ToolCallContext,
             tool_name: &'a str,
             _args_json: serde_json::Value,
         ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
             Box::pin(async move {
+                self.callers
+                    .lock()
+                    .expect("lock")
+                    .push(ctx.caller_id.clone());
                 self.invoked_tools
                     .lock()
                     .expect("lock")
@@ -1518,9 +1590,7 @@ mod tests {
             .await
             .expect("seed private zero-grant rule");
 
-        let registry = Arc::new(MockToolRegistry {
-            invoked_tools: Mutex::new(Vec::new()),
-        });
+        let registry = Arc::new(MockToolRegistry::default());
         let clock = Arc::new(VirtualClock::new(50_000));
         let engine = build_tool_test_engine(
             &repos,
@@ -1581,9 +1651,7 @@ mod tests {
             .await
             .expect("grant explicit tools");
 
-        let registry = Arc::new(MockToolRegistry {
-            invoked_tools: Mutex::new(Vec::new()),
-        });
+        let registry = Arc::new(MockToolRegistry::default());
         let clock = Arc::new(VirtualClock::new(50_000));
         let engine = build_tool_test_engine(
             &repos,
@@ -1661,6 +1729,15 @@ mod tests {
 
         fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
             self.inner.prune_before(cutoff_unix)
+        }
+
+        fn release_if_seen<'a>(
+            &'a self,
+            channel: ChannelKind,
+            event_key: &'a str,
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.inner.release_if_seen(channel, event_key, seen_unix)
         }
     }
 
@@ -2147,6 +2224,7 @@ mod tests {
             .expect("dispatcher joins cleanly");
     }
 
+    #[derive(Default)]
     struct InspectingLlm {
         requests: Mutex<Vec<LlmRequest>>,
         fast_delay_ms: u64,
@@ -2169,7 +2247,7 @@ mod tests {
             &'a self,
             request: &'a LlmRequest,
             _sink: Option<&'a dyn LlmStreamSink>,
-            _cancel: Option<&'a dyn CancelTokenPort>,
+            cancel: Option<&'a dyn CancelTokenPort>,
         ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
             let req = request.clone();
             Box::pin(async move {
@@ -2180,7 +2258,10 @@ mod tests {
                         .fetch_add(1, Ordering::AcqRel)
                         .saturating_add(1);
                     let _ = self.fast_max_concurrent.fetch_max(cur, Ordering::AcqRel);
-                    if self.fast_delay_ms > 0 {
+                    if self.fast_delay_ms == u64::MAX {
+                        cancel.expect("summary cancellation").cancelled().await;
+                        tokio::task::yield_now().await;
+                    } else if self.fast_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(self.fast_delay_ms)).await;
                     }
                     self.fast_active.fetch_sub(1, Ordering::AcqRel);
@@ -2446,7 +2527,242 @@ mod tests {
         })
         .await
         .expect("periodic dedup pruner must remove expired rows");
+        let replay = local_msg(
+            "local:dedup-ttl",
+            "old-evt-1",
+            "hello",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        assert!(matches!(
+            engine
+                .handle_message(replay.clone(), None, None)
+                .await
+                .expect("expired"),
+            TurnOutcome::Replied { .. }
+        ));
+        assert_eq!(
+            engine
+                .handle_message(replay, None, None)
+                .await
+                .expect("duplicate"),
+            TurnOutcome::Duplicate
+        );
 
         engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    struct AlwaysInterject;
+    impl super::InterjectionDecider for AlwaysInterject {
+        fn roll_percentile(&self, _turns: u64) -> u8 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn cooldown_survives_actor_reaping_and_invalid_overrides_disable_interjection() {
+        let clock = Arc::new(VirtualClock::new(1000));
+        let repos = Arc::new(InMemoryRepos::default());
+        let engine = build_with_decider(
+            EngineSettings {
+                group_interjection_enabled: true,
+                group_debounce_ms: 0,
+                actor_idle_evict_secs: 10,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::new(InspectingLlm::default()),
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+            Arc::new(AlwaysInterject),
+        );
+        let msg = |id: &str| {
+            local_msg(
+                "local:cooldown",
+                id,
+                "hello",
+                ChatVisibility::Group,
+                MentionKind::Ambient,
+            )
+        };
+        let suppressed = TurnOutcome::Suppressed(super::PacingDecision::SuppressedPacing);
+        assert!(matches!(
+            engine
+                .handle_message(msg("first"), None, None)
+                .await
+                .expect("first"),
+            TurnOutcome::Replied { .. }
+        ));
+        clock.advance(11);
+        assert_eq!(engine.reap_idle_actors().await, 1);
+        assert_eq!(
+            engine
+                .handle_message(msg("second"), None, None)
+                .await
+                .expect("cooldown"),
+            suppressed
+        );
+        clock.advance(19);
+        assert!(matches!(
+            engine
+                .handle_message(msg("third"), None, None)
+                .await
+                .expect("cooldown expired"),
+            TurnOutcome::Replied { .. }
+        ));
+        let mut row = repos
+            .get(&msg("read").conversation_key)
+            .await
+            .expect("get")
+            .expect("record");
+        for (idx, invalid) in [
+            "{",
+            " ",
+            r#"{"interjection_probability":21}"#,
+            r#"{"interjection_probability":0.21}"#,
+            r#"{"interjection_probability":-1}"#,
+            r#"{"interjection_cooldown_secs":-1}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            clock.advance(31);
+            row.pacing_json = Some((*invalid).to_owned());
+            repos.upsert(&row).await.expect("override");
+            assert_eq!(
+                engine
+                    .handle_message(msg(&format!("invalid-{idx}")), None, None)
+                    .await
+                    .expect("invalid pacing"),
+                suppressed
+            );
+        }
+        engine.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn write_tool_uses_explicit_admin_anchor_and_distinct_roles_stay_separate() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let registry = Arc::new(MockToolRegistry::default());
+        let scope = "group:10002";
+        for (id, role) in [
+            ("A", PrincipalRole::Admin),
+            ("B", PrincipalRole::Admin),
+            ("C", PrincipalRole::Member),
+        ] {
+            repos
+                .upsert_rule(&AccessRule {
+                    scope_key: scope.to_owned(),
+                    principal_id: id.to_owned(),
+                    role,
+                    direct_allowlisted: false,
+                    allowed_tools: vec!["mutate_secret".to_owned()],
+                    updated_unix: 1,
+                })
+                .await
+                .expect("grant");
+        }
+        let engine = build_tool_test_engine(
+            &repos,
+            &registry,
+            "mutate_secret",
+            Arc::new(VirtualClock::new(1000)),
+        );
+        for sender in ["A", "C"] {
+            let mut ambient = scoped_tool_msg(ChannelKind::QqPrivate, scope, sender, sender);
+            ambient.mentions_bot = false;
+            let mut explicit = scoped_tool_msg(
+                ChannelKind::QqPrivate,
+                scope,
+                &format!("trigger-{sender}"),
+                "B",
+            );
+            explicit.mentions_bot = true;
+            explicit.platform_msg_id = Some(format!("anchor-{sender}"));
+            let first = engine.submit(ambient, None, None).await.expect("ambient");
+            let second = engine.submit(explicit, None, None).await.expect("mention");
+            let a = first.await.expect("receive").expect("ambient");
+            let b = second.await.expect("receive").expect("trigger");
+            assert!(matches!(b, TurnOutcome::Replied { .. }));
+            if sender == "A" {
+                assert_eq!(a, b);
+            } else {
+                assert_eq!(
+                    a,
+                    TurnOutcome::Suppressed(super::PacingDecision::SuppressedPacing)
+                );
+            }
+        }
+        assert_eq!(*registry.callers.lock().expect("lock"), ["B", "B"]);
+        engine.shutdown(Duration::from_secs(1)).await;
+    }
+
+    async fn start_blocked_summary() -> (
+        EngineRuntime,
+        Arc<InMemoryRepos>,
+        Arc<InspectingLlm>,
+        ConversationKey,
+    ) {
+        let repos = Arc::new(InMemoryRepos::default());
+        let llm = Arc::new(InspectingLlm {
+            fast_delay_ms: u64::MAX,
+            ..InspectingLlm::default()
+        });
+        let engine = build_engine(
+            EngineSettings {
+                summary_trigger_messages: 2,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::clone(&llm) as Arc<dyn LlmProviderPort>,
+            Arc::new(VirtualClock::new(1000)),
+        );
+        let msg = local_msg(
+            "local:summary",
+            "first",
+            "test",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        let key = msg.conversation_key.clone();
+        engine.handle_message(msg, None, None).await.expect("turn");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while llm.fast_active.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("summary started");
+        (engine, repos, llm, key)
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_fast_provider_after_cancellation() {
+        let (engine, _repos, llm, _key) = start_blocked_summary().await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .expect("shutdown");
+        assert_eq!(llm.fast_active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn clear_invalidates_uncommitted_first_summary() {
+        use solen_core::ports::BotControlPort as _;
+        let (engine, repos, llm, key) = start_blocked_summary().await;
+        engine
+            .clear_conversation_context(&key)
+            .await
+            .expect("clear");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while llm.fast_active.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("clear cancels old generation");
+        engine.shutdown(Duration::from_secs(1)).await;
+        assert!(repos.get_summary(&key).await.expect("read").is_none());
     }
 }

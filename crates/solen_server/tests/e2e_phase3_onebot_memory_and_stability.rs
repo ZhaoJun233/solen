@@ -1241,3 +1241,173 @@ async fn e2e_group_debounce_mute_rolling_summary_dedup_pruner_and_stability_stre
     run_handle.await.expect("join").expect("clean shutdown");
     llm_srv.abort();
 }
+
+fn local_trigger(scope: &str, id: &str) -> InboundMessage {
+    InboundMessage {
+        channel: ChannelKind::Local,
+        conversation_key: ConversationKey::parse(scope).expect("key"),
+        event_id: id.to_owned(),
+        platform_msg_id: None,
+        sender_id: "u1".to_owned(),
+        sender_name: "U1".to_owned(),
+        visibility: ChatVisibility::Group,
+        mentions_bot: true,
+        blocks: vec![ContentBlock::Text {
+            text: "ping".to_owned(),
+        }],
+        model_alias: None,
+    }
+}
+
+#[tokio::test]
+async fn shutdown_releases_debounced_and_queued_events_across_sqlite_reopen() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (addr, state, mock) = spawn_mock_openai_server("ok").await;
+    let mut cfg = base_config(tmp.path().to_path_buf(), addr);
+    cfg.engine.group_debounce_ms = 5000;
+    cfg.engine.shutdown_grace_secs = 1;
+    let mut done = local_trigger("local:a", "done");
+    done.visibility = ChatVisibility::Direct;
+    let pending = local_trigger("local:z", "pending");
+    let mut queued = local_trigger("local:z", "queued");
+    queued.visibility = ChatVisibility::Direct;
+    let server = prepare_server_with_storage_options(
+        &cfg,
+        Arc::new(VirtualClock::new(1000)),
+        test_storage_options(),
+    )
+    .await
+    .expect("open");
+    assert!(matches!(
+        server
+            .engine()
+            .handle_message(done.clone(), None, None)
+            .await
+            .expect("first"),
+        TurnOutcome::Replied { .. }
+    ));
+    let rx = server
+        .engine()
+        .submit(pending.clone(), None, None)
+        .await
+        .expect("group");
+    let next = server
+        .engine()
+        .submit(queued.clone(), None, None)
+        .await
+        .expect("queue");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.shutdown_token().cancel();
+    server.run().await.expect("join both actors");
+    for result in [rx, next] {
+        assert_eq!(
+            result.await.expect("receive").expect("cancel"),
+            TurnOutcome::Cancelled
+        );
+    }
+    cfg.engine.group_debounce_ms = 0;
+    let reopened = prepare_server_with_storage_options(
+        &cfg,
+        Arc::new(VirtualClock::new(1002)),
+        test_storage_options(),
+    )
+    .await
+    .expect("reopen");
+    assert_eq!(
+        reopened
+            .engine()
+            .handle_message(done, None, None)
+            .await
+            .expect("completed"),
+        TurnOutcome::Duplicate
+    );
+    for msg in [pending, queued] {
+        assert!(matches!(
+            reopened
+                .engine()
+                .handle_message(msg.clone(), None, None)
+                .await
+                .expect("retry"),
+            TurnOutcome::Replied { .. }
+        ));
+        assert_eq!(
+            reopened
+                .engine()
+                .handle_message(msg, None, None)
+                .await
+                .expect("duplicate"),
+            TurnOutcome::Duplicate
+        );
+    }
+    assert_eq!(state.requests.lock().expect("requests").len(), 3);
+    reopened.shutdown_token().cancel();
+    reopened.run().await.expect("close");
+    mock.abort();
+    drop(mock.await);
+}
+
+#[tokio::test]
+async fn mute_inside_debounce_suppresses_current_and_next_turn() {
+    use solen_core::ports::{BotControlPort as _, MuteState};
+    let tmp = TempDir::new().expect("tempdir");
+    let (addr, state, mock) = spawn_mock_openai_server("ok").await;
+    let mut cfg = base_config(tmp.path().to_path_buf(), addr);
+    cfg.engine.group_debounce_ms = 500;
+    let server = prepare_server_with_storage_options(
+        &cfg,
+        Arc::new(VirtualClock::new(1000)),
+        test_storage_options(),
+    )
+    .await
+    .expect("open");
+    let first = local_trigger("local:mute", "first");
+    let key = first.conversation_key.clone();
+    server
+        .storage()
+        .touch(&key, ChannelKind::Local, "scope".to_owned(), 1000)
+        .await
+        .expect("create");
+    let rx = server
+        .engine()
+        .submit(first, None, None)
+        .await
+        .expect("submit");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server
+        .engine()
+        .set_conversation_muted(&key, MuteState::Muted)
+        .await
+        .expect("mute");
+    let suppressed = TurnOutcome::Suppressed(PacingDecision::SuppressedMuted);
+    assert_eq!(rx.await.expect("receive").expect("first"), suppressed);
+    assert!(
+        server
+            .storage()
+            .get(&key)
+            .await
+            .expect("read")
+            .expect("record")
+            .muted
+    );
+    assert_eq!(
+        server
+            .engine()
+            .handle_message(local_trigger("local:mute", "next"), None, None)
+            .await
+            .expect("next"),
+        suppressed
+    );
+    assert!(state.requests.lock().expect("requests").is_empty());
+    assert!(
+        server
+            .storage()
+            .recent_messages(&key, 10)
+            .await
+            .expect("messages")
+            .is_empty()
+    );
+    server.shutdown_token().cancel();
+    server.run().await.expect("close");
+    mock.abort();
+    drop(mock.await);
+}

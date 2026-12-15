@@ -1,7 +1,7 @@
 //! Stage 3–7 per-conversation bounded actor supervisor, deterministic backpressure, idle eviction,
 //! outbound-before-commit turn execution, and deterministic shutdown tree.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -112,6 +112,7 @@ pub struct EnginePorts {
 
 struct TurnWork {
     inbound: InboundMessage,
+    seen_unix: i64,
     role: PrincipalRole,
     direct_allowlisted: bool,
     allowed_tools: Vec<String>,
@@ -235,16 +236,6 @@ impl BoundedMailbox {
         }
         self.notify.notify_waiters();
     }
-
-    fn drain_as_cancelled(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.closed = true;
-            while let Some(item) = guard.queue.pop_front() {
-                drop(item.reply_tx.send(Ok(TurnOutcome::Cancelled)));
-            }
-        }
-        self.notify.notify_waiters();
-    }
 }
 
 struct ActorSlot {
@@ -270,14 +261,19 @@ impl CancelTokenPort for EngineCancelAdapter {
     }
 }
 
+type SummaryFlights = Arc<Mutex<BTreeMap<ConversationKey, CancellationToken>>>;
+
 struct ActorSharedContext {
+    ingress: Arc<IngressGuard>,
+    cooldowns: Mutex<BTreeMap<ConversationKey, i64>>,
+    summary_gate: Arc<tokio::sync::Mutex<()>>,
     settings: EngineSettings,
     pacing: ReplyPacingDefaults,
     interjection_decider: Arc<dyn InterjectionDecider>,
     ports: Arc<EnginePorts>,
     semaphore: Arc<Semaphore>,
     summary_semaphore: Arc<Semaphore>,
-    summary_inflight: Arc<Mutex<BTreeSet<ConversationKey>>>,
+    summary_inflight: SummaryFlights,
     root_cancel: CancellationToken,
     trace_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -291,6 +287,7 @@ pub struct ConversationSupervisor {
     actors: Mutex<BTreeMap<ConversationKey, ActorSlot>>,
     counters: Arc<BackpressureCounters>,
     accepting: AtomicBool,
+    admissions: tokio::sync::RwLock<()>,
     reaper_cancel: CancellationToken,
     reaper_task: Mutex<Option<JoinHandle<()>>>,
     dedup_prune_cancel: CancellationToken,
@@ -336,7 +333,10 @@ impl ConversationSupervisor {
             ports,
             semaphore,
             summary_semaphore: Arc::new(Semaphore::new(summary_permits)),
-            summary_inflight: Arc::new(Mutex::new(BTreeSet::new())),
+            summary_inflight: Arc::default(),
+            ingress: Arc::clone(&guard),
+            cooldowns: Mutex::default(),
+            summary_gate: Arc::default(),
             root_cancel,
             trace_seq: Arc::new(AtomicU64::new(1)),
             background_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -347,6 +347,7 @@ impl ConversationSupervisor {
             actors: Mutex::new(BTreeMap::new()),
             counters: Arc::new(BackpressureCounters::default()),
             accepting: AtomicBool::new(true),
+            admissions: tokio::sync::RwLock::new(()),
             reaper_cancel,
             reaper_task: Mutex::new(None),
             dedup_prune_cancel,
@@ -468,13 +469,21 @@ impl ConversationSupervisor {
         sink: Option<Arc<dyn LlmStreamSink>>,
         turn_cancel: Option<CancellationToken>,
     ) -> Result<oneshot::Receiver<Result<TurnOutcome, SolenError>>, SolenError> {
+        let _admission = self.admissions.read().await;
         if !self.accepting.load(Ordering::Acquire) {
             return Err(SolenError::Cancelled {
                 component: "engine",
             });
         }
         let now_unix = read_now_unix(&*self.shared.ports.time_source);
-        let decision = self.guard.check(&inbound, now_unix).await?;
+        let decision = self
+            .guard
+            .check_with_ttl(
+                &inbound,
+                now_unix,
+                self.shared.settings.inbound_dedup_ttl_secs,
+            )
+            .await?;
         let (role, direct_allowlisted, allowed_tools) = match decision {
             IngressDecision::Duplicate => {
                 let (tx, rx) = oneshot::channel();
@@ -499,11 +508,13 @@ impl ConversationSupervisor {
             direct_allowlisted,
             allowed_tools,
             sink,
+            seen_unix: now_unix,
             turn_cancel: child_cancel,
             reply_tx,
         };
 
         if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, now_unix, work) {
+            self.guard.release_event(&inbound, now_unix).await?;
             drop(returned.reply_tx.send(Err(SolenError::Cancelled {
                 component: "engine",
             })));
@@ -560,9 +571,27 @@ impl ConversationSupervisor {
         count
     }
 
+    pub(crate) async fn clear_summary(&self, key: &ConversationKey) -> Result<(), SolenError> {
+        let _commit = self.shared.summary_gate.lock().await;
+        if let Some(token) = self
+            .shared
+            .summary_inflight
+            .lock()
+            .ok()
+            .and_then(|m| m.get(key).cloned())
+        {
+            token.cancel();
+        }
+        self.shared.ports.memory.delete_summary(key).await
+    }
+
     /// Deterministically drains all active turns within `grace`, cancels stragglers, and joins all
     /// actor, idle-reaper, and background compaction tasks (zero leaked tasks).
     pub async fn shutdown(&self, grace: Duration) {
+        // Drain admissions before closing the map: no reserved key may be left without an actor.
+        let admission = self.admissions.write().await;
+        self.accepting.store(false, Ordering::Release);
+        drop(admission);
         self.reaper_cancel.cancel();
         self.dedup_prune_cancel.cancel();
         let reaper_handle = self
@@ -582,57 +611,32 @@ impl ConversationSupervisor {
             drop(handle.await);
         }
 
-        // Flip `accepting` under `actors` lock so no concurrent `submit()` can spawn an orphan
-        // actor after the map is drained.
-        let slots: Vec<ActorSlot> = if let Ok(mut guard) = self.actors.lock() {
-            self.accepting.store(false, Ordering::Release);
-            std::mem::take(&mut *guard).into_values().collect()
-        } else {
-            self.accepting.store(false, Ordering::Release);
-            Vec::new()
-        };
-        for slot in &slots {
-            slot.mailbox.close();
-        }
-
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(slots.len());
-        let mut mailboxes: Vec<Arc<BoundedMailbox>> = Vec::with_capacity(slots.len());
-        for slot in slots {
-            mailboxes.push(slot.mailbox);
-            handles.push(slot.handle);
-        }
-
-        let drain_all = async {
-            for handle in &mut handles {
-                drop(handle.await);
-            }
-        };
-
-        if tokio::time::timeout(grace, drain_all).await.is_err() {
-            self.shared.root_cancel.cancel();
-            for mb in &mailboxes {
-                mb.drain_as_cancelled();
-            }
-            for handle in handles {
-                drop(handle.await);
-            }
-        }
-
-        // Allow already-spawned fast summary compaction tasks to finish briefly before forcing cancel.
-        let bg_handles: Vec<JoinHandle<()>> = match self.shared.background_tasks.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(_) => Vec::new(),
-        };
-        let mut remaining_bg = Vec::new();
-        for handle in bg_handles {
-            if let Ok(joined) = tokio::time::timeout(Duration::from_secs(1), handle).await {
-                drop(joined);
-            } else {
-                self.shared.root_cancel.cancel();
-                remaining_bg.push(());
-            }
-        }
-        let _ = remaining_bg;
+        let slots = self
+            .actors
+            .lock()
+            .map(|mut actors| std::mem::take(&mut *actors))
+            .unwrap_or_default();
+        let handles = slots
+            .into_values()
+            .map(|slot| {
+                // Closed actors still pop every queued item and compensate cancelled reservations.
+                slot.mailbox.close();
+                slot.handle
+            })
+            .collect();
+        join_with_grace(handles, grace, &self.shared.root_cancel).await;
+        let summaries = self
+            .shared
+            .background_tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default();
+        join_with_grace(
+            summaries.into(),
+            Duration::from_secs(1),
+            &self.shared.root_cancel,
+        )
+        .await;
         self.shared.root_cancel.cancel();
     }
 
@@ -694,6 +698,26 @@ impl ConversationSupervisor {
     }
 }
 
+async fn join_with_grace(
+    mut handles: VecDeque<JoinHandle<()>>,
+    grace: Duration,
+    root: &CancellationToken,
+) {
+    // Keep the pending handle owned by the queue even if the shared grace timer fires.
+    let drain = async {
+        while let Some(handle) = handles.front_mut() {
+            drop(handle.await);
+            handles.pop_front();
+        }
+    };
+    if tokio::time::timeout(grace, drain).await.is_err() {
+        root.cancel();
+        for handle in handles {
+            drop(handle.await);
+        }
+    }
+}
+
 fn link_cancellation(root: &CancellationToken, caller: CancellationToken) -> CancellationToken {
     let linked = root.child_token();
     let linked_clone = linked.clone();
@@ -725,7 +749,8 @@ fn spawn_conversation_actor(
                     &shared,
                     vec![head],
                     &Ok(TurnOutcome::Cancelled),
-                );
+                )
+                .await;
                 continue;
             }
 
@@ -737,7 +762,7 @@ fn spawn_conversation_actor(
             {
                 Ok(found) => found,
                 Err(err) => {
-                    finish_batch(&mailbox, &last_active_unix, &shared, vec![head], &Err(err));
+                    finish_batch(&mailbox, &last_active_unix, &shared, vec![head], &Err(err)).await;
                     continue;
                 }
             };
@@ -764,22 +789,14 @@ fn spawn_conversation_actor(
             let outcome = if cancelled || actor_cancel.is_cancelled() {
                 Ok(TurnOutcome::Cancelled)
             } else {
-                execute_batch_turn(
-                    &shared,
-                    &mut pacing_state,
-                    effective_pacing,
-                    existing_conv.as_ref(),
-                    &batch,
-                )
-                .await
+                execute_batch_turn(&shared, &mut pacing_state, &batch).await
             };
-
-            finish_batch(&mailbox, &last_active_unix, &shared, batch, &outcome);
+            finish_batch(&mailbox, &last_active_unix, &shared, batch, &outcome).await;
         }
     })
 }
 
-fn finish_batch(
+async fn finish_batch(
     mailbox: &BoundedMailbox,
     last_active_unix: &AtomicI64,
     shared: &ActorSharedContext,
@@ -788,10 +805,24 @@ fn finish_batch(
 ) {
     let end_unix = read_now_unix(&*shared.ports.time_source);
     last_active_unix.store(end_unix, Ordering::Release);
-    mailbox.finish_inflight();
+    let cancelled = matches!(
+        outcome,
+        Ok(TurnOutcome::Cancelled) | Err(SolenError::Cancelled { .. })
+    );
     for item in batch {
-        drop(item.reply_tx.send(outcome.clone()));
+        item.turn_cancel.cancel();
+        let result = if cancelled {
+            shared
+                .ingress
+                .release_event(&item.inbound, item.seen_unix)
+                .await
+                .and_then(|()| outcome.clone())
+        } else {
+            outcome.clone()
+        };
+        drop(item.reply_tx.send(result));
     }
+    mailbox.finish_inflight();
 }
 
 fn resolve_effective_pacing(
@@ -801,7 +832,6 @@ fn resolve_effective_pacing(
     let Some(raw) = existing_conv
         .and_then(|c| c.pacing_json.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
     else {
         return base;
     };
@@ -810,9 +840,13 @@ fn resolve_effective_pacing(
         Err(err) => {
             aster_forge_logging::warn!(
                 error = %err,
-                "ignoring invalid conversation pacing_json; falling back to defaults"
+                "invalid conversation pacing_json; disabling interjections"
             );
-            base
+            ReplyPacingDefaults {
+                group_interjection_enabled: false,
+                group_interjection_probability: 0,
+                ..base
+            }
         }
     }
 }
@@ -871,19 +905,10 @@ async fn collect_debounced_group_batch(
     }
 }
 
-fn build_merged_inbound(batch: &[TurnWork]) -> Option<InboundMessage> {
-    let head = batch.first()?;
+fn build_merged_inbound(batch: &[TurnWork], anchor: &TurnWork) -> InboundMessage {
     if batch.len() == 1 {
-        return Some(head.inbound.clone());
+        return anchor.inbound.clone();
     }
-    let mentions_bot = batch.iter().any(|w| w.inbound.mentions_bot);
-    let reply_anchor_msg_id = batch
-        .iter()
-        .rev()
-        .find(|w| w.inbound.mentions_bot && w.inbound.platform_msg_id.is_some())
-        .or_else(|| batch.last())
-        .and_then(|w| w.inbound.platform_msg_id.clone());
-
     let mut merged_lines = Vec::with_capacity(batch.len());
     let mut extra_blocks = Vec::new();
     for item in batch {
@@ -920,74 +945,54 @@ fn build_merged_inbound(batch: &[TurnWork]) -> Option<InboundMessage> {
     }
     blocks.extend(extra_blocks);
 
-    let mut merged = head.inbound.clone();
-    merged.mentions_bot = mentions_bot;
-    merged.platform_msg_id = reply_anchor_msg_id;
+    let mut merged = anchor.inbound.clone();
     merged.blocks = blocks;
-    merged.model_alias = batch
-        .iter()
-        .rev()
-        .find_map(|w| w.inbound.model_alias.clone());
-    Some(merged)
+    merged
 }
 
-async fn execute_batch_turn(
+fn reserve_interjection(
     shared: &ActorSharedContext,
-    pacing_state: &mut ReplyPacingState,
-    effective_pacing: ReplyPacingDefaults,
-    existing_conv: Option<&ConversationRecord>,
-    batch: &[TurnWork],
-) -> Result<TurnOutcome, SolenError> {
-    let Some(head) = batch.first() else {
-        return Ok(TurnOutcome::Cancelled);
+    key: &ConversationKey,
+    now: i64,
+    cooldown: u32,
+) -> bool {
+    const LIMIT: usize = 4096;
+    let Ok(mut deadlines) = shared.cooldowns.lock() else {
+        return false;
     };
-    let Some(merged_inbound) = build_merged_inbound(batch) else {
-        return Ok(TurnOutcome::Cancelled);
-    };
-    let now_unix = read_now_unix(&*shared.ports.time_source);
-
-    let mute = if existing_conv.is_some_and(|c| c.muted) {
-        ConversationMute::Muted
-    } else {
-        ConversationMute::Active
-    };
-    let mention = if merged_inbound.mentions_bot {
-        MentionKind::Addressed
-    } else {
-        MentionKind::Ambient
-    };
-    let pacing_decision = pacing_state.evaluate_for_scope(
-        PacingInput {
-            defaults: effective_pacing,
-            conversation_key: &merged_inbound.conversation_key,
-            visibility: merged_inbound.visibility,
-            mention,
-            mute,
-            now_unix,
-        },
-        &*shared.interjection_decider,
-    );
-    if pacing_decision != PacingDecision::Reply {
-        return Ok(TurnOutcome::Suppressed(pacing_decision));
+    if deadlines.get(key).is_some_and(|until| *until > now) {
+        return false;
     }
-
-    let permit = tokio::select! {
-        biased;
-        () = head.turn_cancel.cancelled() => return Ok(TurnOutcome::Cancelled),
-        acquired = Arc::clone(&shared.semaphore).acquire_owned() => {
-            match acquired {
-                Ok(p) => p,
-                Err(_closed) => return Ok(TurnOutcome::Cancelled),
-            }
+    if deadlines.len() >= LIMIT {
+        deadlines.retain(|_, until| *until > now);
+        if deadlines.len() >= LIMIT {
+            return false;
         }
-    };
+    }
+    deadlines.insert(key.clone(), now.saturating_add(i64::from(cooldown.max(30))));
+    true
+}
 
+async fn is_muted(shared: &ActorSharedContext, key: &ConversationKey) -> Result<bool, SolenError> {
+    Ok(shared
+        .ports
+        .conversations
+        .get(key)
+        .await?
+        .is_some_and(|record| record.muted))
+}
+
+fn visible_tools_for_turn(
+    shared: &ActorSharedContext,
+    head: &TurnWork,
+    merged_inbound: &InboundMessage,
+) -> Vec<ToolSpec> {
     let direct_allowlist = if head.direct_allowlisted {
         DirectAllowlist::Allowlisted
     } else {
         DirectAllowlist::NotAllowlisted
     };
-    let visible_tools = shared.ports.tools.as_ref().map_or_else(Vec::new, |reg| {
+    shared.ports.tools.as_ref().map_or_else(Vec::new, |reg| {
         reg.list_for_scope(&merged_inbound.conversation_key, head.role)
             .into_iter()
             .filter(|spec| {
@@ -1006,7 +1011,85 @@ async fn execute_batch_turn(
                 }) == ToolAccessDecision::Allow
             })
             .collect()
-    });
+    })
+}
+
+async fn execute_batch_turn(
+    shared: &ActorSharedContext,
+    pacing_state: &mut ReplyPacingState,
+    batch: &[TurnWork],
+) -> Result<TurnOutcome, SolenError> {
+    // Attribute both read and write tools to the same explicit trigger as the outbound reply.
+    let Some(head) = batch
+        .iter()
+        .rev()
+        .find(|w| w.inbound.mentions_bot)
+        .or_else(|| batch.last())
+    else {
+        return Ok(TurnOutcome::Cancelled);
+    };
+    let merged_inbound = build_merged_inbound(batch, head);
+    let latest = shared
+        .ports
+        .conversations
+        .get(&merged_inbound.conversation_key)
+        .await?;
+    let existing_conv = latest.as_ref();
+    let effective_pacing = resolve_effective_pacing(shared.pacing, existing_conv);
+    let now_unix = read_now_unix(&*shared.ports.time_source);
+
+    let mute = if existing_conv.is_some_and(|c| c.muted) {
+        ConversationMute::Muted
+    } else {
+        ConversationMute::Active
+    };
+    let mention = if merged_inbound.mentions_bot {
+        MentionKind::Addressed
+    } else {
+        MentionKind::Ambient
+    };
+    // A re-created actor can pass its local check while the supervisor still holds a
+    // cooldown. A denied attempt must not start a second cooldown at the retry time.
+    let previous_state = pacing_state.clone();
+    let pacing_decision = pacing_state.evaluate_for_scope(
+        PacingInput {
+            defaults: effective_pacing,
+            conversation_key: &merged_inbound.conversation_key,
+            visibility: merged_inbound.visibility,
+            mention,
+            mute,
+            now_unix,
+        },
+        &*shared.interjection_decider,
+    );
+    if pacing_decision != PacingDecision::Reply {
+        return Ok(TurnOutcome::Suppressed(pacing_decision));
+    }
+
+    if mention == MentionKind::Ambient
+        && merged_inbound.visibility == ChatVisibility::Group
+        && !reserve_interjection(
+            shared,
+            &merged_inbound.conversation_key,
+            now_unix,
+            effective_pacing.group_interjection_cooldown_secs,
+        )
+    {
+        *pacing_state = previous_state;
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+    }
+    let permit = tokio::select! {
+        biased;
+        () = head.turn_cancel.cancelled() => return Ok(TurnOutcome::Cancelled),
+        acquired = Arc::clone(&shared.semaphore).acquire_owned() => {
+            match acquired {
+                Ok(p) => p,
+                Err(_closed) => return Ok(TurnOutcome::Cancelled),
+            }
+        }
+    };
+
+    let visible_tools = visible_tools_for_turn(shared, head, &merged_inbound);
     let assembled = assemble_context(
         &shared.settings,
         existing_conv,
@@ -1017,13 +1100,15 @@ async fn execute_batch_turn(
     )
     .await?;
 
+    if is_muted(shared, &merged_inbound.conversation_key).await? {
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
+    }
     let llm_result =
         run_llm_and_tool_loop(shared, head, assembled.request, head.sink.as_deref()).await;
     drop(permit);
 
     finalize_turn(
         shared,
-        existing_conv,
         &merged_inbound,
         batch,
         assembled.summary_covered_until_id,
@@ -1034,30 +1119,30 @@ async fn execute_batch_turn(
 
 async fn finalize_turn(
     shared: &ActorSharedContext,
-    existing_conv: Option<&ConversationRecord>,
     inbound: &InboundMessage,
     batch: &[TurnWork],
     summary_covered_until_id: i64,
     llm_result: Result<LlmResponse, SolenError>,
 ) -> Result<TurnOutcome, SolenError> {
+    if shared.root_cancel.is_cancelled() || matches!(&llm_result, Err(SolenError::Cancelled { .. }))
+    {
+        return Ok(TurnOutcome::Cancelled);
+    }
+    if is_muted(shared, &inbound.conversation_key).await? {
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
+    }
     match llm_result {
         Ok(response) => {
             let reply_text = response.text;
             let outbound_id = deliver_outbound(shared, inbound, &reply_text).await?;
-            persist_completed_turn(
-                shared,
-                existing_conv,
-                inbound,
-                batch,
-                &reply_text,
-                outbound_id.clone(),
-            )
-            .await?;
+            persist_completed_turn(shared, inbound, batch, &reply_text, outbound_id.clone())
+                .await?;
             maybe_spawn_summary_compaction(
                 shared,
                 inbound.conversation_key.clone(),
                 summary_covered_until_id,
-            );
+            )
+            .await;
             Ok(TurnOutcome::Replied {
                 reply_text,
                 outbound_message_id: outbound_id,
@@ -1435,30 +1520,22 @@ async fn deliver_outbound(
 
 async fn persist_completed_turn(
     shared: &ActorSharedContext,
-    existing: Option<&ConversationRecord>,
     inbound: &InboundMessage,
     batch: &[TurnWork],
     reply_text: &str,
     outbound_msg_id: Option<String>,
 ) -> Result<(), SolenError> {
     let commit_unix = read_now_unix(&*shared.ports.time_source);
-    let record = match existing {
-        Some(prev) => ConversationRecord {
-            last_active_unix: commit_unix,
-            ..prev.clone()
-        },
-        None => ConversationRecord {
-            conversation_key: inbound.conversation_key.clone(),
-            channel_kind: inbound.channel,
-            title_masked: redact_text_shape(inbound.conversation_key.as_str()),
-            persona_id: None,
-            model_override: None,
-            pacing_json: None,
-            muted: false,
-            last_active_unix: commit_unix,
-        },
-    };
-    shared.ports.conversations.upsert(&record).await?;
+    shared
+        .ports
+        .conversations
+        .touch(
+            &inbound.conversation_key,
+            inbound.channel,
+            redact_text_shape(inbound.conversation_key.as_str()),
+            commit_unix,
+        )
+        .await?;
 
     for item in batch {
         let user_content = extract_query_text(&item.inbound.blocks);
@@ -1497,7 +1574,7 @@ async fn persist_completed_turn(
 
 struct InflightSummaryGuard {
     key: ConversationKey,
-    inflight: Arc<Mutex<BTreeSet<ConversationKey>>>,
+    inflight: SummaryFlights,
 }
 
 impl Drop for InflightSummaryGuard {
@@ -1508,7 +1585,7 @@ impl Drop for InflightSummaryGuard {
     }
 }
 
-fn maybe_spawn_summary_compaction(
+async fn maybe_spawn_summary_compaction(
     shared: &ActorSharedContext,
     key: ConversationKey,
     covered_until_id: i64,
@@ -1517,20 +1594,23 @@ fn maybe_spawn_summary_compaction(
     if trigger == 0 || shared.root_cancel.is_cancelled() {
         return;
     }
-    // Per-conversation reentrancy guard prevents duplicate concurrent fast-model compaction.
-    let admitted = shared
-        .summary_inflight
-        .lock()
-        .is_ok_and(|mut set| set.insert(key.clone()));
-    if !admitted {
-        return;
+    let gate = Arc::clone(&shared.summary_gate);
+    let _registration = shared.summary_gate.lock().await;
+    let root_cancel = shared.root_cancel.child_token();
+    {
+        let Ok(mut flights) = shared.summary_inflight.lock() else {
+            return;
+        };
+        let std::collections::btree_map::Entry::Vacant(slot) = flights.entry(key.clone()) else {
+            return;
+        };
+        slot.insert(root_cancel.clone());
     }
     let guard_token = InflightSummaryGuard {
         key: key.clone(),
         inflight: Arc::clone(&shared.summary_inflight),
     };
     let summary_sem = Arc::clone(&shared.summary_semaphore);
-    let root_cancel = shared.root_cancel.clone();
     let conv_repo = Arc::clone(&shared.ports.conversations);
     let memory_repo = Arc::clone(&shared.ports.memory);
     let llm = Arc::clone(&shared.ports.llm);
@@ -1560,6 +1640,7 @@ fn maybe_spawn_summary_compaction(
             memory_repo,
             llm,
             Some(&cancel_adapter),
+            &gate,
         )
         .await;
         drop(permit);

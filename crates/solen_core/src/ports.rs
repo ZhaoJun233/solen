@@ -89,6 +89,22 @@ pub trait ConversationRepo: Send + Sync {
         record: &'a ConversationRecord,
     ) -> BoxFuture<'a, Result<(), SolenError>>;
 
+    /// Updates only the mute flag without overwriting concurrently changed metadata.
+    fn set_muted<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        state: MuteState,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
+
+    /// Creates a new scope or updates only its activity timestamp, preserving control settings.
+    fn touch<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        channel: ChannelKind,
+        title: String,
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
+
     /// Appends one message atomically and returns its assigned row identifier.
     fn append_message<'a>(
         &'a self,
@@ -194,6 +210,14 @@ pub trait DedupRepo: Send + Sync {
 
     /// Removes entries older than `cutoff_unix` and returns the deleted row count.
     fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>>;
+
+    /// Removes a previously recorded event after its turn was cancelled before completion.
+    fn release_if_seen<'a>(
+        &'a self,
+        channel: ChannelKind,
+        event_key: &'a str,
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
 }
 
 /// Runtime key/value setting override repository (`settings` table).
