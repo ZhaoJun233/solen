@@ -39,4 +39,4 @@
 
 ## 5. 编译期与治理地板（沿用并加固）
 
-全仓延续 Rust Edition `2024` / MSRV `1.95.0`、零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`/`unreachable`/`unimplemented`/`todo`、`clippy.toml` 禁用裸时钟与非结构化错误，以及 `aster-automation`（`validate-repository`）与 `cargo-deny` 门禁。
+全仓延续 Rust Edition `2024` / MSRV `1.95.0`、零 `unsafe`、crate 根顶层强制 `#![cfg_attr(not(test), forbid(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::unimplemented, clippy::todo))]`（仅 `clap::Parser` 派生所在 2 个 CLI/入口根允许 `deny(...)`，且 `scripts/check-crate-layers.py` 对全仓 `src/**/*.rs` 禁止任何手工 `allow`/`expect`/`warn` 抑制）、`clippy.toml` 禁用裸时钟与非结构化错误，以及 `aster-automation`（`validate-repository`）与 `cargo-deny` 门禁。

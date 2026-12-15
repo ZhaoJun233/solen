@@ -240,11 +240,62 @@ pub trait SecretStore: Send + Sync {
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), SolenError>>;
 }
 
+/// Validation failures when constructing or deserializing a [`ToolName`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolNameError {
+    /// Tool name was empty or exceeded 64 ASCII characters.
+    #[error("tool name must be 1..=64 ASCII characters")]
+    InvalidLength,
+    /// Tool name contained characters outside `[A-Za-z0-9_.-]` or leading/trailing separators.
+    #[error("tool name must use only ASCII [A-Za-z0-9_.-] and start with an alphanumeric char")]
+    InvalidCharacters,
+}
+
+/// Validated canonical tool identifier shared by native Rust tools and MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ToolName(String);
+
+impl TryFrom<String> for ToolName {
+    type Error = ToolNameError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl ToolName {
+    /// Validates and constructs a [`ToolName`] (`1..=64` ASCII `[A-Za-z0-9_.-]`, alphanumeric start).
+    ///
+    /// # Errors
+    /// Returns [`ToolNameError`] when empty, oversized, or containing disallowed characters.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, ToolNameError> {
+        let s = raw.as_ref();
+        if s.is_empty() || s.len() > 64 {
+            return Err(ToolNameError::InvalidLength);
+        }
+        let valid_first = s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+        let valid_all = s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_first || !valid_all {
+            return Err(ToolNameError::InvalidCharacters);
+        }
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Returns the validated tool name string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Tool schema descriptor shared by native Rust tools and MCP servers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
-    /// Namespaced ASCII tool identifier (`<= 64` chars).
-    pub name: String,
+    /// Validated namespaced ASCII tool identifier (`<= 64` chars).
+    pub name: ToolName,
     /// Concise model-facing tool description (`<= 400` chars).
     pub description: String,
     /// JSON Schema describing expected arguments.
@@ -499,7 +550,7 @@ pub trait ReminderStorePort: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::SecretValue;
+    use super::{SecretValue, ToolName, ToolNameError};
 
     #[test]
     fn secret_value_redacts_debug_output() {
@@ -508,5 +559,27 @@ mod tests {
         let dbg = format!("{secret:?}");
         assert_eq!(dbg, "SecretValue(<redacted>)");
         assert!(!dbg.contains("10001"));
+    }
+
+    #[test]
+    fn tool_name_enforces_charset_and_length_on_parse_and_deserialize() {
+        let valid = ToolName::parse("mcp.docs_search-v1").expect("valid tool name");
+        assert_eq!(valid.as_str(), "mcp.docs_search-v1");
+
+        assert_eq!(ToolName::parse(""), Err(ToolNameError::InvalidLength));
+        assert_eq!(
+            ToolName::parse("a".repeat(65)),
+            Err(ToolNameError::InvalidLength)
+        );
+        assert_eq!(
+            ToolName::parse("../escape"),
+            Err(ToolNameError::InvalidCharacters)
+        );
+        assert_eq!(
+            ToolName::parse("bad name"),
+            Err(ToolNameError::InvalidCharacters)
+        );
+        assert!(serde_json::from_str::<ToolName>(r#""bad\nname""#).is_err());
+        assert!(serde_json::from_str::<ToolName>(r#""valid.tool""#).is_ok());
     }
 }

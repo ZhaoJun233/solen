@@ -1,5 +1,7 @@
 //! Binary entrypoint for `solend`.
 
+// Uses `deny` rather than `forbid` solely because `clap::Parser` derive expands
+// `#[allow(clippy::restriction)]`; `scripts/check-crate-layers.py` bans all manual suppressions.
 #![cfg_attr(
     not(test),
     deny(

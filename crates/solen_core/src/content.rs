@@ -9,7 +9,7 @@ use thiserror::Error;
 /// Maximum allowed inline image payload size in bytes (`5 MiB`).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
-/// Validation errors when constructing a [`BoundedImage`].
+/// Validation errors when constructing or deserializing a [`BoundedImage`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ContentError {
     /// Image payload was empty.
@@ -23,7 +23,7 @@ pub enum ContentError {
         /// Configured hard maximum.
         max_bytes: usize,
     },
-    /// MIME type was missing or did not start with `image/`.
+    /// MIME type was missing, not `image/<subtype>`, or contained invalid/control characters.
     #[error("unsupported image MIME type '{mime_type}'")]
     InvalidImageMimeType {
         /// Rejected MIME type string.
@@ -31,11 +31,30 @@ pub enum ContentError {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBoundedImage {
+    mime_type: String,
+    bytes: Vec<u8>,
+}
+
 /// Memory-bounded inline image payload validated against [`MAX_INLINE_IMAGE_BYTES`].
+///
+/// Deserialization routes strictly through [`BoundedImage::new`] via `#[serde(try_from)]`
+/// so untrusted payloads cannot bypass MIME, non-empty, or `5 MiB` hard bounds.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawBoundedImage")]
 pub struct BoundedImage {
     mime_type: String,
     bytes: Vec<u8>,
+}
+
+impl TryFrom<RawBoundedImage> for BoundedImage {
+    type Error = ContentError;
+
+    fn try_from(raw: RawBoundedImage) -> Result<Self, Self::Error> {
+        Self::new(raw.mime_type, raw.bytes)
+    }
 }
 
 impl std::fmt::Debug for BoundedImage {
@@ -47,14 +66,31 @@ impl std::fmt::Debug for BoundedImage {
     }
 }
 
+fn is_valid_image_subtype(subtype: &str) -> bool {
+    !subtype.is_empty()
+        && subtype.len() <= 64
+        && subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+}
+
 impl BoundedImage {
     /// Validates MIME type and size invariants and constructs a [`BoundedImage`].
     ///
     /// # Errors
-    /// Returns [`ContentError`] when empty, oversized, or carrying a non-image MIME type.
+    /// Returns [`ContentError`] when empty, oversized, or carrying an invalid/non-image MIME type.
     pub fn new(mime_type: impl Into<String>, bytes: Vec<u8>) -> Result<Self, ContentError> {
-        let mime = mime_type.into().trim().to_ascii_lowercase();
-        if !mime.starts_with("image/") || mime.len() <= "image/".len() {
+        let raw_mime = mime_type.into();
+        if raw_mime.chars().any(char::is_control) {
+            return Err(ContentError::InvalidImageMimeType {
+                mime_type: "<control-chars>".to_owned(),
+            });
+        }
+        let mime = raw_mime.trim().to_ascii_lowercase();
+        let valid_mime = mime
+            .strip_prefix("image/")
+            .is_some_and(is_valid_image_subtype);
+        if !valid_mime {
             return Err(ContentError::InvalidImageMimeType { mime_type: mime });
         }
         if bytes.is_empty() {
@@ -120,12 +156,14 @@ mod tests {
     use super::{BoundedImage, ContentBlock, ContentError, MAX_INLINE_IMAGE_BYTES};
 
     #[test]
-    fn bounded_image_enforces_mime_and_size_limits() {
+    fn bounded_image_enforces_mime_subtype_and_size_limits() {
         let ok = BoundedImage::new("IMAGE/PNG", vec![1_u8, 2, 3]).expect("valid png");
         assert_eq!(ok.mime_type(), "image/png");
         assert_eq!(ok.bytes().len(), 3);
         let debug_str = format!("{ok:?}");
         assert!(debug_str.contains("byte_len: 3"));
+
+        assert!(BoundedImage::new("image/svg+xml", vec![1_u8]).is_ok());
 
         assert_eq!(
             BoundedImage::new("text/plain", vec![1_u8]),
@@ -133,6 +171,14 @@ mod tests {
                 mime_type: "text/plain".to_owned(),
             })
         );
+        assert!(matches!(
+            BoundedImage::new("image/png\r\n", vec![1_u8]),
+            Err(ContentError::InvalidImageMimeType { .. })
+        ));
+        assert!(matches!(
+            BoundedImage::new("image/png bad", vec![1_u8]),
+            Err(ContentError::InvalidImageMimeType { .. })
+        ));
         assert_eq!(
             BoundedImage::new("image/png", Vec::new()),
             Err(ContentError::EmptyImage)
@@ -145,6 +191,41 @@ mod tests {
                 max_bytes: MAX_INLINE_IMAGE_BYTES,
             })
         );
+    }
+
+    #[test]
+    fn deserialize_blocks_invalid_empty_and_oversized_images() {
+        let valid_json = r#"{"mime_type":"IMAGE/WEBP","bytes":[1,2,3]}"#;
+        let decoded: BoundedImage = serde_json::from_str(valid_json).expect("valid image json");
+        assert_eq!(decoded.mime_type(), "image/webp");
+        assert_eq!(decoded.bytes(), &[1_u8, 2, 3]);
+
+        // Reject invalid MIME + empty bytes.
+        assert!(
+            serde_json::from_str::<BoundedImage>(r#"{"mime_type":"text/html","bytes":[]}"#)
+                .is_err()
+        );
+        // Reject control chars in MIME subtype.
+        assert!(
+            serde_json::from_str::<BoundedImage>(r#"{"mime_type":"image/png\r\n","bytes":[1]}"#)
+                .is_err()
+        );
+        // Reject unknown fields.
+        assert!(
+            serde_json::from_str::<BoundedImage>(
+                r#"{"mime_type":"image/png","bytes":[1],"extra":true}"#
+            )
+            .is_err()
+        );
+        // Reject oversized ContentBlock::Image (> 5 MiB).
+        let oversized_val = serde_json::json!({
+            "type": "image",
+            "image": {
+                "mime_type": "image/png",
+                "bytes": vec![0_u8; MAX_INLINE_IMAGE_BYTES.saturating_add(1)]
+            }
+        });
+        assert!(serde_json::from_value::<ContentBlock>(oversized_val).is_err());
     }
 
     #[test]

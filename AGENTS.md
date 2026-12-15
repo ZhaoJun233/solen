@@ -20,7 +20,7 @@
 1. **Toolchain & Edition**: Rust Edition `2024`, MSRV `1.95.0` (`rust-toolchain.toml`), Workspace `resolver = "3"`.
 2. **Zero `unsafe` & Zero Production Panic**:
    - Workspace root `Cargo.toml` (`[workspace.lints]`) enforces `unsafe_code = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, `indexing_slicing = "deny"`, `string_slice = "deny"`, `arithmetic_side_effects = "deny"`, `exit = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `dbg_macro = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"` (verified by `aster-automation` `workspaceLintFloor`).
-   - Every crate root (`src/lib.rs` and `src/main.rs`) additionally enforces `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::unimplemented, clippy::todo))]` (automatically verified by `scripts/check-crate-layers.py` so new crates cannot omit it).
+   - Every crate root (`src/lib.rs` and `src/main.rs`) enforces `#![cfg_attr(not(test), forbid(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::unimplemented, clippy::todo))]` in the crate prologue (with a narrow allowlist for `clap::Parser` roots using `deny(...)` because `clap_derive` emits `#[allow(clippy::restriction)]`); `scripts/check-crate-layers.py` enforces the crate prologue and bans all manual `allow`/`expect`/`warn` suppressions of these lints across every `src/**/*.rs` file.
 3. **Time & Logging Hygiene**:
    - Never call `SystemTime::now()` or `chrono::Utc::now()` directly in business code; inject `aster_forge_utils::time::TimeSource` (or `aster_forge_db::clock::Clock`).
    - All server/library logs go through `aster_forge_logging::{info!, warn!, error!, debug!, trace!}`.

@@ -1,6 +1,9 @@
 //! Layer 3 CLI library (`solen`) for configuration validation, runtime diagnostics, and the
 //! frozen selective read-only `migrate-from-botagent` command contract (RFC 0002).
 
+// Uses `deny` rather than `forbid` solely because `clap::Parser`/`Subcommand` derive macros
+// expand `#[allow(clippy::restriction)]`; `scripts/check-crate-layers.py` bans all manual
+// suppressions of these six lints across every `src/**/*.rs` file.
 #![cfg_attr(
     not(test),
     deny(

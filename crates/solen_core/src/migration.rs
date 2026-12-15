@@ -110,6 +110,12 @@ impl LegacyMigrationSpec {
         if target_db == self.source_db {
             return Err(MigrationSpecError::OutputConflictsWithSource);
         }
+        if let Some(source_parent) = self.source_db.parent()
+            && !source_parent.as_os_str().is_empty()
+            && self.output_dir == source_parent
+        {
+            return Err(MigrationSpecError::OutputConflictsWithSource);
+        }
         Ok(())
     }
 }
@@ -143,6 +149,17 @@ mod tests {
         };
         assert_eq!(
             same.validate(),
+            Err(MigrationSpecError::OutputConflictsWithSource)
+        );
+
+        let same_parent = LegacyMigrationSpec {
+            source_db: PathBuf::from("/tmp/legacy/botagent.db"),
+            source_env: None,
+            output_dir: PathBuf::from("/tmp/legacy"),
+            mode: MigrationMode::DryRun,
+        };
+        assert_eq!(
+            same_parent.validate(),
             Err(MigrationSpecError::OutputConflictsWithSource)
         );
 

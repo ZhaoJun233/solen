@@ -39,33 +39,52 @@ impl ChannelKind {
     }
 }
 
-/// Validation failures when constructing a [`ConversationKey`].
+/// Validation failures when constructing or deserializing a [`ConversationKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConversationKeyError {
     /// Key was empty or whitespace-only.
     #[error("conversation key must not be empty")]
     Empty,
-    /// Key contained ASCII control characters or newlines.
+    /// Key contained leading or trailing whitespace that could confuse prefix checks.
+    #[error("conversation key must not have leading or trailing whitespace")]
+    SurroundingWhitespace,
+    /// Key contained ASCII/Unicode control characters or newlines.
     #[error("conversation key must not contain control characters")]
     ControlCharacters,
 }
 
 /// Validated canonical key identifying a single conversation scope.
+///
+/// Deserialization routes strictly through [`ConversationKey::parse`] via `#[serde(try_from)]`
+/// so untrusted JSON/API/storage inputs cannot bypass `official:` trust-domain invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ConversationKey(String);
 
+impl TryFrom<String> for ConversationKey {
+    type Error = ConversationKeyError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
 impl ConversationKey {
-    /// Validates and constructs a [`ConversationKey`].
+    /// Validates and constructs a [`ConversationKey`] (Fail-Closed on blank, padded, or control input).
     ///
     /// # Errors
-    /// Returns [`ConversationKeyError`] when empty or containing control characters.
+    /// Returns [`ConversationKeyError`] when empty, padded with whitespace, or containing control chars.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, ConversationKeyError> {
-        let trimmed = raw.as_ref().trim();
+        let s = raw.as_ref();
+        if s.chars().any(char::is_control) {
+            return Err(ConversationKeyError::ControlCharacters);
+        }
+        let trimmed = s.trim();
         if trimmed.is_empty() {
             return Err(ConversationKeyError::Empty);
         }
-        if trimmed.chars().any(char::is_control) {
-            return Err(ConversationKeyError::ControlCharacters);
+        if trimmed.len() != s.len() {
+            return Err(ConversationKeyError::SurroundingWhitespace);
         }
         Ok(Self(trimmed.to_owned()))
     }
@@ -76,10 +95,13 @@ impl ConversationKey {
         &self.0
     }
 
-    /// Returns `true` if the conversation belongs to the isolated QQ Official trust domain.
+    /// Returns `true` if the conversation belongs to the isolated QQ Official trust domain
+    /// (case-insensitive prefix check prevents mixed-case bypasses such as `OFFICIAL:`).
     #[must_use]
     pub fn is_official(&self) -> bool {
-        self.0.starts_with(OFFICIAL_CHANNEL_PREFIX)
+        self.0
+            .split_once(':')
+            .is_some_and(|(prefix, _rest)| prefix.eq_ignore_ascii_case("official"))
     }
 
     /// Checks whether this key is permitted on the given [`ChannelKind`] (Fail-Closed).
@@ -102,6 +124,10 @@ mod tests {
         assert!(!official.matches_channel_trust_domain(ChannelKind::Feishu));
         assert!(!official.matches_channel_trust_domain(ChannelKind::Local));
 
+        let mixed_case = ConversationKey::parse("OFFICIAL:group:10001").expect("mixed-case key");
+        assert!(mixed_case.is_official());
+        assert!(!mixed_case.matches_channel_trust_domain(ChannelKind::QqPrivate));
+
         let private_group = ConversationKey::parse("group:10001").expect("private key");
         assert!(!private_group.is_official());
         assert!(private_group.matches_channel_trust_domain(ChannelKind::QqPrivate));
@@ -111,10 +137,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_control_character_keys() {
+    fn rejects_empty_padded_and_control_character_keys() {
         assert_eq!(
             ConversationKey::parse("   "),
             Err(ConversationKeyError::Empty)
+        );
+        assert_eq!(
+            ConversationKey::parse(" official:group:10001"),
+            Err(ConversationKeyError::SurroundingWhitespace)
         );
         assert_eq!(
             ConversationKey::parse("group:10001\nfake"),
@@ -124,5 +154,18 @@ mod tests {
         assert_eq!(ChannelKind::QqOfficial.as_str(), "qq_official");
         assert_eq!(ChannelKind::Feishu.as_str(), "feishu");
         assert_eq!(ChannelKind::Local.as_str(), "local");
+    }
+
+    #[test]
+    fn deserialize_enforces_all_conversation_key_invariants() {
+        let ok: ConversationKey =
+            serde_json::from_str(r#""official:group:10001""#).expect("valid official key");
+        assert!(ok.is_official());
+
+        assert!(serde_json::from_str::<ConversationKey>(r#""""#).is_err());
+        assert!(serde_json::from_str::<ConversationKey>(r#""   ""#).is_err());
+        assert!(serde_json::from_str::<ConversationKey>(r#""group:10001\nfake""#).is_err());
+        assert!(serde_json::from_str::<ConversationKey>(r#"" official:group:10001""#).is_err());
+        assert!(serde_json::from_str::<ConversationKey>(r#""official:group:10001 ""#).is_err());
     }
 }

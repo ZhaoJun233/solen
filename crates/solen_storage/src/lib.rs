@@ -7,7 +7,7 @@
 
 #![cfg_attr(
     not(test),
-    deny(
+    forbid(
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
@@ -166,10 +166,40 @@ pub fn load_config_file(
     load_config_from_str(raw.as_deref(), env, port_policy)
 }
 
+/// Resolves a possibly non-existent filesystem path by canonicalizing its deepest existing ancestor.
+fn resolve_path_without_creating(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut current = absolute.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !current.exists() {
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    let mut resolved = if current.exists() {
+        std::fs::canonicalize(current)?
+    } else {
+        current.to_path_buf()
+    };
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
 /// Read-only preflight check for `solen migrate-from-botagent`.
 ///
 /// # Errors
-/// Returns [`MigrationPreflightError`] when paths fail validation or source files are missing.
+/// Returns [`MigrationPreflightError`] when paths fail validation, collide with the source
+/// database or its parent directory, or when source files are missing.
 pub fn preflight_legacy_migration(
     spec: &LegacyMigrationSpec,
 ) -> Result<(), MigrationPreflightError> {
@@ -185,6 +215,20 @@ pub fn preflight_legacy_migration(
         return Err(MigrationPreflightError::MissingSourceEnv {
             path: env_path.clone(),
         });
+    }
+    if let (Ok(canonical_source), Ok(resolved_out)) = (
+        std::fs::canonicalize(&spec.source_db),
+        resolve_path_without_creating(&spec.output_dir),
+    ) {
+        let target_db = resolved_out.join(solen_core::DATABASE_FILENAME);
+        let same_parent = canonical_source
+            .parent()
+            .is_some_and(|parent| parent == resolved_out.as_path());
+        if resolved_out == canonical_source || target_db == canonical_source || same_parent {
+            return Err(MigrationPreflightError::InvalidSpec(
+                MigrationSpecError::OutputConflictsWithSource,
+            ));
+        }
     }
     Ok(())
 }
@@ -253,6 +297,21 @@ format = "text"
         assert!(matches!(
             preflight_legacy_migration(&spec),
             Err(MigrationPreflightError::MissingSourceDb { .. })
+        ));
+
+        // Reject writing output into the same parent directory as the legacy source DB.
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let same_dir = LegacyMigrationSpec {
+            source_db: manifest,
+            source_env: None,
+            output_dir: PathBuf::from("."),
+            mode: MigrationMode::DryRun,
+        };
+        assert!(matches!(
+            preflight_legacy_migration(&same_dir),
+            Err(MigrationPreflightError::InvalidSpec(
+                solen_core::migration::MigrationSpecError::OutputConflictsWithSource
+            ))
         ));
     }
 }

@@ -26,8 +26,8 @@
 
 | 文件 | ViewBox | 用途 |
 | :--- | :---: | :--- |
-| [solen-light.svg](../../assets/brand/solen-light.svg) | `0 0 64 64` | 亮色文档、Warm Paper 工作台与浅色徽标 |
-| [solen-dark.svg](../../assets/brand/solen-dark.svg) | `0 0 64 64` | 暗色文档、Slate Obsidian 工作台与 GitHub Dark README |
+| [solen-light.svg](../../assets/brand/solen-light.svg) | `0 0 64 64` | 亮色文档、Warm Paper 亮色主题与浅色徽标 |
+| [solen-dark.svg](../../assets/brand/solen-dark.svg) | `0 0 64 64` | 暗色文档、Slate Obsidian 暗色主题与 GitHub Dark README |
 | [solen-mark.svg](../../assets/brand/solen-mark.svg) | `0 0 64 64` | 单色 `currentColor` 徽标（侧栏图标、CLI 标题、单色水印） |
 | [solen-favicon.svg](../../assets/brand/solen-favicon.svg) | `0 0 32 32` | 浏览器标签页 `16×16` / `32×32` 整像素锐化 Favicon |
 

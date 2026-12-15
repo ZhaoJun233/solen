@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Enforce Solen's strict acyclic 9-crate layer boundaries and active panic-deny attributes."""
+"""Enforce Solen's strict acyclic 9-crate layer boundaries and non-test panic guards."""
 
 from __future__ import annotations
 
 import json
+import pathlib
 import re
 import subprocess
 import sys
@@ -42,7 +43,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "solen_cli": {"solen_core", "solen_storage"},
 }
 
-REQUIRED_PANIC_DENY_LINTS: tuple[str, ...] = (
+REQUIRED_PANIC_LINTS: tuple[str, ...] = (
     "clippy::unwrap_used",
     "clippy::expect_used",
     "clippy::panic",
@@ -51,10 +52,28 @@ REQUIRED_PANIC_DENY_LINTS: tuple[str, ...] = (
     "clippy::todo",
 )
 
-CFG_ATTR_DENY_PATTERN = re.compile(
-    r"#!\s*\[\s*cfg_attr\s*\(\s*not\s*\(\s*test\s*\)\s*,\s*deny\s*\(([^)]*)\)\s*\)\s*\]",
+# Lint names whose manual suppression (`allow`/`expect`/`warn`) is forbidden anywhere under `src/`.
+FORBIDDEN_SUPPRESSION_TARGETS: frozenset[str] = frozenset(
+    REQUIRED_PANIC_LINTS + ("clippy::restriction", "clippy::all", "warnings")
+)
+
+# Explicit narrow allowlist of `(pkg_name, target_kind)` roots permitted to use `deny(...)`
+# instead of `forbid(...)` solely because `clap::Parser`/`Subcommand` proc-macros emit
+# `#[allow(clippy::restriction)]`. Every file under `src/` is still scanned to ban all manual
+# `allow`/`expect`/`warn` suppressions of panic lints.
+CLAP_DENY_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("solen_cli", "lib"),
+        ("solen_server", "bin"),
+    }
+)
+
+CFG_ATTR_GUARD_BODY_PATTERN = re.compile(
+    r"^cfg_attr\s*\(\s*not\s*\(\s*test\s*\)\s*,\s*(forbid|deny)\s*\(([^)]*)\)\s*,?\s*\)$",
     re.DOTALL,
 )
+
+SUPPRESSION_CALL_PATTERN = re.compile(r"\b(?:allow|expect|warn)\s*\(")
 
 
 def _match_raw_string_prefix(source: str, idx: int) -> tuple[int, int] | None:
@@ -92,7 +111,6 @@ def _match_char_literal(source: str, idx: int) -> int | None:
     elif source[pos] != "'":
         return None
 
-    # Now source[pos] == "'"
     cursor = pos + 1
     if cursor >= length or source[cursor] == "\n":
         return None
@@ -110,6 +128,9 @@ def _match_char_literal(source: str, idx: int) -> int | None:
 
 def strip_rust_comments_and_strings(source: str) -> str:
     """Strip Rust line/nested-block comments and normal/raw/char literals from source code."""
+    if source.startswith("\ufeff"):
+        source = source[1:]
+
     out: list[str] = []
     i = 0
     n = len(source)
@@ -186,28 +207,110 @@ def strip_rust_comments_and_strings(source: str) -> str:
     return "".join(out)
 
 
-def check_crate_root_source(pkg_name: str, src_path: str, source: str) -> list[str]:
-    """Verify active (non-comment, non-string) crate-level non-test panic deny attributes."""
+def extract_crate_prologue_inner_attributes(stripped: str) -> list[str]:
+    """Extract only top-level crate `#![...]` attribute bodies before the first item or block."""
+    attrs: list[str] = []
+    i = 0
+    n = len(stripped)
+
+    while i < n:
+        while i < n and stripped[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if not stripped.startswith("#!", i):
+            # Reached the first non-inner-attribute token (mod/pub/use/fn/outer attr/block).
+            break
+        cursor = i + 2
+        while cursor < n and stripped[cursor].isspace():
+            cursor += 1
+        if cursor >= n or stripped[cursor] != "[":
+            break
+        body_start = cursor + 1
+        depth = 1
+        cursor = body_start
+        while cursor < n and depth > 0:
+            if stripped[cursor] == "[":
+                depth += 1
+            elif stripped[cursor] == "]":
+                depth -= 1
+            cursor += 1
+        if depth != 0:
+            break
+        attrs.append(stripped[body_start : cursor - 1].strip())
+        i = cursor
+
+    return attrs
+
+
+def scan_forbidden_suppressions(pkg_name: str, src_path: str, source: str) -> list[str]:
+    """Reject any `allow`/`expect`/`warn` suppression targeting panic lints anywhere in `src/`."""
     stripped = strip_rust_comments_and_strings(source)
+    violations: list[str] = []
+    n = len(stripped)
+
+    for match in SUPPRESSION_CALL_PATTERN.finditer(stripped):
+        start = match.end()
+        depth = 1
+        cursor = start
+        while cursor < n and depth > 0:
+            if stripped[cursor] == "(":
+                depth += 1
+            elif stripped[cursor] == ")":
+                depth -= 1
+            cursor += 1
+        body = stripped[start : cursor - 1] if depth == 0 else stripped[start:]
+        normalized_tokens = {"".join(tok.split()) for tok in body.split(",")}
+        hits = sorted(FORBIDDEN_SUPPRESSION_TARGETS & normalized_tokens)
+        if hits:
+            violations.append(
+                f"source {pkg_name} ({src_path}) suppresses protected panic lints: "
+                f"{', '.join(hits)}"
+            )
+
+    return violations
+
+
+def check_crate_root_source(
+    pkg_name: str,
+    src_path: str,
+    source: str,
+    *,
+    allow_deny: bool = False,
+) -> list[str]:
+    """Verify active crate-prologue `#![cfg_attr(not(test), forbid|deny(...))]` and zero suppressions."""
+    stripped = strip_rust_comments_and_strings(source)
+    prologue_attrs = extract_crate_prologue_inner_attributes(stripped)
+
     found_lints: set[str] = set()
-    for match in CFG_ATTR_DENY_PATTERN.finditer(stripped):
-        raw_items = match.group(1)
-        for item in raw_items.split(","):
+    allowed_levels = {"forbid", "deny"} if allow_deny else {"forbid"}
+
+    for body in prologue_attrs:
+        match = CFG_ATTR_GUARD_BODY_PATTERN.match(body)
+        if match is None:
+            continue
+        level = match.group(1)
+        if level not in allowed_levels:
+            continue
+        for item in match.group(2).split(","):
             token = "".join(item.split())
             if token:
                 found_lints.add(token)
 
-    missing = [lint for lint in REQUIRED_PANIC_DENY_LINTS if lint not in found_lints]
+    violations = scan_forbidden_suppressions(pkg_name, src_path, source)
+    missing = [lint for lint in REQUIRED_PANIC_LINTS if lint not in found_lints]
     if missing:
-        return [
-            f"crate root {pkg_name} ({src_path}) missing active non-test panic deny attributes: "
+        expected = "forbid/deny" if allow_deny else "forbid"
+        violations.append(
+            f"crate root {pkg_name} ({src_path}) missing crate-prologue non-test panic {expected} attributes: "
             f"{', '.join(missing)}"
-        ]
-    return []
+        )
+
+    return violations
 
 
 def validate_metadata(meta: dict[str, Any], *, check_sources: bool = True) -> list[str]:
-    """Validate workspace layer DAG rules and crate root panic-deny attributes."""
+    """Validate workspace layer DAG rules, crate-prologue panic guards, and src/ suppressions."""
     workspace_packages = {pkg["name"]: pkg for pkg in meta.get("packages", [])}
     violations: list[str] = []
 
@@ -235,20 +338,44 @@ def validate_metadata(meta: dict[str, Any], *, check_sources: bool = True) -> li
         if not check_sources:
             continue
 
+        checked_paths: set[pathlib.Path] = set()
         for target in pkg.get("targets", []):
             kinds = set(target.get("kind", []))
-            if not (kinds & {"lib", "bin"}):
+            matched_kinds = kinds & {"lib", "bin"}
+            if not matched_kinds:
                 continue
             src_path = target.get("src_path")
             if not src_path:
                 continue
+            resolved = pathlib.Path(src_path).resolve()
+            checked_paths.add(resolved)
             try:
-                with open(src_path, "r", encoding="utf-8") as fh:
-                    source = fh.read()
+                source = resolved.read_text(encoding="utf-8")
             except OSError as exc:
                 violations.append(f"unable to read crate root {src_path}: {exc}")
                 continue
-            violations.extend(check_crate_root_source(pkg_name, src_path, source))
+            allow_deny = any((pkg_name, kind) in CLAP_DENY_ALLOWLIST for kind in matched_kinds)
+            violations.extend(
+                check_crate_root_source(pkg_name, src_path, source, allow_deny=allow_deny)
+            )
+
+        # Scan every remaining `.rs` file under the package's `src/` directory for suppressions.
+        manifest_path = pkg.get("manifest_path")
+        if manifest_path:
+            src_dir = pathlib.Path(manifest_path).resolve().parent / "src"
+            if src_dir.is_dir():
+                for rs_file in sorted(src_dir.rglob("*.rs")):
+                    resolved = rs_file.resolve()
+                    if resolved in checked_paths:
+                        continue
+                    try:
+                        source = resolved.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        violations.append(f"unable to read source file {rs_file}: {exc}")
+                        continue
+                    violations.extend(
+                        scan_forbidden_suppressions(pkg_name, str(rs_file), source)
+                    )
 
     return violations
 
@@ -276,7 +403,7 @@ def main() -> int:
         return 1
 
     print(
-        f"OK: {len(workspace_packages)} workspace crates conform to Solen L0->L3 layer and panic-deny rules."
+        f"OK: {len(workspace_packages)} workspace crates conform to Solen L0->L3 layer and panic-forbid/no-suppression rules."
     )
     return 0
 
