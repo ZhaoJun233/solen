@@ -1259,6 +1259,206 @@ fn local_trigger(scope: &str, id: &str) -> InboundMessage {
     }
 }
 
+async fn replay_fixture(
+    dir: &TempDir,
+) -> (SolenConfig, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        counter.fetch_add(1, Ordering::AcqRel);
+        async move {
+            let response = if body.get("messages").and_then(Value::as_array).and_then(|m| m.last()).and_then(|m| m.get("role")).and_then(Value::as_str) == Some("tool") {
+                openai_sse_reply("done")
+            } else {
+                let call = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+                    "index":0,"id":"call-1","type":"function","function":{"name":"memory_write","arguments":"{\"content\":\"synthetic replay proof\"}"}
+                }]},"finish_reason":"tool_calls"}]});
+                format!("data: {call}\n\ndata: [DONE]\n\n")
+            };
+            ([(header::CONTENT_TYPE, "text/event-stream")], response)
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mut cfg = base_config(
+        dir.path().to_path_buf(),
+        listener.local_addr().expect("addr"),
+    );
+    let mock = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    cfg.engine.inbound_dedup_ttl_secs = 60;
+    cfg.engine.inbound_dedup_prune_interval_secs = 1;
+    (cfg, calls, mock)
+}
+
+#[tokio::test]
+async fn platform_replay_after_periodic_prune_has_no_second_side_effect() {
+    let dir = TempDir::new().expect("tempdir");
+    let (cfg, calls, mock) = replay_fixture(&dir).await;
+    let clock = Arc::new(VirtualClock::new(1000));
+    let server = prepare_server_with_storage_options(&cfg, clock.clone(), test_storage_options())
+        .await
+        .expect("prepare");
+    let mut msg = local_trigger("local:replay", "10001");
+    msg.visibility = ChatVisibility::Direct;
+    msg.platform_msg_id = Some(msg.event_id.clone());
+    let key = &msg.conversation_key;
+    let storage = server.storage();
+    storage
+        .upsert_rule(&AccessRule {
+            scope_key: key.as_str().to_owned(),
+            principal_id: msg.sender_id.clone(),
+            role: PrincipalRole::Owner,
+            direct_allowlisted: true,
+            allowed_tools: vec!["memory_write".to_owned()],
+            updated_unix: 1000,
+        })
+        .await
+        .expect("allow tool");
+    let engine = server.engine();
+    assert!(matches!(
+        engine
+            .handle_message(msg.clone(), None, None)
+            .await
+            .expect("first"),
+        TurnOutcome::Replied { .. }
+    ));
+    let history = storage.recent_messages(key, 10).await.expect("history");
+    assert_eq!(history.len(), 2);
+    assert!(history.last().is_some_and(|row| row.is_self));
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        storage
+            .search_facts(key, "synthetic", 10)
+            .await
+            .expect("fact")
+            .len(),
+        1
+    );
+    // A same-age sentinel observes the real timer without manually pruning the test event.
+    assert_eq!(
+        storage
+            .record_if_new(msg.channel, "sentinel", 1000)
+            .await
+            .expect("seed"),
+        DedupStatus::Fresh
+    );
+    clock.advance(60);
+    assert_eq!(
+        engine.handle_message(msg.clone(), None, None).await,
+        Ok(TurnOutcome::Duplicate)
+    );
+    clock.advance(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while storage
+            .record_if_new(msg.channel, "sentinel", 1061)
+            .await
+            .expect("observe")
+            == DedupStatus::Duplicate
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("periodic prune");
+    let replay = engine.handle_message(msg.clone(), None, None).await;
+    let facts = storage
+        .search_facts(key, "synthetic", 10)
+        .await
+        .expect("facts");
+    let delivered = server.local_channel().delivered_messages();
+    let after = storage.recent_messages(key, 10).await.expect("after");
+    assert_eq!(
+        (
+            calls.load(Ordering::Acquire),
+            facts.len(),
+            delivered.len(),
+            after.len()
+        ),
+        (2, 1, 1, 2),
+        "{replay:?}"
+    );
+    assert_eq!(after, history);
+    assert_eq!(replay, Ok(TurnOutcome::Duplicate));
+    assert_eq!(
+        engine.handle_message(msg, None, None).await,
+        Ok(TurnOutcome::Duplicate)
+    );
+    server.shutdown_token().cancel();
+    server.run().await.expect("close");
+    mock.abort();
+    drop(mock.await);
+}
+
+#[tokio::test]
+async fn platform_replay_is_scoped_and_filtered_from_mixed_bursts() {
+    let dir = TempDir::new().expect("tempdir");
+    let (addr, state, mock) = spawn_mock_openai_server("ok").await;
+    let mut cfg = base_config(dir.path().to_path_buf(), addr);
+    cfg.engine.inbound_dedup_ttl_secs = 91;
+    cfg.engine.inbound_dedup_prune_interval_secs = 300;
+    cfg.engine.group_debounce_ms = 100;
+    cfg.engine.recent_window_messages = 1;
+    let clock = Arc::new(VirtualClock::new(1000));
+    let server = prepare_server_with_storage_options(&cfg, clock.clone(), test_storage_options())
+        .await
+        .expect("open");
+    let engine = server.engine();
+    let mut first = local_trigger("local:burst", "10001");
+    first.platform_msg_id = Some(first.event_id.clone());
+    assert!(matches!(
+        engine
+            .handle_message(first.clone(), None, None)
+            .await
+            .expect("first"),
+        TurnOutcome::Replied { .. }
+    ));
+    clock.advance(91);
+    assert_eq!(engine.prune_expired_dedup(91).await.expect("boundary"), 0);
+    clock.advance(1);
+    assert_eq!(engine.prune_expired_dedup(91).await.expect("expired"), 1);
+    let mut fresh = local_trigger("local:burst", "10002");
+    fresh.platform_msg_id = Some(fresh.event_id.clone());
+    let mut alias = fresh.clone();
+    alias.event_id = "10003".to_owned();
+    let replay = engine
+        .submit(first.clone(), None, None)
+        .await
+        .expect("replay");
+    let accepted = engine.submit(fresh, None, None).await.expect("new");
+    let duplicate = engine.submit(alias, None, None).await.expect("alias");
+    assert_eq!(replay.await.expect("rx"), Ok(TurnOutcome::Duplicate));
+    assert!(matches!(
+        accepted.await.expect("rx"),
+        Ok(TurnOutcome::Replied { .. })
+    ));
+    assert_eq!(duplicate.await.expect("rx"), Ok(TurnOutcome::Duplicate));
+    assert_eq!(
+        server
+            .storage()
+            .recent_messages(&first.conversation_key, 10)
+            .await
+            .expect("history")
+            .len(),
+        4
+    );
+    let mut other = local_trigger("local:other", "10004");
+    other.platform_msg_id = first.platform_msg_id;
+    assert!(matches!(
+        engine
+            .handle_message(other, None, None)
+            .await
+            .expect("other scope"),
+        TurnOutcome::Replied { .. }
+    ));
+    assert_eq!(state.requests.lock().expect("requests").len(), 3);
+    assert_eq!(server.local_channel().delivered_messages().len(), 3);
+    server.shutdown_token().cancel();
+    server.run().await.expect("close");
+    mock.abort();
+    drop(mock.await);
+}
+
 #[tokio::test]
 async fn shutdown_releases_debounced_and_queued_events_across_sqlite_reopen() {
     let tmp = TempDir::new().expect("tempdir");

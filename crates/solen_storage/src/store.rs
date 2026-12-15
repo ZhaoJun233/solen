@@ -571,6 +571,25 @@ impl ConversationRepo for SolenStorage {
         })
     }
 
+    fn has_platform_message<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        platform_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        Box::pin(async move {
+            self.handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT 1 FROM messages WHERE conversation_key = ? AND platform_msg_id = ?",
+                    vec![key.as_str().into(), platform_id.into()],
+                ))
+                .await
+                .map(|row| row.is_some())
+                .map_err(map_sea_err)
+        })
+    }
+
     fn append_message<'a>(
         &'a self,
         message: &'a StoredMessage,

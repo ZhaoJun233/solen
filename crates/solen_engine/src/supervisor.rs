@@ -1,7 +1,7 @@
 //! Stage 3–7 per-conversation bounded actor supervisor, deterministic backpressure, idle eviction,
 //! outbound-before-commit turn execution, and deterministic shutdown tree.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -769,7 +769,7 @@ fn spawn_conversation_actor(
             let effective_pacing = resolve_effective_pacing(shared.pacing, existing_conv.as_ref());
             let is_muted = existing_conv.as_ref().is_some_and(|c| c.muted);
 
-            let (batch, cancelled) = if head.inbound.visibility == ChatVisibility::Group
+            let (mut batch, cancelled) = if head.inbound.visibility == ChatVisibility::Group
                 && !is_muted
                 && effective_pacing.group_debounce_ms > 0
                 && effective_pacing.group_debounce_max_messages > 1
@@ -789,11 +789,53 @@ fn spawn_conversation_actor(
             let outcome = if cancelled || actor_cancel.is_cancelled() {
                 Ok(TurnOutcome::Cancelled)
             } else {
+                batch = filter_platform_replays(&shared, batch).await;
                 execute_batch_turn(&shared, &mut pacing_state, &batch).await
             };
             finish_batch(&mailbox, &last_active_unix, &shared, batch, &outcome).await;
         }
     })
+}
+
+// Check inside the serial actor, after earlier turns commit but before choosing the trigger.
+// Different event keys in one burst can also refer to the same not-yet-committed platform ID.
+async fn filter_platform_replays(
+    shared: &ActorSharedContext,
+    batch: Vec<TurnWork>,
+) -> Vec<TurnWork> {
+    let mut seen = BTreeSet::new();
+    let mut fresh = Vec::with_capacity(batch.len());
+    for item in batch {
+        let Some(id) = &item.inbound.platform_msg_id else {
+            fresh.push(item);
+            continue;
+        };
+        let result = if seen.contains(id) {
+            Ok(true)
+        } else {
+            shared
+                .ports
+                .conversations
+                .has_platform_message(&item.inbound.conversation_key, id)
+                .await
+        };
+        let outcome = match result {
+            Ok(false) => {
+                seen.insert(id.clone());
+                fresh.push(item);
+                continue;
+            }
+            Ok(true) => Ok(TurnOutcome::Duplicate),
+            Err(err) => shared
+                .ingress
+                .release_event(&item.inbound, item.seen_unix)
+                .await
+                .and(Err(err)),
+        };
+        item.turn_cancel.cancel();
+        drop(item.reply_tx.send(outcome));
+    }
+    fresh
 }
 
 async fn finish_batch(

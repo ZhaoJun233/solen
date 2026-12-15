@@ -443,6 +443,18 @@ mod tests {
                 Ok(())
             })
         }
+        fn has_platform_message<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            Box::pin(async move {
+                Ok(self.messages.lock().expect("lock").iter().any(|row| {
+                    &row.conversation_key == key
+                        && row.platform_msg_id.as_deref() == Some(platform_id)
+                }))
+            })
+        }
         fn append_message<'a>(
             &'a self,
             message: &'a StoredMessage,
@@ -2503,18 +2515,17 @@ mod tests {
         );
         engine.start_dedup_pruner(Duration::from_millis(20), 60);
 
+        // Isolate event TTL from the separate, durable identity of a platform message.
+        let mut replay = local_msg(
+            "local:dedup-ttl",
+            "old-evt-1",
+            "hello",
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        );
+        replay.platform_msg_id = None;
         let _ = engine
-            .handle_message(
-                local_msg(
-                    "local:dedup-ttl",
-                    "old-evt-1",
-                    "hello",
-                    ChatVisibility::Direct,
-                    MentionKind::Addressed,
-                ),
-                None,
-                None,
-            )
+            .handle_message(replay.clone(), None, None)
             .await
             .expect("initial turn");
         assert_eq!(repos.dedup.lock().expect("lock").len(), 1);
@@ -2527,13 +2538,6 @@ mod tests {
         })
         .await
         .expect("periodic dedup pruner must remove expired rows");
-        let replay = local_msg(
-            "local:dedup-ttl",
-            "old-evt-1",
-            "hello",
-            ChatVisibility::Direct,
-            MentionKind::Addressed,
-        );
         assert!(matches!(
             engine
                 .handle_message(replay.clone(), None, None)

@@ -105,6 +105,14 @@ pub trait ConversationRepo: Send + Sync {
         now: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>>;
 
+    /// Checks the full timeline, including assistant rows, for a platform ID in this scope.
+    /// Unlike event keys, committed platform IDs remain unique after the ingress TTL expires.
+    fn has_platform_message<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        platform_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>>;
+
     /// Appends one message atomically and returns its assigned row identifier.
     fn append_message<'a>(
         &'a self,
