@@ -12,8 +12,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Maximum lookahead window when searching for the next matching cron timestamp (~4 years to cover Feb 29).
-const MAX_LOOKAHEAD_DAYS: i64 = 1_466;
+/// Maximum lookahead window when searching for a matching cron date (~8 years to cover
+/// Gregorian century non-leap spans such as 2096-02-29 -> 2104-02-29).
+const MAX_LOOKAHEAD_DAYS: i64 = 2_926;
 /// Seconds per minute.
 const SECS_PER_MINUTE: i64 = 60;
 /// Seconds per day.
@@ -207,36 +208,33 @@ impl CronExpr {
         let first_min = *day_minutes.first()?;
         let last_min = *day_minutes.last()?;
 
-        // Scan one full 4-year leap cycle (~1466 days) to confirm existence and find the exact
-        // minimum calendar-day gap between consecutive matching days.
+        // 1. Locate the first matching calendar day within the lookahead window.
         let start_day = reference_unix.div_euclid(SECS_PER_DAY);
-        let mut prev_matching_day: Option<i64> = None;
-        let mut min_day_gap: Option<i64> = None;
-        for day_offset in 0..=MAX_LOOKAHEAD_DAYS {
+        let first_matching_day = (0..=MAX_LOOKAHEAD_DAYS).find_map(|day_offset| {
             let day_num = start_day.checked_add(day_offset)?;
-            let (_year, month, day) = civil_from_days(day_num);
-            if !bit_u16(self.months, month) {
+            self.matches_calendar_day(day_num).then_some(day_num)
+        })?;
+
+        // 2. Scan a full leap cycle starting from `first_matching_day` so sparse schedules such as
+        // `0 0 29 2 *` (Feb 29 every 4 or 8 years) always find their exact minimum day gap.
+        let mut prev_matching_day = first_matching_day;
+        let mut min_day_gap: Option<i64> = None;
+        for day_offset in 1..=MAX_LOOKAHEAD_DAYS {
+            let day_num = first_matching_day.checked_add(day_offset)?;
+            if !self.matches_calendar_day(day_num) {
                 continue;
             }
-            let weekday = weekday_from_days(day_num);
-            if !self.matches_day(day, weekday) {
-                continue;
+            let gap = day_num.saturating_sub(prev_matching_day);
+            min_day_gap = Some(match min_day_gap {
+                Some(cur) => cur.min(gap),
+                None => gap,
+            });
+            prev_matching_day = day_num;
+            if gap == 1 {
+                // Consecutive calendar days exist; no smaller day gap is possible.
+                break;
             }
-            if let Some(prev) = prev_matching_day {
-                let gap = day_num.saturating_sub(prev);
-                min_day_gap = Some(match min_day_gap {
-                    Some(cur) => cur.min(gap),
-                    None => gap,
-                });
-                if gap == 1 {
-                    // Consecutive calendar days exist; no smaller day gap is possible.
-                    break;
-                }
-            }
-            prev_matching_day = Some(day_num);
         }
-        // Reject impossible dates (zero matching days across the entire leap cycle).
-        prev_matching_day?;
 
         let mut min_gap_mins: Option<i64> = None;
         for pair in day_minutes.windows(2) {
@@ -260,6 +258,15 @@ impl CronExpr {
         }
 
         min_gap_mins.map(|m| m.saturating_mul(SECS_PER_MINUTE))
+    }
+
+    const fn matches_calendar_day(&self, day_num: i64) -> bool {
+        let (_year, month, day) = civil_from_days(day_num);
+        if !bit_u16(self.months, month) {
+            return false;
+        }
+        let weekday = weekday_from_days(day_num);
+        self.matches_day(day, weekday)
     }
 
     const fn matches_day(&self, month_day: u32, weekday: u8) -> bool {
@@ -485,6 +492,15 @@ mod tests {
         // Cross-midnight wrap: 23:59 -> 00:00 is 60s on consecutive days.
         let midnight_wrap = CronExpr::parse("0,59 0,23 * * *").expect("midnight wrap");
         assert_eq!(midnight_wrap.min_interval_secs(0), Some(60));
+
+        // Leap-day cron ("0 0 29 2 *") must compute exact 4-year gap (1461 days) from any reference date.
+        let leap_day = CronExpr::parse("0 0 29 2 *").expect("leap day cron");
+        assert!(leap_day.next_after(0).is_some());
+        assert_eq!(leap_day.min_interval_secs(0), Some(1_461 * 86_400));
+        // 2026-12-15 00:00:00 UTC -> next is 2028-02-29, following is 2032-02-29 (1461 days apart).
+        let dec_2026 = 1_797_292_800;
+        assert!(leap_day.next_after(dec_2026).is_some());
+        assert_eq!(leap_day.min_interval_secs(dec_2026), Some(1_461 * 86_400));
 
         // Impossible dates return None cleanly without panicking.
         for impossible in ["0 0 31 2 *", "0 0 31 4 *", "0 0 30 2 *"] {

@@ -939,6 +939,17 @@ mod tests {
                 .expect_err("Feb 31 must fail as Permanent");
             assert_eq!(impossible_date.kind(), ErrorKind::Permanent);
 
+            // R3 regression: valid leap-day cron ("0 0 29 2 *") must NOT be misclassified as too short.
+            let leap_created = provider
+                .call(
+                    ctx,
+                    "reminder",
+                    json!({"action": "create", "text": "Leap day check", "cron": "0 0 29 2 *"}),
+                )
+                .await
+                .expect("Feb 29 leap-day cron must succeed");
+            assert!(leap_created.content.contains("0 0 29 2 *"));
+
             let foreign_reminder_err = provider
                 .call(
                     ctx,

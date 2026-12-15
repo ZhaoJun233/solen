@@ -99,7 +99,7 @@ fn encode_openai_message(msg: &LlmMessage) -> Value {
                     "type": "function",
                     "function": {
                         "name": tc.tool_name,
-                        "arguments": tc.arguments.to_string(),
+                        "arguments": tool_arguments_as_object(&tc.arguments).to_string(),
                     }
                 })
             })
@@ -186,7 +186,8 @@ fn encode_anthropic(base_url: &str, model: &str, request: &LlmRequest) -> Encode
     };
 
     let mut system_parts = Vec::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    let mut last_was_tool_result = false;
     for msg in &request.messages {
         if msg.role == "system" {
             let text = join_text_blocks(&msg.blocks);
@@ -195,6 +196,30 @@ fn encode_anthropic(base_url: &str, model: &str, request: &LlmRequest) -> Encode
             }
             continue;
         }
+        if msg.role == "tool"
+            && let Some(call_id) = &msg.tool_call_id
+        {
+            // Anthropic requires consecutive tool_result blocks from a parallel tool round to be
+            // coalesced into a single `role: "user"` message to preserve strict role alternation.
+            let block = json!({
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "content": join_text_blocks(&msg.blocks),
+            });
+            if last_was_tool_result
+                && let Some(prev_content) = messages
+                    .last_mut()
+                    .and_then(|m| m.get_mut("content"))
+                    .and_then(Value::as_array_mut)
+            {
+                prev_content.push(block);
+            } else {
+                messages.push(json!({ "role": "user", "content": [block] }));
+                last_was_tool_result = true;
+            }
+            continue;
+        }
+        last_was_tool_result = false;
         messages.push(encode_anthropic_message(msg));
     }
 
@@ -282,7 +307,7 @@ fn encode_anthropic_message(msg: &LlmMessage) -> Value {
                 "type": "tool_use",
                 "id": tc.call_id,
                 "name": tc.tool_name,
-                "input": tc.arguments,
+                "input": tool_arguments_as_object(&tc.arguments),
             }));
         }
     }
@@ -292,7 +317,8 @@ fn encode_anthropic_message(msg: &LlmMessage) -> Value {
 fn encode_gemini(base_url: &str, model: &str, request: &LlmRequest) -> EncodedProviderRequest {
     let url = format!("{base_url}/models/{model}:streamGenerateContent?alt=sse");
     let mut system_parts = Vec::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    let mut last_was_tool_result = false;
 
     for msg in &request.messages {
         if msg.role == "system" {
@@ -302,6 +328,30 @@ fn encode_gemini(base_url: &str, model: &str, request: &LlmRequest) -> EncodedPr
             }
             continue;
         }
+        if msg.role == "tool" {
+            // Gemini requires consecutive functionResponse parts from a parallel tool round to be
+            // coalesced into a single `role: "user"` turn to preserve strict role alternation.
+            let fn_name = msg.tool_name.as_deref().unwrap_or("tool");
+            let part = json!({
+                "functionResponse": {
+                    "name": fn_name,
+                    "response": { "result": join_text_blocks(&msg.blocks) },
+                }
+            });
+            if last_was_tool_result
+                && let Some(prev_parts) = contents
+                    .last_mut()
+                    .and_then(|m| m.get_mut("parts"))
+                    .and_then(Value::as_array_mut)
+            {
+                prev_parts.push(part);
+            } else {
+                contents.push(json!({ "role": "user", "parts": [part] }));
+                last_was_tool_result = true;
+            }
+            continue;
+        }
+        last_was_tool_result = false;
         contents.push(encode_gemini_message(msg));
     }
 
@@ -390,12 +440,30 @@ fn encode_gemini_message(msg: &LlmMessage) -> Value {
             parts.push(json!({
                 "functionCall": {
                     "name": tc.tool_name,
-                    "args": tc.arguments,
+                    "args": tool_arguments_as_object(&tc.arguments),
                 }
             }));
         }
     }
     json!({ "role": role, "parts": parts })
+}
+
+fn normalize_tool_arguments_object(val: Value) -> Value {
+    match val {
+        Value::Object(map) => Value::Object(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Value::Object(serde_json::Map::new())
+        }
+    }
+}
+
+fn tool_arguments_as_object(val: &Value) -> Value {
+    match val {
+        Value::Object(_) => val.clone(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Value::Object(serde_json::Map::new())
+        }
+    }
 }
 
 fn join_text_blocks(blocks: &[ContentBlock]) -> String {
@@ -502,8 +570,9 @@ impl StreamAccumulator {
             } else {
                 pending.call_id
             };
-            let arguments = serde_json::from_str::<Value>(&pending.arguments_raw)
+            let parsed = serde_json::from_str::<Value>(&pending.arguments_raw)
                 .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+            let arguments = normalize_tool_arguments_object(parsed);
             calls.push(LlmToolCall {
                 call_id,
                 tool_name: pending.tool_name,
@@ -989,5 +1058,155 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("websearch")
         );
+    }
+
+    #[test]
+    fn parallel_tool_results_coalesce_into_single_user_turn_for_anthropic_and_gemini() {
+        let req = LlmRequest {
+            model_alias: "default".to_owned(),
+            messages: vec![
+                LlmMessage::new(
+                    "user",
+                    vec![ContentBlock::Text {
+                        text: "run two tools".to_owned(),
+                    }],
+                ),
+                LlmMessage::assistant_tool_calls(
+                    String::new(),
+                    vec![
+                        LlmToolCall {
+                            call_id: "c1".to_owned(),
+                            tool_name: "websearch".to_owned(),
+                            arguments: json!([1, 2]),
+                        },
+                        LlmToolCall {
+                            call_id: "c2".to_owned(),
+                            tool_name: "fetch_doc".to_owned(),
+                            arguments: json!(42),
+                        },
+                    ],
+                ),
+                LlmMessage::tool_result("c1".to_owned(), "websearch".to_owned(), "res1".to_owned()),
+                LlmMessage::tool_result("c2".to_owned(), "fetch_doc".to_owned(), "res2".to_owned()),
+            ],
+            tools: Vec::new(),
+            max_output_tokens: Some(256),
+        };
+
+        // Anthropic: strictly ["user", "assistant", "user"] with 2 tool_result blocks + object inputs.
+        let anth = encode_request(
+            ProviderProtocol::Anthropic,
+            "https://example.com/v1",
+            "claude-test",
+            &req,
+        )
+        .expect("encode anthropic");
+        let a_msgs = anth
+            .body
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("anthropic messages");
+        assert_eq!(a_msgs.len(), 3);
+        let a_roles: Vec<_> = a_msgs
+            .iter()
+            .filter_map(|m| m.get("role").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(a_roles, vec!["user", "assistant", "user"]);
+        let a_asst_blocks = a_msgs
+            .get(1)
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_array)
+            .expect("assistant blocks");
+        assert_eq!(a_asst_blocks.len(), 2);
+        assert!(
+            a_asst_blocks
+                .iter()
+                .all(|b| b.get("input").is_some_and(serde_json::Value::is_object))
+        );
+        let a_res_blocks = a_msgs
+            .get(2)
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_array)
+            .expect("coalesced tool_result blocks");
+        assert_eq!(a_res_blocks.len(), 2);
+
+        // Gemini: strictly ["user", "model", "user"] with 2 functionResponse parts + object args.
+        let gem = encode_request(
+            ProviderProtocol::Gemini,
+            "https://example.com/v1beta",
+            "gemini-test",
+            &req,
+        )
+        .expect("encode gemini");
+        let g_contents = gem
+            .body
+            .get("contents")
+            .and_then(serde_json::Value::as_array)
+            .expect("gemini contents");
+        assert_eq!(g_contents.len(), 3);
+        let g_roles: Vec<_> = g_contents
+            .iter()
+            .filter_map(|m| m.get("role").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(g_roles, vec!["user", "model", "user"]);
+        let g_model_parts = g_contents
+            .get(1)
+            .and_then(|m| m.get("parts"))
+            .and_then(serde_json::Value::as_array)
+            .expect("model parts");
+        assert!(g_model_parts.iter().all(|p| {
+            p.get("functionCall")
+                .and_then(|fc| fc.get("args"))
+                .is_some_and(serde_json::Value::is_object)
+        }));
+        let g_res_parts = g_contents
+            .get(2)
+            .and_then(|m| m.get("parts"))
+            .and_then(serde_json::Value::as_array)
+            .expect("coalesced functionResponse parts");
+        assert_eq!(g_res_parts.len(), 2);
+    }
+
+    #[test]
+    fn stream_accumulator_normalizes_non_object_json_tool_arguments_to_empty_object() {
+        use super::StreamAccumulator;
+        use crate::sse::SseFrame;
+
+        for raw_args in ["42", "[1,2]", "null", "\"text\"", "not-json"] {
+            let mut acc = StreamAccumulator::new(
+                ProviderProtocol::OpenAiCompatible,
+                "mock".to_owned(),
+                "gpt-test".to_owned(),
+            );
+            let frame = SseFrame {
+                event: None,
+                data: json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_nonobj",
+                                "type": "function",
+                                "function": {
+                                    "name": "websearch",
+                                    "arguments": raw_args
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string(),
+            };
+            acc.consume_frame(&frame).expect("consume frame");
+            let resp = acc.into_response();
+            assert_eq!(resp.tool_calls.len(), 1);
+            let tc = resp.tool_calls.first().expect("tool call");
+            assert!(
+                tc.arguments.is_object(),
+                "expected empty object for raw_args={raw_args}, got {:?}",
+                tc.arguments
+            );
+        }
     }
 }

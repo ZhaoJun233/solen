@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -93,14 +93,25 @@ impl StdioSession {
     }
 }
 
+/// Immutable spawn specification retained for automatic post-cancel/timeout session recovery.
+/// Kept private and excluded from `Debug` output so resolved secret env vars are never leaked.
+struct StdioSpawnSpec {
+    server_id: String,
+    command: String,
+    args: Vec<String>,
+    env_pairs: BTreeMap<String, String>,
+}
+
 /// Persistent stdio MCP [`ToolProvider`] with strict env isolation and process-tree containment.
 pub struct McpStdioProvider {
     provider_id: String,
+    spawn_spec: StdioSpawnSpec,
     timeout: Duration,
     max_frame_bytes: usize,
     allowed_tools: BTreeSet<String>,
     specs: Vec<ToolSpec>,
     session: Mutex<Option<StdioSession>>,
+    closed: AtomicBool,
     next_id: AtomicU64,
 }
 
@@ -169,39 +180,36 @@ impl McpStdioProvider {
             .map(|n| n.as_str().to_owned())
             .collect();
 
-        let session = spawn_isolated_stdio(command, args, &env_pairs, &config.id)?;
+        let spawn_spec = StdioSpawnSpec {
+            server_id: config.id.clone(),
+            command: command.clone(),
+            args: args.clone(),
+            env_pairs,
+        };
+        let session = spawn_isolated_stdio(
+            &spawn_spec.command,
+            &spawn_spec.args,
+            &spawn_spec.env_pairs,
+            &spawn_spec.server_id,
+        )?;
 
         let mut provider = Self {
             provider_id: format!("mcp.{}", config.id),
+            spawn_spec,
             timeout,
             max_frame_bytes: frame_cap,
             allowed_tools,
             specs: Vec::new(),
             session: Mutex::new(Some(session)),
+            closed: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
         };
 
-        let init_res = provider
-            .rpc_call(
-                "initialize",
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "solen",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )
-            .await;
+        let init_res = provider.initialize_existing_session().await;
         if let Err(err) = init_res {
             provider.kill_session().await;
             return Err(err);
         }
-
-        let _notify = provider
-            .rpc_notify("notifications/initialized", json!({}))
-            .await;
 
         let list_result = match provider.rpc_call("tools/list", json!({})).await {
             Ok(val) => val,
@@ -220,6 +228,26 @@ impl McpStdioProvider {
         Ok(provider)
     }
 
+    async fn initialize_existing_session(&self) -> Result<(), SolenError> {
+        let mut guard = self.session.lock().await;
+        let Some(sess) = guard.as_mut() else {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP session closed before handshake".to_owned(),
+            });
+        };
+        let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        handshake_session(
+            sess,
+            req_id,
+            self.timeout,
+            self.max_frame_bytes,
+            &self.provider_id,
+            None,
+        )
+        .await
+    }
+
     async fn kill_session(&self) {
         let taken = {
             let mut guard = self.session.lock().await;
@@ -227,57 +255,6 @@ impl McpStdioProvider {
         };
         if let Some(session) = taken {
             session.terminate_tree().await;
-        }
-    }
-
-    async fn rpc_notify(&self, method: &str, params: Value) -> Result<(), SolenError> {
-        let line = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }))
-        .map_err(|_ser| SolenError::Internal {
-            component: "mcp_stdio",
-            detail: "failed to encode stdio MCP notification".to_owned(),
-        })?;
-        let mut guard = self.session.lock().await;
-        let Some(sess) = guard.as_mut() else {
-            return Err(SolenError::Transient {
-                component: "mcp_stdio",
-                detail: "stdio MCP session closed".to_owned(),
-            });
-        };
-        let payload = format!("{line}\n");
-        let Some(stdin) = sess.stdin.as_mut() else {
-            return Err(SolenError::Transient {
-                component: "mcp_stdio",
-                detail: "stdio MCP stdin closed".to_owned(),
-            });
-        };
-        let write_res = tokio::time::timeout(self.timeout, async {
-            stdin.write_all(payload.as_bytes()).await?;
-            stdin.flush().await
-        })
-        .await;
-        match write_res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                if let Some(dead) = guard.take() {
-                    dead.terminate_tree().await;
-                }
-                Err(SolenError::Transient {
-                    component: "mcp_stdio",
-                    detail: format!("stdio write failed ({})", err.kind()),
-                })
-            }
-            Err(_elapsed) => {
-                if let Some(dead) = guard.take() {
-                    dead.terminate_tree().await;
-                }
-                Err(SolenError::Cancelled {
-                    component: "mcp_stdio",
-                })
-            }
         }
     }
 
@@ -296,18 +273,12 @@ impl McpStdioProvider {
                 component: "mcp_stdio",
             });
         }
-        let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
-        let line = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        }))
-        .map_err(|_ser| SolenError::Internal {
-            component: "mcp_stdio",
-            detail: "failed to encode stdio MCP request".to_owned(),
-        })?;
-        let payload = format!("{line}\n");
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP provider has been shut down".to_owned(),
+            });
+        }
 
         let guard = if let Some(tok) = cancel {
             tokio::select! {
@@ -324,12 +295,34 @@ impl McpStdioProvider {
         };
 
         let mut session_guard = SessionKillOnDrop::new(guard);
+        if self.closed.load(Ordering::Acquire) {
+            session_guard.disarm();
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP provider has been shut down".to_owned(),
+            });
+        }
+
+        if session_guard.slot.is_none()
+            && let Err(err) = self
+                .respawn_and_handshake_locked(&mut session_guard.slot, cancel)
+                .await
+        {
+            session_guard.disarm();
+            if let Some(dead) = session_guard.slot.take() {
+                dead.terminate_tree().await;
+            }
+            return Err(err);
+        }
+
+        let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let payload = encode_jsonrpc_request(req_id, method, &params)?;
         let exchange_res = {
             let Some(sess) = session_guard.slot.as_mut() else {
                 session_guard.disarm();
                 return Err(SolenError::Transient {
                     component: "mcp_stdio",
-                    detail: "stdio MCP session is no longer running".to_owned(),
+                    detail: "stdio MCP session is unavailable".to_owned(),
                 });
             };
             let exchange = perform_stdio_exchange(
@@ -347,6 +340,7 @@ impl McpStdioProvider {
             Ok(value) => Ok(value),
             Err(err) => {
                 // Hard kill and reap the entire process tree on timeout, cancel, framing, or pipe error.
+                // Subsequent calls lazily respawn a clean session unless `shutdown()` has been called.
                 if let Some(dead) = session_guard.slot.take() {
                     dead.terminate_tree().await;
                 }
@@ -354,6 +348,113 @@ impl McpStdioProvider {
             }
         }
     }
+
+    async fn respawn_and_handshake_locked(
+        &self,
+        slot: &mut Option<StdioSession>,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<(), SolenError> {
+        let fresh = spawn_isolated_stdio(
+            &self.spawn_spec.command,
+            &self.spawn_spec.args,
+            &self.spawn_spec.env_pairs,
+            &self.spawn_spec.server_id,
+        )?;
+        *slot = Some(fresh);
+        let Some(sess) = slot.as_mut() else {
+            return Err(SolenError::Internal {
+                component: "mcp_stdio",
+                detail: "failed to store respawned stdio MCP session".to_owned(),
+            });
+        };
+        let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        handshake_session(
+            sess,
+            req_id,
+            self.timeout,
+            self.max_frame_bytes,
+            &self.provider_id,
+            cancel,
+        )
+        .await
+    }
+}
+
+fn encode_jsonrpc_request(req_id: u64, method: &str, params: &Value) -> Result<String, SolenError> {
+    let line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|_ser| SolenError::Internal {
+        component: "mcp_stdio",
+        detail: "failed to encode stdio MCP request".to_owned(),
+    })?;
+    Ok(format!("{line}\n"))
+}
+
+async fn handshake_session(
+    sess: &mut StdioSession,
+    init_req_id: u64,
+    timeout: Duration,
+    max_frame_bytes: usize,
+    provider_id: &str,
+    cancel: Option<&dyn CancelTokenPort>,
+) -> Result<(), SolenError> {
+    let init_payload = encode_jsonrpc_request(
+        init_req_id,
+        "initialize",
+        &json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "solen",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }),
+    )?;
+    let init_fut = perform_stdio_exchange(
+        sess,
+        init_payload.as_bytes(),
+        init_req_id,
+        max_frame_bytes,
+        provider_id,
+    );
+    let _init_result = race_stdio_timeout_and_cancel(timeout, cancel, init_fut).await?;
+
+    let notify_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {},
+    }))
+    .map_err(|_ser| SolenError::Internal {
+        component: "mcp_stdio",
+        detail: "failed to encode stdio MCP notification".to_owned(),
+    })?;
+    let notify_payload = format!("{notify_line}\n");
+    let write_notify = async {
+        let Some(stdin) = sess.stdin.as_mut() else {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP stdin closed".to_owned(),
+            });
+        };
+        stdin
+            .write_all(notify_payload.as_bytes())
+            .await
+            .map_err(|err| SolenError::Transient {
+                component: "mcp_stdio",
+                detail: format!("stdio write failed ({})", err.kind()),
+            })?;
+        stdin.flush().await.map_err(|err| SolenError::Transient {
+            component: "mcp_stdio",
+            detail: format!("stdio flush failed ({})", err.kind()),
+        })?;
+        Ok(Value::Null)
+    };
+    let _notified = race_stdio_timeout_and_cancel(timeout, cancel, write_notify).await?;
+    Ok(())
 }
 
 async fn perform_stdio_exchange(
@@ -483,6 +584,9 @@ impl ToolProvider for McpStdioProvider {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            // Mark permanently closed before terminating so follow-up calls fail closed
+            // instead of respawning a child after explicit shutdown or hot-reload eviction.
+            self.closed.store(true, Ordering::Release);
             self.kill_session().await;
         })
     }
@@ -876,8 +980,11 @@ while True:
                 timeout_ms: Some(1_200),
                 max_frame_bytes: Some(64 * 1024),
             },
-            allowed_tools: vec![ToolName::parse("spawn_and_hang").expect("name")],
-            read_only_tools: Vec::new(),
+            allowed_tools: vec![
+                ToolName::parse("spawn_and_hang").expect("name"),
+                ToolName::parse("env_check").expect("name"),
+            ],
+            read_only_tools: vec![ToolName::parse("env_check").expect("name")],
         };
         let hang_provider = McpStdioProvider::connect(&hang_cfg, None)
             .await
@@ -951,8 +1058,11 @@ while True:
                 timeout_ms: Some(timeout_ms),
                 max_frame_bytes: Some(64 * 1024),
             },
-            allowed_tools: vec![ToolName::parse("spawn_and_hang").expect("name")],
-            read_only_tools: Vec::new(),
+            allowed_tools: vec![
+                ToolName::parse("spawn_and_hang").expect("name"),
+                ToolName::parse("env_check").expect("name"),
+            ],
+            read_only_tools: vec![ToolName::parse("env_check").expect("name")],
         }
     }
 
@@ -982,8 +1092,12 @@ while True:
                 .expect("connect"),
         );
         let reg = Arc::new(
-            ToolRegistry::with_providers(&ToolsConfig::default(), Vec::new(), vec![provider])
-                .expect("registry"),
+            ToolRegistry::with_providers(
+                &ToolsConfig::default(),
+                Vec::new(),
+                vec![Arc::clone(&provider) as Arc<dyn ToolProvider>],
+            )
+            .expect("registry"),
         );
 
         let ext_token = CancellationToken::new();
@@ -1014,13 +1128,26 @@ while True:
         assert_pid_dead(child_pid, "cancel child").await;
         assert_pid_dead(gc_pid, "cancel grandchild").await;
 
-        // Session must be cleared so subsequent calls fail cleanly without pipe desync.
-        let follow_err = reg
-            .invoke(&ctx, "spawn_and_hang", json!({"pid_file": "unused"}))
+        // R3 regression (R2-B1): a single cancel must NOT permanently DoS the provider;
+        // subsequent normal calls lazily respawn and re-handshake a fresh isolated child.
+        let recovered = reg
+            .invoke(&ctx, "env_check", json!({}))
             .await
-            .expect_err("terminated session must reject follow-up calls cleanly");
-        assert_eq!(follow_err.kind(), ErrorKind::Transient);
+            .expect("stdio MCP must automatically recover after cancel");
+        assert!(recovered.content.contains("allowed-10001"));
+
+        // Explicit shutdown must remain permanently Fail-Closed at BOTH registry and provider layers.
         reg.shutdown().await;
+        let post_shutdown_reg_err = reg
+            .invoke(&ctx, "env_check", json!({}))
+            .await
+            .expect_err("shut down registry must reject follow-up calls");
+        assert_eq!(post_shutdown_reg_err.kind(), ErrorKind::PolicyDenied);
+        let post_shutdown_provider_err = provider
+            .call(&ctx, "env_check", json!({}))
+            .await
+            .expect_err("explicitly shut down provider must NOT respawn");
+        assert_eq!(post_shutdown_provider_err.kind(), ErrorKind::Transient);
     }
 
     #[tokio::test]
@@ -1052,8 +1179,12 @@ while True:
             default_timeout_ms: 1_500,
             ..ToolsConfig::default()
         };
-        let reg =
-            ToolRegistry::with_providers(&tools_cfg, Vec::new(), vec![provider]).expect("registry");
+        let reg = ToolRegistry::with_providers(
+            &tools_cfg,
+            Vec::new(),
+            vec![Arc::clone(&provider) as Arc<dyn ToolProvider>],
+        )
+        .expect("registry");
 
         let err = reg
             .invoke_with_cancel(
@@ -1069,6 +1200,24 @@ while True:
         // Verify BOTH child and grandchild are dead BEFORE calling shutdown().
         assert_pid_dead(child_pid, "clamped child").await;
         assert_pid_dead(gc_pid, "clamped grandchild").await;
+
+        // R3 regression (R2-B1): follow-up normal call must recover automatically after clamped timeout.
+        let recovered = reg
+            .invoke(&ctx, "env_check", json!({}))
+            .await
+            .expect("stdio MCP must automatically recover after clamped timeout");
+        assert!(recovered.content.contains("allowed-10001"));
+
         reg.shutdown().await;
+        let post_shutdown_reg_err = reg
+            .invoke(&ctx, "env_check", json!({}))
+            .await
+            .expect_err("shut down registry must reject follow-up calls");
+        assert_eq!(post_shutdown_reg_err.kind(), ErrorKind::PolicyDenied);
+        let post_shutdown_provider_err = provider
+            .call(&ctx, "env_check", json!({}))
+            .await
+            .expect_err("explicitly shut down provider must not respawn");
+        assert_eq!(post_shutdown_provider_err.kind(), ErrorKind::Transient);
     }
 }
