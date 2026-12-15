@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +43,9 @@ pub struct ConversationRecord {
     pub persona_id: Option<String>,
     /// Optional per-conversation logical model override.
     pub model_override: Option<String>,
+    /// Optional per-conversation pacing override JSON (`ConversationPacingOverride`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_json: Option<String>,
     /// Whether unsolicited/standard replies are muted for this conversation.
     pub muted: bool,
     /// Unix timestamp (seconds) of the last observed activity.
@@ -803,6 +807,58 @@ pub trait ChannelOutboundPort: Send + Sync {
         &'a self,
         message: &'a OutboundMessage,
     ) -> BoxFuture<'a, Result<Option<String>, SolenError>>;
+}
+
+/// Inbound message dispatch port decoupling Layer 1 channel adapters from Layer 2 `solen_engine`.
+pub trait InboundDispatchPort: Send + Sync {
+    /// Submits a normalized [`InboundMessage`] into the Bot dialogue pipeline.
+    fn dispatch(&self, message: InboundMessage) -> BoxFuture<'_, Result<(), SolenError>>;
+}
+
+/// Authorization outcome for a reverse `WebSocket` channel upgrade request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsAuthDecision {
+    /// Caller presented a valid constant-time verified token.
+    Authorized,
+    /// Caller lacked a token or failed constant-time verification (Fail-Closed).
+    Unauthorized,
+}
+
+/// Outbound UTF-8 text frame sink bound to a single accepted reverse `WebSocket` session.
+pub trait WsFrameSender: Send + Sync {
+    /// Enqueues a UTF-8 text frame for delivery over the active `WebSocket` connection.
+    ///
+    /// # Errors
+    /// Returns [`SolenError::Transient`] if the outbound queue is full or the session closed.
+    fn send_text(&self, payload: String) -> Result<(), SolenError>;
+    /// Requests orderly closure of the underlying `WebSocket` session.
+    fn close(&self);
+}
+
+/// Reverse `WebSocket` ingress port decoupling Layer 2 `solen_control` from Layer 1 channel adapters.
+pub trait ReverseWsIngressPort: Send + Sync {
+    /// Channel kind served by this reverse `WebSocket` endpoint.
+    fn channel_kind(&self) -> ChannelKind;
+    /// Control-plane route path (for example `"/channels/onebot/ws"`).
+    fn mount_path(&self) -> &str;
+    /// Maximum inbound `WebSocket` frame/message byte ceiling to guard against OOM.
+    fn max_frame_bytes(&self) -> usize;
+    /// Constant-time token verification using `Authorization: Bearer <token>` or `?access_token=`.
+    fn authorize<'a>(
+        &'a self,
+        authorization_header: Option<&'a str>,
+        query_access_token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<WsAuthDecision, SolenError>>;
+    /// Registers an accepted reverse `WebSocket` session and returns its unique connection ID.
+    fn on_connected(&self, sender: Arc<dyn WsFrameSender>) -> u64;
+    /// Handles a single inbound UTF-8 text frame from `connection_id`.
+    fn on_text_frame(
+        &self,
+        connection_id: u64,
+        payload: String,
+    ) -> BoxFuture<'_, Result<(), SolenError>>;
+    /// Cleans up state when `connection_id` disconnects.
+    fn on_disconnected(&self, connection_id: u64);
 }
 
 /// Safe runtime status snapshot exposed to `/api/v1/status`.

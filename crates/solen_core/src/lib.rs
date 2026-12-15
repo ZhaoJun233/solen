@@ -21,6 +21,7 @@ pub mod content;
 pub mod cron;
 pub mod error;
 pub mod migration;
+pub mod net_policy;
 pub mod policy;
 pub mod ports;
 pub mod redaction;

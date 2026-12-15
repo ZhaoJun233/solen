@@ -30,18 +30,21 @@ use solen_core::channel::ConversationKey;
 use solen_core::config::EngineSettings;
 use solen_core::error::SolenError;
 use solen_core::ports::{
-    BotControlPort, BoxFuture, InboundMessage, LlmStreamSink, MuteState, ReadinessProbe,
-    RuntimeStatusSnapshot,
+    BotControlPort, BoxFuture, InboundDispatchPort, InboundMessage, LlmStreamSink, MuteState,
+    ReadinessProbe, RuntimeStatusSnapshot,
 };
+use solen_core::redaction::redact_text_shape;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub use context::{
-    AssembledContext, assemble_context, estimate_blocks_tokens, estimate_text_tokens,
+    AssembledContext, SummaryCompactionRequest, assemble_context, estimate_blocks_tokens,
+    estimate_text_tokens,
 };
 pub use guard::{IngressDecision, IngressGuard, IngressGuardConfig};
 pub use pacing::{
-    ConversationMute, MentionKind, PacingDecision, ReplyPacingDefaults, ReplyPacingState,
+    ConversationMute, DeterministicInterjectionDecider, InterjectionDecider, MentionKind,
+    PacingDecision, PacingInput, ReplyPacingDefaults, ReplyPacingState,
 };
 #[cfg(feature = "reminders")]
 pub use reminder::{DEFAULT_REMINDER_BATCH_LIMIT, ReminderDispatcher, ReminderTickReport};
@@ -83,8 +86,11 @@ impl EngineRuntime {
     pub const fn new() -> Self {
         Self {
             pacing: ReplyPacingDefaults {
+                group_interjection_enabled: false,
                 group_interjection_probability: 20,
                 group_interjection_cooldown_secs: 30,
+                group_debounce_ms: 400,
+                group_debounce_max_messages: 8,
             },
             supervisor: None,
             ports: None,
@@ -99,11 +105,30 @@ impl EngineRuntime {
         guard: Arc<IngressGuard>,
         ports: Arc<EnginePorts>,
     ) -> Self {
-        let supervisor = Arc::new(ConversationSupervisor::new(
+        Self::with_ports_and_decider(
+            settings,
+            pacing,
+            guard,
+            ports,
+            Arc::new(DeterministicInterjectionDecider),
+        )
+    }
+
+    /// Wires a live 7-stage Bot engine runtime with an explicit deterministic [`InterjectionDecider`].
+    #[must_use]
+    pub fn with_ports_and_decider(
+        settings: EngineSettings,
+        pacing: ReplyPacingDefaults,
+        guard: Arc<IngressGuard>,
+        ports: Arc<EnginePorts>,
+        decider: Arc<dyn InterjectionDecider>,
+    ) -> Self {
+        let supervisor = Arc::new(ConversationSupervisor::with_decider(
             settings,
             pacing,
             guard,
             Arc::clone(&ports),
+            decider,
         ));
         Self {
             pacing,
@@ -189,11 +214,49 @@ impl EngineRuntime {
         }
     }
 
+    /// Starts the periodic `inbound_dedup` TTL cleanup task bound to this runtime's lifecycle.
+    pub fn start_dedup_pruner(&self, interval: Duration, ttl_secs: i64) {
+        if let Some(sup) = &self.supervisor {
+            sup.start_dedup_pruner(interval, ttl_secs);
+        }
+    }
+
+    /// Prunes expired `inbound_dedup` rows older than `now_unix - ttl_secs`.
+    ///
+    /// # Errors
+    /// Propagates storage errors from `DedupRepo::prune_before`.
+    pub async fn prune_expired_dedup(&self, ttl_secs: i64) -> Result<u64, SolenError> {
+        match &self.supervisor {
+            Some(sup) => sup.prune_expired_dedup(ttl_secs).await,
+            None => Ok(0),
+        }
+    }
+
     /// Gracefully drains inflight turns up to `grace`, cancels stragglers, and joins all tasks.
     pub async fn shutdown(&self, grace: Duration) {
         if let Some(sup) = &self.supervisor {
             sup.shutdown(grace).await;
         }
+    }
+}
+
+impl InboundDispatchPort for EngineRuntime {
+    fn dispatch(&self, message: InboundMessage) -> BoxFuture<'_, Result<(), SolenError>> {
+        Box::pin(async move {
+            let scope_redacted = redact_text_shape(message.conversation_key.as_str());
+            match self.submit(message, None, None).await {
+                Ok(_rx) => Ok(()),
+                Err(SolenError::PolicyDenied { reason, .. }) => {
+                    aster_forge_logging::debug!(
+                        scope = %scope_redacted,
+                        reason = reason,
+                        "inbound channel event rejected by ingress policy"
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        })
     }
 }
 
@@ -271,7 +334,7 @@ impl BotControlPort for EngineRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -320,7 +383,7 @@ mod tests {
         messages: Mutex<Vec<StoredMessage>>,
         summaries: Mutex<BTreeMap<String, ConversationSummary>>,
         facts: Mutex<Vec<MemoryFact>>,
-        dedup: Mutex<BTreeSet<(ChannelKind, String)>>,
+        dedup: Mutex<BTreeMap<(ChannelKind, String), i64>>,
         rules: Mutex<Vec<AccessRule>>,
         sent_outbound: Mutex<Vec<OutboundMessage>>,
         next_msg_id: AtomicI64,
@@ -469,23 +532,27 @@ mod tests {
             &'a self,
             channel: ChannelKind,
             event_key: &'a str,
-            _seen_unix: i64,
+            seen_unix: i64,
         ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
             Box::pin(async move {
-                let inserted = self
-                    .dedup
-                    .lock()
-                    .expect("lock")
-                    .insert((channel, event_key.to_owned()));
-                Ok(if inserted {
-                    DedupStatus::Fresh
+                let mut guard = self.dedup.lock().expect("lock");
+                let key = (channel, event_key.to_owned());
+                if let std::collections::btree_map::Entry::Vacant(entry) = guard.entry(key) {
+                    entry.insert(seen_unix);
+                    Ok(DedupStatus::Fresh)
                 } else {
-                    DedupStatus::Duplicate
-                })
+                    Ok(DedupStatus::Duplicate)
+                }
             })
         }
-        fn prune_before(&self, _cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
-            Box::pin(async { Ok(0) })
+        fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
+            Box::pin(async move {
+                let mut guard = self.dedup.lock().expect("lock");
+                let before = guard.len();
+                guard.retain(|_, seen| *seen >= cutoff_unix);
+                let removed = before.saturating_sub(guard.len());
+                Ok(u64::try_from(removed).unwrap_or(0))
+            })
         }
     }
 
@@ -678,7 +745,8 @@ mod tests {
             tools: None,
             time_source: clock,
         });
-        EngineRuntime::with_ports(settings, ReplyPacingDefaults::default(), guard, ports)
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        EngineRuntime::with_ports(settings, pacing, guard, ports)
     }
 
     fn local_msg(
@@ -816,6 +884,7 @@ mod tests {
         let clock = Arc::new(VirtualClock::new(1_700_000_000));
         let settings = EngineSettings {
             mailbox_capacity: 2,
+            group_debounce_ms: 0,
             ..EngineSettings::default()
         };
         let engine = build_engine(settings, &repos, llm, clock);
@@ -1664,7 +1733,7 @@ mod tests {
                 .dedup
                 .lock()
                 .expect("lock")
-                .contains(&(ChannelKind::Local, "rl-evt-2".to_owned()))
+                .contains_key(&(ChannelKind::Local, "rl-evt-2".to_owned()))
         );
         assert!(matches!(
             guard.check(&m2, 1_002).await.expect("retry after refill"),
@@ -2076,5 +2145,308 @@ mod tests {
             .await
             .expect("dispatcher stops within 2s")
             .expect("dispatcher joins cleanly");
+    }
+
+    struct InspectingLlm {
+        requests: Mutex<Vec<LlmRequest>>,
+        fast_delay_ms: u64,
+        fast_active: AtomicUsize,
+        fast_max_concurrent: AtomicUsize,
+        fail_fast: std::sync::atomic::AtomicBool,
+    }
+
+    impl LlmProviderPort for InspectingLlm {
+        fn provider_id(&self) -> &'static str {
+            "inspecting_llm"
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            let req = request.clone();
+            Box::pin(async move {
+                self.requests.lock().expect("lock").push(req.clone());
+                if req.model_alias == "fast" {
+                    let cur = self
+                        .fast_active
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    let _ = self.fast_max_concurrent.fetch_max(cur, Ordering::AcqRel);
+                    if self.fast_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(self.fast_delay_ms)).await;
+                    }
+                    self.fast_active.fetch_sub(1, Ordering::AcqRel);
+                    if self.fail_fast.load(Ordering::Acquire) {
+                        return Err(SolenError::Transient {
+                            component: "providers",
+                            detail: "fast summary provider down".to_owned(),
+                        });
+                    }
+                    return Ok(LlmResponse {
+                        provider_id: "inspecting_llm".to_owned(),
+                        model: "fast".to_owned(),
+                        text: "compact rolling summary".to_owned(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                Ok(LlmResponse {
+                    provider_id: "inspecting_llm".to_owned(),
+                    model: req.model_alias,
+                    text: "ok-reply".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    fn first_text(msg: Option<&solen_core::ports::LlmMessage>) -> &str {
+        msg.and_then(|m| m.blocks.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::QuoteRef { .. }
+                | ContentBlock::ImageRef { .. }
+                | ContentBlock::Image { .. } => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn group_burst_debounce_coalesces_messages_and_honors_conversation_overrides() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let conv_key = ConversationKey::parse("local:grp-burst").expect("key");
+        repos
+            .upsert(&ConversationRecord {
+                conversation_key: conv_key,
+                channel_kind: ChannelKind::Local,
+                title_masked: "grp".to_owned(),
+                persona_id: Some("concise-mentor".to_owned()),
+                model_override: Some("smart-alias".to_owned()),
+                pacing_json: Some(r#"{"debounce_ms":80,"debounce_max_messages":3}"#.to_owned()),
+                muted: false,
+                last_active_unix: 10_000,
+            })
+            .await
+            .expect("seed conversation override");
+
+        let llm = Arc::new(InspectingLlm {
+            requests: Mutex::new(Vec::new()),
+            fast_delay_ms: 0,
+            fast_active: AtomicUsize::new(0),
+            fast_max_concurrent: AtomicUsize::new(0),
+            fail_fast: std::sync::atomic::AtomicBool::new(false),
+        });
+        let clock = Arc::new(VirtualClock::new(10_000));
+        let engine = build_engine(
+            EngineSettings {
+                group_debounce_ms: 400,
+                group_debounce_max_messages: 8,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::clone(&llm) as Arc<dyn LlmProviderPort>,
+            clock,
+        );
+
+        let rx1 = engine
+            .submit(
+                local_msg(
+                    "local:grp-burst",
+                    "b1",
+                    "part one",
+                    ChatVisibility::Group,
+                    MentionKind::Addressed,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("submit b1");
+        let rx2 = engine
+            .submit(
+                local_msg(
+                    "local:grp-burst",
+                    "b2",
+                    "part two",
+                    ChatVisibility::Group,
+                    MentionKind::Ambient,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("submit b2");
+        let rx3 = engine
+            .submit(
+                local_msg(
+                    "local:grp-burst",
+                    "b3",
+                    "part three",
+                    ChatVisibility::Group,
+                    MentionKind::Ambient,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("submit b3");
+
+        for rx in [rx1, rx2, rx3] {
+            assert!(matches!(
+                rx.await.expect("rx"),
+                Ok(TurnOutcome::Replied { .. })
+            ));
+        }
+
+        let reqs = llm.requests.lock().expect("lock").clone();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "expected 3 burst messages to coalesce into 1 LLM call"
+        );
+        let first_req = reqs.first().expect("first request");
+        assert_eq!(first_req.model_alias, "smart-alias");
+        assert!(first_text(first_req.messages.first()).contains("concise-mentor"));
+        let user_text = first_text(first_req.messages.last());
+        assert!(
+            user_text.contains("part one")
+                && user_text.contains("part two")
+                && user_text.contains("part three")
+        );
+
+        engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn rolling_summary_is_non_reentrant_non_blocking_on_failure_and_never_pollutes_facts() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let llm = Arc::new(InspectingLlm {
+            requests: Mutex::new(Vec::new()),
+            fast_delay_ms: 80,
+            fast_active: AtomicUsize::new(0),
+            fast_max_concurrent: AtomicUsize::new(0),
+            fail_fast: std::sync::atomic::AtomicBool::new(true),
+        });
+        let clock = Arc::new(VirtualClock::new(20_000));
+        let engine = build_engine(
+            EngineSettings {
+                summary_trigger_messages: 2,
+                summary_max_concurrency: 2,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::clone(&llm) as Arc<dyn LlmProviderPort>,
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+        );
+
+        // Even while fast summary model fails, main turns MUST still succeed unblocked.
+        for idx in 1..=3_u32 {
+            let outcome = engine
+                .handle_message(
+                    local_msg(
+                        "local:reentry",
+                        &format!("re-{idx}"),
+                        &format!("turn {idx}"),
+                        ChatVisibility::Direct,
+                        MentionKind::Addressed,
+                    ),
+                    None,
+                    None,
+                )
+                .await
+                .expect("main turn must not fail when fast summary fails");
+            assert!(matches!(outcome, TurnOutcome::Replied { .. }));
+        }
+
+        // Wait for failed summary task to finish, then flip fast provider healthy and run 2 rapid turns.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        llm.fail_fast.store(false, Ordering::Release);
+        for idx in 4..=5_u32 {
+            let outcome = engine
+                .handle_message(
+                    local_msg(
+                        "local:reentry",
+                        &format!("re-{idx}"),
+                        &format!("turn {idx}"),
+                        ChatVisibility::Direct,
+                        MentionKind::Addressed,
+                    ),
+                    None,
+                    None,
+                )
+                .await
+                .expect("turn succeeds");
+            assert!(matches!(outcome, TurnOutcome::Replied { .. }));
+        }
+
+        engine.shutdown(Duration::from_secs(2)).await;
+
+        // Per-conversation reentrancy guard guarantees at most 1 concurrent fast summary for this scope.
+        assert_eq!(llm.fast_max_concurrent.load(Ordering::Acquire), 1);
+        let key = ConversationKey::parse("local:reentry").expect("key");
+        assert!(
+            repos
+                .get_summary(&key)
+                .await
+                .expect("get summary")
+                .is_some()
+        );
+        // Rolling summary compaction must NEVER write silently into `memory_facts`.
+        assert!(repos.facts.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn periodic_dedup_pruner_cleans_expired_entries_and_joins_on_shutdown() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let clock = Arc::new(VirtualClock::new(100_000));
+        let engine = build_engine(
+            EngineSettings {
+                inbound_dedup_ttl_secs: 60,
+                ..EngineSettings::default()
+            },
+            &repos,
+            Arc::new(MockLlm {
+                mode: MockLlmMode::Echo,
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+        );
+        engine.start_dedup_pruner(Duration::from_millis(20), 60);
+
+        let _ = engine
+            .handle_message(
+                local_msg(
+                    "local:dedup-ttl",
+                    "old-evt-1",
+                    "hello",
+                    ChatVisibility::Direct,
+                    MentionKind::Addressed,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("initial turn");
+        assert_eq!(repos.dedup.lock().expect("lock").len(), 1);
+
+        clock.advance(61);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !repos.dedup.lock().expect("lock").is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("periodic dedup pruner must remove expired rows");
+
+        engine.shutdown(Duration::from_secs(2)).await;
     }
 }

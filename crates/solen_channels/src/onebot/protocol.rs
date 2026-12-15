@@ -1,0 +1,702 @@
+//! Pure `OneBot` v11 protocol parsing (array segments, CQ-code strings, meta events, API echoes)
+//! and outbound payload encoding. Zero network or filesystem IO.
+
+use serde_json::{Value, json};
+use solen_core::channel::ConversationKey;
+use solen_core::error::SolenError;
+use solen_core::policy::ChatVisibility;
+
+/// Normalized `OneBot` v11 message segment extracted from either array or CQ-code payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneBotSegment {
+    /// Plain UTF-8 text segment.
+    Text(String),
+    /// `@` mention segment (`qq` may be numeric string or `"all"`).
+    At {
+        /// Mentioned user identifier.
+        qq: String,
+    },
+    /// Reply / quote segment referencing an earlier message ID.
+    Reply {
+        /// Referenced platform message identifier.
+        message_id: String,
+    },
+    /// Remote image segment awaiting SSRF-guarded bounded fetch.
+    Image {
+        /// Candidate HTTP(S) image URL.
+        url: String,
+    },
+    /// Non-target media segment (`record`, `video`, `file`, `forward`, etc.) safely degraded.
+    Unsupported {
+        /// Segment type name (never triggers ASR/TTS or media downloads).
+        kind: String,
+    },
+}
+
+/// Target scope of an inbound `OneBot` v11 message event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneBotMessageScope {
+    /// Group chat identified by numeric/string `group_id`.
+    Group {
+        /// Group identifier.
+        group_id: String,
+    },
+    /// Direct private message.
+    Private,
+}
+
+/// Parsed `OneBot` v11 inbound message event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneBotMessageEvent {
+    /// Bot's own platform ID reported by the `OneBot` server.
+    pub self_id: String,
+    /// Platform-native message identifier.
+    pub message_id: String,
+    /// Group vs private scope.
+    pub scope: OneBotMessageScope,
+    /// Sender platform user ID.
+    pub user_id: String,
+    /// Sender display label (group card -> nickname -> `user_id`).
+    pub sender_name: String,
+    /// Ordered parsed segments.
+    pub segments: Vec<OneBotSegment>,
+}
+
+impl OneBotMessageEvent {
+    /// Builds the canonical private-domain [`ConversationKey`] (`group:<id>` or `dm:<id>`).
+    ///
+    /// # Errors
+    /// Returns [`SolenError::Permanent`] if the resulting key fails `ConversationKey` invariants.
+    pub fn conversation_key(&self) -> Result<ConversationKey, SolenError> {
+        let raw = match &self.scope {
+            OneBotMessageScope::Group { group_id } => format!("group:{group_id}"),
+            OneBotMessageScope::Private => format!("dm:{}", self.user_id),
+        };
+        ConversationKey::parse(raw).map_err(|err| SolenError::Permanent {
+            component: "channels",
+            detail: format!("invalid onebot conversation key: {err}"),
+        })
+    }
+
+    /// Maps the `OneBot` scope into Solen's [`ChatVisibility`].
+    #[must_use]
+    pub const fn visibility(&self) -> ChatVisibility {
+        match self.scope {
+            OneBotMessageScope::Group { .. } => ChatVisibility::Group,
+            OneBotMessageScope::Private => ChatVisibility::Direct,
+        }
+    }
+
+    /// Returns `true` when this message originated from the Bot itself (`self_id` loop guard).
+    #[must_use]
+    pub fn is_self_echo(&self, configured_self_id: Option<&str>) -> bool {
+        if !self.self_id.is_empty() && self.user_id == self.self_id {
+            return true;
+        }
+        configured_self_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| id == self.user_id)
+    }
+
+    /// Returns `true` when this message is a private DM or explicitly `@` mentions the Bot.
+    #[must_use]
+    pub fn mentions_bot(&self, configured_self_id: Option<&str>) -> bool {
+        if matches!(self.scope, OneBotMessageScope::Private) {
+            return true;
+        }
+        let target_self = if self.self_id.is_empty() {
+            configured_self_id.map(str::trim).unwrap_or_default()
+        } else {
+            self.self_id.as_str()
+        };
+        if target_self.is_empty() {
+            return false;
+        }
+        self.segments
+            .iter()
+            .any(|seg| matches!(seg, OneBotSegment::At { qq } if qq == target_self))
+    }
+
+    /// Builds a deterministic idempotency key (`onebot:msg:<message_id>`) for two-layer dedup.
+    #[must_use]
+    pub fn event_id(&self) -> String {
+        format!("onebot:msg:{}", self.message_id)
+    }
+}
+
+/// Parsed `OneBot` v11 heartbeat or lifecycle meta event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneBotMetaEvent {
+    /// Bot `self_id` if present.
+    pub self_id: Option<String>,
+    /// Meta sub-type (`heartbeat`, `lifecycle`, etc.).
+    pub sub_type: String,
+    /// Optional heartbeat interval in milliseconds.
+    pub interval_ms: Option<u64>,
+    /// Reported online status (`None` if omitted).
+    pub online: Option<bool>,
+}
+
+/// Parsed `OneBot` v11 API call response correlated via `echo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneBotApiResponse {
+    /// Correlation token echoed back by the `OneBot` server.
+    pub echo: String,
+    /// Response status (`"ok"` or `"failed"`).
+    pub status: String,
+    /// Numeric return code (`0` indicates success).
+    pub retcode: i64,
+    /// Response `data` JSON payload.
+    pub data: Value,
+}
+
+/// Top-level classification of an inbound `OneBot` v11 JSON frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneBotFrame {
+    /// Inbound user/group message event.
+    Message(OneBotMessageEvent),
+    /// Heartbeat or lifecycle meta event.
+    Meta(OneBotMetaEvent),
+    /// Correlated response to a `WebSocket` API action request.
+    ApiResponse(OneBotApiResponse),
+    /// Non-message, notice, request, or unrecognized/malformed frame safely ignored.
+    Ignored,
+}
+
+/// Parses a raw UTF-8 `OneBot` v11 JSON frame safely without ever panicking.
+#[must_use]
+pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return OneBotFrame::Ignored;
+    };
+    let Some(obj) = value.as_object() else {
+        return OneBotFrame::Ignored;
+    };
+
+    // Correlated WebSocket API action response carries `echo` + `retcode`.
+    if let Some(echo) = obj.get("echo").and_then(json_scalar_to_string)
+        && !echo.is_empty()
+        && obj.contains_key("retcode")
+    {
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("failed")
+            .to_owned();
+        let retcode = obj.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
+        let data = obj.get("data").cloned().unwrap_or(Value::Null);
+        return OneBotFrame::ApiResponse(OneBotApiResponse {
+            echo,
+            status,
+            retcode,
+            data,
+        });
+    }
+
+    let Some(post_type) = obj.get("post_type").and_then(Value::as_str) else {
+        return OneBotFrame::Ignored;
+    };
+
+    match post_type {
+        "meta_event" => parse_meta_event(obj),
+        "message" => parse_message_event(obj).map_or(OneBotFrame::Ignored, OneBotFrame::Message),
+        _ => OneBotFrame::Ignored,
+    }
+}
+
+fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
+    let self_id = obj.get("self_id").and_then(json_scalar_to_string);
+    let sub_type = obj
+        .get("meta_event_type")
+        .or_else(|| obj.get("sub_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let interval_ms = obj.get("interval").and_then(Value::as_u64);
+    let online = obj.get("status").and_then(Value::as_object).and_then(|st| {
+        st.get("online")
+            .and_then(Value::as_bool)
+            .or_else(|| st.get("good").and_then(Value::as_bool))
+    });
+    OneBotFrame::Meta(OneBotMetaEvent {
+        self_id,
+        sub_type,
+        interval_ms,
+        online,
+    })
+}
+
+fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMessageEvent> {
+    let message_type = obj.get("message_type").and_then(Value::as_str)?;
+    let scope = match message_type {
+        "group" => {
+            let group_id = obj.get("group_id").and_then(json_scalar_to_string)?;
+            if group_id.is_empty() {
+                return None;
+            }
+            OneBotMessageScope::Group { group_id }
+        }
+        "private" => OneBotMessageScope::Private,
+        _ => return None,
+    };
+
+    let user_id = obj.get("user_id").and_then(json_scalar_to_string)?;
+    if user_id.is_empty() {
+        return None;
+    }
+    let message_id = obj.get("message_id").and_then(json_scalar_to_string)?;
+    if message_id.is_empty() {
+        return None;
+    }
+    let self_id = obj
+        .get("self_id")
+        .and_then(json_scalar_to_string)
+        .unwrap_or_default();
+
+    let sender_name = obj
+        .get("sender")
+        .and_then(Value::as_object)
+        .and_then(|sender| {
+            sender
+                .get("card")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    sender
+                        .get("nickname")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .unwrap_or(user_id.as_str())
+        .to_owned();
+
+    let segments = match obj.get("message") {
+        Some(Value::Array(items)) => parse_array_segments(items),
+        Some(Value::String(cq_text)) => parse_cq_string(cq_text),
+        _ => obj
+            .get("raw_message")
+            .and_then(Value::as_str)
+            .map_or_else(Vec::new, parse_cq_string),
+    };
+
+    Some(OneBotMessageEvent {
+        self_id,
+        message_id,
+        scope,
+        user_id,
+        sender_name,
+        segments,
+    })
+}
+
+/// Parses an `OneBot` v11 message value (`Value::Array` or `Value::String`) into segments.
+#[must_use]
+pub fn parse_message_value(value: &Value) -> Vec<OneBotSegment> {
+    match value {
+        Value::Array(items) => parse_array_segments(items),
+        Value::String(raw) => parse_cq_string(raw),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Vec::new(),
+    }
+}
+
+fn parse_array_segments(items: &[Value]) -> Vec<OneBotSegment> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let data = obj.get("data").and_then(Value::as_object);
+        if let Some(seg) = classify_segment(kind, |field| {
+            data.and_then(|map| map.get(field))
+                .and_then(json_scalar_to_string)
+        }) {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+/// Parses a CQ-code formatted `OneBot` v11 message string safely without string slicing panics.
+#[must_use]
+pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
+    let mut segments = Vec::new();
+    let mut text_buf = String::new();
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '[' && peek_starts_with_cq(&mut chars) {
+            // Consume "CQ:" prefix.
+            let _ = chars.next();
+            let _ = chars.next();
+            let _ = chars.next();
+
+            let mut tag_body = String::new();
+            let mut closed = false;
+            for next_ch in chars.by_ref() {
+                if next_ch == ']' {
+                    closed = true;
+                    break;
+                }
+                tag_body.push(next_ch);
+            }
+            if !closed {
+                text_buf.push_str("[CQ:");
+                text_buf.push_str(&tag_body);
+                continue;
+            }
+            if !text_buf.is_empty() {
+                segments.push(OneBotSegment::Text(unescape_cq_text(&text_buf)));
+                text_buf.clear();
+            }
+            if let Some(seg) = parse_cq_tag_body(&tag_body) {
+                segments.push(seg);
+            }
+        } else {
+            text_buf.push(ch);
+        }
+    }
+    if !text_buf.is_empty() {
+        segments.push(OneBotSegment::Text(unescape_cq_text(&text_buf)));
+    }
+    segments
+}
+
+fn peek_starts_with_cq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut clone = chars.clone();
+    matches!(
+        (clone.next(), clone.next(), clone.next()),
+        (Some('C'), Some('Q'), Some(':'))
+    )
+}
+
+fn parse_cq_tag_body(body: &str) -> Option<OneBotSegment> {
+    let mut parts = body.split(',');
+    let kind = parts.next()?.trim();
+    if kind.is_empty() {
+        return None;
+    }
+    let mut params: Vec<(&str, String)> = Vec::new();
+    for pair in parts {
+        if let Some((k, v)) = pair.split_once('=') {
+            params.push((k.trim(), unescape_cq_param(v)));
+        }
+    }
+    classify_segment(kind, |field| {
+        params
+            .iter()
+            .find(|(k, _)| *k == field)
+            .map(|(_, v)| v.clone())
+    })
+}
+
+fn classify_segment<F>(kind: &str, mut get_field: F) -> Option<OneBotSegment>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    match kind {
+        "text" => {
+            let text = get_field("text").unwrap_or_default();
+            if text.is_empty() {
+                None
+            } else {
+                Some(OneBotSegment::Text(text))
+            }
+        }
+        "at" => {
+            let qq = get_field("qq").unwrap_or_default();
+            let trimmed = qq.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(OneBotSegment::At {
+                    qq: trimmed.to_owned(),
+                })
+            }
+        }
+        "reply" => {
+            let id = get_field("id").unwrap_or_default();
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(OneBotSegment::Reply {
+                    message_id: trimmed.to_owned(),
+                })
+            }
+        }
+        "image" => {
+            let candidate = get_field("url")
+                .filter(|u| !u.trim().is_empty())
+                .or_else(|| get_field("file").filter(|u| !u.trim().is_empty()))?;
+            Some(OneBotSegment::Image {
+                url: candidate.trim().to_owned(),
+            })
+        }
+        other => Some(OneBotSegment::Unsupported {
+            kind: other.to_owned(),
+        }),
+    }
+}
+
+/// Converts a non-target `OneBot` segment type into a concise safe placeholder (never ASR/TTS).
+#[must_use]
+pub fn unsupported_segment_placeholder(kind: &str) -> &'static str {
+    match kind {
+        "record" | "voice" => "[voice message omitted]",
+        "video" => "[video omitted]",
+        "file" => "[file omitted]",
+        "forward" => "[forwarded messages omitted]",
+        "face" | "mface" => "[sticker]",
+        _ => "[unsupported attachment omitted]",
+    }
+}
+
+/// Builds a bounded plain-text preview from `get_msg` response segments for `ContentBlock::QuoteRef`.
+#[must_use]
+pub fn extract_quote_preview(segments: &[OneBotSegment], max_chars: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    for seg in segments {
+        match seg {
+            OneBotSegment::Text(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            OneBotSegment::Image { .. } => parts.push("[image]".to_owned()),
+            OneBotSegment::Unsupported { kind } => {
+                parts.push(unsupported_segment_placeholder(kind).to_owned());
+            }
+            OneBotSegment::At { .. } | OneBotSegment::Reply { .. } => {}
+        }
+    }
+    let joined = parts.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Parses a target `(action, id_field, target_id)` from a canonical `OneBot` [`ConversationKey`].
+///
+/// Strictly rejects `official:` keys and unrecognized prefixes (Fail-Closed).
+///
+/// # Errors
+/// Returns [`SolenError::PolicyDenied`] for `official:` keys or [`SolenError::Permanent`] for unknown formats.
+pub fn resolve_outbound_target(
+    key: &ConversationKey,
+) -> Result<(&'static str, &'static str, i64), SolenError> {
+    if key.is_official() {
+        return Err(SolenError::PolicyDenied {
+            component: "channels",
+            reason: "official_domain_forbidden_on_onebot",
+        });
+    }
+    let raw = key.as_str();
+    if let Some(id_str) = raw.strip_prefix("group:") {
+        let group_id = parse_positive_id(id_str, "group_id")?;
+        return Ok(("send_group_msg", "group_id", group_id));
+    }
+    if let Some(id_str) = raw
+        .strip_prefix("dm:")
+        .or_else(|| raw.strip_prefix("private:"))
+    {
+        let user_id = parse_positive_id(id_str, "user_id")?;
+        return Ok(("send_private_msg", "user_id", user_id));
+    }
+    Err(SolenError::Permanent {
+        component: "channels",
+        detail: "unsupported onebot conversation key prefix (expected group:<id> or dm:<id>)"
+            .to_owned(),
+    })
+}
+
+fn parse_positive_id(raw: &str, label: &str) -> Result<i64, SolenError> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| SolenError::Permanent {
+            component: "channels",
+            detail: format!("invalid numeric onebot {label}"),
+        })
+}
+
+/// Encodes an outbound `OneBot` v11 message array with optional leading `reply` segment.
+#[must_use]
+pub fn encode_outbound_segments(reply_to_message_id: Option<&str>, text: &str) -> Value {
+    let mut segs = Vec::with_capacity(2);
+    if let Some(reply_id) = reply_to_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        segs.push(json!({
+            "type": "reply",
+            "data": { "id": reply_id }
+        }));
+    }
+    segs.push(json!({
+        "type": "text",
+        "data": { "text": text }
+    }));
+    Value::Array(segs)
+}
+
+fn json_scalar_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn unescape_cq_text(raw: &str) -> String {
+    raw.replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&amp;", "&")
+}
+
+fn unescape_cq_param(raw: &str) -> String {
+    raw.replace("&#44;", ",")
+        .replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use solen_core::channel::ConversationKey;
+
+    use super::{
+        OneBotFrame, OneBotMessageScope, OneBotSegment, extract_quote_preview, parse_cq_string,
+        parse_onebot_frame, resolve_outbound_target, unsupported_segment_placeholder,
+    };
+
+    #[test]
+    fn parses_array_and_cq_messages_mentions_replies_images_and_self_loop() {
+        let array_json = r#"{
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10000,
+            "group_id": 10001,
+            "user_id": 10002,
+            "message_id": 5001,
+            "sender": {"card": "GroupCard", "nickname": "Nick"},
+            "message": [
+                {"type": "reply", "data": {"id": "4999"}},
+                {"type": "at", "data": {"qq": "10000"}},
+                {"type": "text", "data": {"text": " check this "}},
+                {"type": "image", "data": {"url": "https://example.com/a.png"}},
+                {"type": "record", "data": {"file": "voice.amr"}}
+            ]
+        }"#;
+        let OneBotFrame::Message(evt) = parse_onebot_frame(array_json) else {
+            panic!("expected message frame");
+        };
+        assert_eq!(
+            evt.scope,
+            OneBotMessageScope::Group {
+                group_id: "10001".to_owned()
+            }
+        );
+        assert_eq!(evt.sender_name, "GroupCard");
+        assert!(evt.mentions_bot(None));
+        assert!(!evt.is_self_echo(None));
+        assert_eq!(evt.event_id(), "onebot:msg:5001");
+        assert_eq!(evt.conversation_key().expect("key").as_str(), "group:10001");
+        assert_eq!(evt.segments.len(), 5);
+        assert_eq!(
+            unsupported_segment_placeholder("record"),
+            "[voice message omitted]"
+        );
+
+        // Self-echo event must be flagged.
+        let self_json = r#"{
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10000,
+            "group_id": 10001,
+            "user_id": 10000,
+            "message_id": 5002,
+            "message": "echo"
+        }"#;
+        let OneBotFrame::Message(self_evt) = parse_onebot_frame(self_json) else {
+            panic!("expected self message frame");
+        };
+        assert!(self_evt.is_self_echo(None));
+
+        // CQ string parsing with escaped characters.
+        let cq = parse_cq_string(
+            "[CQ:reply,id=42][CQ:at,qq=10000] hi &#91;ok&#93; [CQ:image,url=https://example.com/x.jpg&#44;1] [CQ:video,file=a.mp4]",
+        );
+        assert!(matches!(
+            cq.first(),
+            Some(OneBotSegment::Reply { message_id }) if message_id == "42"
+        ));
+        assert!(matches!(
+            cq.get(1),
+            Some(OneBotSegment::At { qq }) if qq == "10000"
+        ));
+        assert!(matches!(
+            cq.get(2),
+            Some(OneBotSegment::Text(t)) if t.contains("[ok]")
+        ));
+        assert!(matches!(
+            cq.get(3),
+            Some(OneBotSegment::Image { url }) if url == "https://example.com/x.jpg,1"
+        ));
+        assert!(matches!(
+            cq.get(5),
+            Some(OneBotSegment::Unsupported { kind }) if kind == "video"
+        ));
+        assert!(extract_quote_preview(&cq, 120).is_some());
+    }
+
+    #[test]
+    fn safely_ignores_malformed_and_unknown_frames_and_rejects_official_targets() {
+        assert_eq!(parse_onebot_frame("{not-json"), OneBotFrame::Ignored);
+        assert_eq!(
+            parse_onebot_frame(r#"{"post_type":"notice","notice_type":"group_increase"}"#),
+            OneBotFrame::Ignored
+        );
+        assert!(matches!(
+            parse_onebot_frame(
+                r#"{"post_type":"meta_event","meta_event_type":"heartbeat","self_id":10000,"interval":5000,"status":{"online":true}}"#
+            ),
+            OneBotFrame::Meta(_)
+        ));
+        assert!(matches!(
+            parse_onebot_frame(
+                r#"{"echo":"req-1","status":"ok","retcode":0,"data":{"message_id":77}}"#
+            ),
+            OneBotFrame::ApiResponse(_)
+        ));
+
+        let official = ConversationKey::parse("official:group:10001").expect("official key");
+        assert!(resolve_outbound_target(&official).is_err());
+
+        let group = ConversationKey::parse("group:10001").expect("group key");
+        assert_eq!(
+            resolve_outbound_target(&group).expect("group target"),
+            ("send_group_msg", "group_id", 10_001)
+        );
+        let dm = ConversationKey::parse("dm:10002").expect("dm key");
+        assert_eq!(
+            resolve_outbound_target(&dm).expect("dm target"),
+            ("send_private_msg", "user_id", 10_002)
+        );
+    }
+}

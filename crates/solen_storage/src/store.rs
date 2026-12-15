@@ -423,7 +423,7 @@ impl ConversationRepo for SolenStorage {
                 .query_one_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
                     "SELECT conversation_key, channel_kind, title_masked, persona_id, \
-                     model_override, muted, last_active_unix \
+                     model_override, pacing_json, muted, last_active_unix \
                      FROM conversations WHERE conversation_key = ?",
                     vec![key.as_str().into()],
                 ))
@@ -437,8 +437,9 @@ impl ConversationRepo for SolenStorage {
             let title_masked: String = row.try_get_by_index(2).map_err(map_sea_err)?;
             let persona_id: Option<String> = row.try_get_by_index(3).map_err(map_sea_err)?;
             let model_override: Option<String> = row.try_get_by_index(4).map_err(map_sea_err)?;
-            let muted_int: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
-            let last_active_unix: i64 = row.try_get_by_index(6).map_err(map_sea_err)?;
+            let pacing_json: Option<String> = row.try_get_by_index(5).map_err(map_sea_err)?;
+            let muted_int: i64 = row.try_get_by_index(6).map_err(map_sea_err)?;
+            let last_active_unix: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
 
             let conversation_key =
                 ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
@@ -452,6 +453,7 @@ impl ConversationRepo for SolenStorage {
                 title_masked,
                 persona_id,
                 model_override,
+                pacing_json,
                 muted: muted_int != 0,
                 last_active_unix,
             }))
@@ -483,13 +485,14 @@ impl ConversationRepo for SolenStorage {
                         txn.execute_raw(Statement::from_sql_and_values(
                             DatabaseBackend::Sqlite,
                             "INSERT INTO conversations \
-                             (conversation_key, channel_kind, title_masked, persona_id, model_override, muted, last_active_unix) \
-                             VALUES (?, ?, ?, ?, ?, ?, ?) \
+                             (conversation_key, channel_kind, title_masked, persona_id, model_override, pacing_json, muted, last_active_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                              ON CONFLICT(conversation_key) DO UPDATE SET \
                                 channel_kind = excluded.channel_kind, \
                                 title_masked = excluded.title_masked, \
                                 persona_id = excluded.persona_id, \
                                 model_override = excluded.model_override, \
+                                pacing_json = excluded.pacing_json, \
                                 muted = excluded.muted, \
                                 last_active_unix = excluded.last_active_unix",
                             vec![
@@ -498,6 +501,7 @@ impl ConversationRepo for SolenStorage {
                                 record.title_masked.into(),
                                 opt_str_value(record.persona_id),
                                 opt_str_value(record.model_override),
+                                opt_str_value(record.pacing_json),
                                 muted_int.into(),
                                 record.last_active_unix.into(),
                             ],

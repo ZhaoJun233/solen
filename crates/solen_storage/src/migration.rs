@@ -6,7 +6,7 @@ use sea_orm_migration::async_trait::async_trait;
 use sea_orm_migration::prelude::*;
 
 /// Highest `meta.schema_version` supported by this binary; newer databases fail closed on open.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Key stored in the `meta` table holding the integer schema version.
 pub const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 
@@ -22,11 +22,15 @@ impl MigratorTrait for SolenMigrator {
                 Box::new(InitCoreTablesMigration),
                 Box::new(ScheduledJobsMigration),
                 Box::new(ScheduledJobsV2Migration),
+                Box::new(ConversationPacingJsonMigration),
             ]
         }
         #[cfg(not(feature = "reminders"))]
         {
-            vec![Box::new(InitCoreTablesMigration)]
+            vec![
+                Box::new(InitCoreTablesMigration),
+                Box::new(ConversationPacingJsonMigration),
+            ]
         }
     }
 }
@@ -330,6 +334,31 @@ impl MigrationTrait for ScheduledJobsV2Migration {
                 ON scheduled_jobs (conversation_key, enabled, next_run_at)",
         )
         .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Err(DbErr::Migration(
+            "Solen migrations are forward-only; restore from a VACUUM INTO backup to roll back"
+                .to_owned(),
+        ))
+    }
+}
+
+struct ConversationPacingJsonMigration;
+
+impl MigrationName for ConversationPacingJsonMigration {
+    fn name(&self) -> &'static str {
+        "m20261215_000004_conversation_pacing_json"
+    }
+}
+
+#[async_trait]
+impl MigrationTrait for ConversationPacingJsonMigration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_sql("ALTER TABLE conversations ADD COLUMN pacing_json TEXT")
+            .await?;
         Ok(())
     }
 

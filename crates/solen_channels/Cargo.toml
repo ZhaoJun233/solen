@@ -1,6 +1,6 @@
 [package]
 name = "solen_channels"
-description = "Multi-channel messaging adapters and readiness aggregation for Solen."
+description = "Multi-channel messaging adapters (Local, OneBot v11, and reserved Feishu/QQ Official slots) for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,5 +12,23 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+aster_forge_http.workspace = true
+aster_forge_logging.workspace = true
+aster_forge_utils.workspace = true
+futures-util.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 solen_core.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["ws"] }
+chrono.workspace = true

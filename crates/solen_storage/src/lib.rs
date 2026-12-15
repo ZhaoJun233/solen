@@ -384,6 +384,7 @@ format = "text"
                 title_masked: "stress".to_owned(),
                 persona_id: None,
                 model_override: None,
+                pacing_json: None,
                 muted: false,
                 last_active_unix: 1_700_000_000,
             })
@@ -785,6 +786,7 @@ format = "text"
                 title_masked: "g1".to_owned(),
                 persona_id: None,
                 model_override: None,
+                pacing_json: None,
                 muted: false,
                 last_active_unix: 100,
             })

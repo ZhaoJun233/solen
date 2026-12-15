@@ -27,12 +27,47 @@ mailbox_capacity = 32
 actor_idle_evict_secs = 900
 context_token_budget = 6000
 recent_window_messages = 20
-summary_trigger_messages = 16
+summary_trigger_messages = 24
+summary_max_concurrency = 2
 memory_recall_limit = 5
 shutdown_grace_secs = 10
 max_tool_rounds = 6
 turn_budget_secs = 60
 max_read_tool_concurrency = 4
+# Group burst debounce & conservative reply restraint (unsolicited interjections disabled by default)
+group_debounce_ms = 400
+group_debounce_max_messages = 8
+group_interjection_enabled = false
+group_interjection_probability = 20
+group_interjection_cooldown_secs = 30
+# Periodic inbound_dedup retention TTL (24h) and cleanup cadence (5m)
+inbound_dedup_ttl_secs = 86400
+inbound_dedup_prune_interval_secs = 300
+
+[channels.onebot_v11]
+# Set enabled = true and choose mode = "forward_ws" | "reverse_ws" | "http_only".
+enabled = false
+mode = "forward_ws"
+# ws_url = "ws://127.0.0.1:3001"
+reverse_ws_path = "/channels/onebot/ws"
+# http_api_url = "http://127.0.0.1:3000"
+# Supports `${ENV_VAR}` or encrypted `secrets` table key (mandatory in reverse_ws mode).
+# access_token_ref = "${ONEBOT_ACCESS_TOKEN}"
+reconnect_initial_ms = 1000
+reconnect_max_ms = 30000
+heartbeat_timeout_secs = 60
+max_ws_frame_bytes = 1048576
+max_http_response_bytes = 1048576
+http_timeout_ms = 10000
+max_outbound_chars = 2000
+max_image_bytes = 5242880
+fetch_quote_context = true
+
+[channels.feishu]
+enabled = false
+
+[channels.qq_official]
+enabled = false
 
 [tools]
 default_timeout_ms = 15000

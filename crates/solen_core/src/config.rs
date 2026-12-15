@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::DATABASE_FILENAME;
+use crate::content::MAX_INLINE_IMAGE_BYTES;
+use crate::net_policy::{EndpointSchemeKind, validate_static_endpoint_url};
 use crate::ports::{DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_TIMEOUT_MS, ToolName};
+use crate::redaction::mask_secret_presence;
 
 /// Default loopback bind address (Fail-Closed).
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
@@ -130,6 +133,97 @@ pub struct ModelRouteCandidate {
     pub model: Option<String>,
 }
 
+/// Conservative hard ceiling on unsolicited group interjection probability (`20%`).
+pub const MAX_GROUP_INTERJECTION_PROBABILITY: u8 = 20;
+/// Conservative hard floor on unsolicited group interjection cooldown (`30s`).
+pub const MIN_GROUP_INTERJECTION_COOLDOWN_SECS: u32 = 30;
+/// Maximum allowed group burst debounce window (`5000ms`).
+pub const MAX_GROUP_DEBOUNCE_MS: u64 = 5_000;
+/// Maximum messages coalesced in a single group burst debounce window (`32`).
+pub const MAX_GROUP_DEBOUNCE_MESSAGES: usize = 32;
+/// Maximum allowed `WebSocket` / HTTP channel frame size (`16 MiB`).
+pub const MAX_CHANNEL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Default `OneBot` v11 reverse `WebSocket` mount path.
+pub const DEFAULT_ONEBOT_REVERSE_WS_PATH: &str = "/channels/onebot/ws";
+
+/// Per-conversation pacing override serialized inside `conversations.pacing_json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConversationPacingOverride {
+    /// Optional burst debounce window override in milliseconds (`0..=5000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_ms: Option<u64>,
+    /// Optional burst coalesce cap (`1..=32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_max_messages: Option<usize>,
+    /// Optional switch enabling unsolicited ambient group interjections (ignored for `official:`/muted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interjection_enabled: Option<bool>,
+    /// Optional interjection probability (`0..=20`, conservative ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interjection_probability: Option<u8>,
+    /// Optional interjection cooldown in seconds (`>= 30`, conservative floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interjection_cooldown_secs: Option<u32>,
+}
+
+impl ConversationPacingOverride {
+    /// Parses and validates a JSON string from `conversations.pacing_json` (Fail-Closed).
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidEngineSetting`] on malformed JSON, unknown fields, or out-of-range values.
+    pub fn parse_json(raw: &str) -> Result<Self, ConfigError> {
+        let parsed: Self =
+            serde_json::from_str(raw).map_err(|err| ConfigError::InvalidEngineSetting {
+                detail: format!("invalid conversation pacing_json: {err}"),
+            })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Validates all override fields against conservative pacing bounds.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidEngineSetting`] when any bound is exceeded.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(ms) = self.debounce_ms
+            && ms > MAX_GROUP_DEBOUNCE_MS
+        {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!("pacing.debounce_ms must be <= {MAX_GROUP_DEBOUNCE_MS}"),
+            });
+        }
+        if let Some(max_msgs) = self.debounce_max_messages
+            && (max_msgs == 0 || max_msgs > MAX_GROUP_DEBOUNCE_MESSAGES)
+        {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "pacing.debounce_max_messages must be in 1..={MAX_GROUP_DEBOUNCE_MESSAGES}"
+                ),
+            });
+        }
+        if let Some(prob) = self.interjection_probability
+            && prob > MAX_GROUP_INTERJECTION_PROBABILITY
+        {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "pacing.interjection_probability must be <= {MAX_GROUP_INTERJECTION_PROBABILITY}"
+                ),
+            });
+        }
+        if let Some(cooldown) = self.interjection_cooldown_secs
+            && cooldown < MIN_GROUP_INTERJECTION_COOLDOWN_SECS
+        {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "pacing.interjection_cooldown_secs must be >= {MIN_GROUP_INTERJECTION_COOLDOWN_SECS}"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Pure engine pipeline tunables under `[engine]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -148,6 +242,8 @@ pub struct EngineSettings {
     pub recent_window_messages: usize,
     /// Unsummarized message threshold that triggers async `fast` model summary compaction.
     pub summary_trigger_messages: usize,
+    /// Maximum concurrent background rolling-summary compaction tasks (`1..=8`, default `2`).
+    pub summary_max_concurrency: usize,
     /// Maximum FTS5 memory facts injected per turn.
     pub memory_recall_limit: usize,
     /// Graceful shutdown drain timeout in seconds.
@@ -158,6 +254,20 @@ pub struct EngineSettings {
     pub turn_budget_secs: u64,
     /// Maximum concurrent read-only tool calls executed in a single round (default `4`).
     pub max_read_tool_concurrency: usize,
+    /// Group chat burst debounce coalescing window in milliseconds (default `400`, `0` disables).
+    pub group_debounce_ms: u64,
+    /// Maximum messages coalesced per burst window to prevent starvation (default `8`, `1..=32`).
+    pub group_debounce_max_messages: usize,
+    /// Whether unsolicited group interjections without `@Bot` are enabled (default `false`).
+    pub group_interjection_enabled: bool,
+    /// Conservative probability (`0..=20%`) of unsolicited group interjection when enabled.
+    pub group_interjection_probability: u8,
+    /// Conservative cooldown floor (`>= 30s`) between unsolicited group interjections.
+    pub group_interjection_cooldown_secs: u32,
+    /// Retention TTL in seconds for `inbound_dedup` rows before periodic cleanup (default `86400`).
+    pub inbound_dedup_ttl_secs: i64,
+    /// Periodic cleanup cadence in seconds for pruning expired `inbound_dedup` rows (default `300`).
+    pub inbound_dedup_prune_interval_secs: u64,
 }
 
 impl Default for EngineSettings {
@@ -169,12 +279,20 @@ impl Default for EngineSettings {
             actor_idle_evict_secs: 900,
             context_token_budget: 6_000,
             recent_window_messages: 20,
-            summary_trigger_messages: 16,
+            summary_trigger_messages: 24,
+            summary_max_concurrency: 2,
             memory_recall_limit: 5,
             shutdown_grace_secs: 10,
             max_tool_rounds: 6,
             turn_budget_secs: 60,
             max_read_tool_concurrency: 4,
+            group_debounce_ms: 400,
+            group_debounce_max_messages: 8,
+            group_interjection_enabled: false,
+            group_interjection_probability: 20,
+            group_interjection_cooldown_secs: 30,
+            inbound_dedup_ttl_secs: 86_400,
+            inbound_dedup_prune_interval_secs: 300,
         }
     }
 }
@@ -380,6 +498,132 @@ impl Default for ToolsConfig {
     }
 }
 
+/// Transport connection mode for the `OneBot` v11 channel adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneBotConnectionMode {
+    /// Active outbound client `WebSocket` connection to `NapCat` / `OneBot`.
+    #[default]
+    ForwardWs,
+    /// Passive reverse `WebSocket` server mounted on `solen_control`.
+    ReverseWs,
+    /// Outbound HTTP API only (no `WebSocket` event loop).
+    HttpOnly,
+}
+
+/// Static configuration for the `OneBot` v11 (`NapCat`) channel under `[channels.onebot_v11]`.
+///
+/// Custom `Debug` redacts `access_token_ref` so secrets or reference names never leak into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OneBotV11Config {
+    /// Whether the `OneBot` v11 adapter is active.
+    pub enabled: bool,
+    /// Transport mode (`forward_ws`, `reverse_ws`, or `http_only`).
+    pub mode: OneBotConnectionMode,
+    /// Forward `WebSocket` endpoint (`ws://` or `wss://`), required when `mode == forward_ws`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    /// Route path mounted on `solen_control` when `mode == reverse_ws` (default `"/channels/onebot/ws"`).
+    pub reverse_ws_path: String,
+    /// Optional `OneBot` v11 HTTP API base URL (`http://` or `https://`) for `send_*_msg` and `get_msg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_api_url: Option<String>,
+    /// Dual-track secret reference (`${ENV_VAR}` or `secrets` table key) for Bearer/`access_token` auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_ref: Option<String>,
+    /// Optional expected bot `self_id` used to drop self-echo messages before first heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_id: Option<String>,
+    /// Initial reconnect backoff in milliseconds (`>= 50`, default `1000`).
+    pub reconnect_initial_ms: u64,
+    /// Maximum reconnect backoff ceiling in milliseconds (`>= reconnect_initial_ms`, default `30000`).
+    pub reconnect_max_ms: u64,
+    /// Maximum silence/heartbeat interval in seconds before marking the adapter not ready (`>= 5`, default `60`).
+    pub heartbeat_timeout_secs: u64,
+    /// Hard maximum inbound `WebSocket` frame byte ceiling to prevent OOM (default `1 MiB`).
+    pub max_ws_frame_bytes: usize,
+    /// Hard maximum HTTP API response body byte ceiling (default `1 MiB`).
+    pub max_http_response_bytes: usize,
+    /// Per-call HTTP API timeout in milliseconds (`>= 500`, default `10000`).
+    pub http_timeout_ms: u64,
+    /// Maximum characters per outbound platform message chunk (default `2000`).
+    pub max_outbound_chars: usize,
+    /// Hard byte limit for on-demand in-memory image fetches (`1..=5 MiB`, default `5 MiB`).
+    pub max_image_bytes: usize,
+    /// Whether to resolve quoted `reply` segments via `get_msg` when configured (default `true`).
+    pub fetch_quote_context: bool,
+}
+
+impl Default for OneBotV11Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: OneBotConnectionMode::ForwardWs,
+            ws_url: None,
+            reverse_ws_path: DEFAULT_ONEBOT_REVERSE_WS_PATH.to_owned(),
+            http_api_url: None,
+            access_token_ref: None,
+            self_id: None,
+            reconnect_initial_ms: 1_000,
+            reconnect_max_ms: 30_000,
+            heartbeat_timeout_secs: 60,
+            max_ws_frame_bytes: 1024 * 1024,
+            max_http_response_bytes: 1024 * 1024,
+            http_timeout_ms: 10_000,
+            max_outbound_chars: 2_000,
+            max_image_bytes: MAX_INLINE_IMAGE_BYTES,
+            fetch_quote_context: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for OneBotV11Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneBotV11Config")
+            .field("enabled", &self.enabled)
+            .field("mode", &self.mode)
+            .field("ws_url", &self.ws_url)
+            .field("reverse_ws_path", &self.reverse_ws_path)
+            .field("http_api_url", &self.http_api_url)
+            .field(
+                "access_token_ref",
+                &mask_secret_presence(self.access_token_ref.as_deref()),
+            )
+            .field("self_id", &self.self_id)
+            .field("reconnect_initial_ms", &self.reconnect_initial_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("heartbeat_timeout_secs", &self.heartbeat_timeout_secs)
+            .field("max_ws_frame_bytes", &self.max_ws_frame_bytes)
+            .field("max_http_response_bytes", &self.max_http_response_bytes)
+            .field("http_timeout_ms", &self.http_timeout_ms)
+            .field("max_outbound_chars", &self.max_outbound_chars)
+            .field("max_image_bytes", &self.max_image_bytes)
+            .field("fetch_quote_context", &self.fetch_quote_context)
+            .finish()
+    }
+}
+
+/// Reserved extension slot configuration for future IM channels (`feishu`, `qq_official`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelExtensionSlotConfig {
+    /// Disabled by default (Phase 3b adapters attach here cleanly).
+    pub enabled: bool,
+}
+
+/// Top-level `[channels]` configuration grouping IM channel adapters and extension slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelsConfig {
+    /// Production `OneBot` v11 (`NapCat`) adapter settings.
+    pub onebot_v11: OneBotV11Config,
+    /// Reserved extension slot for Feishu / Lark Open Platform.
+    pub feishu: ChannelExtensionSlotConfig,
+    /// Reserved extension slot for QQ Official Open Platform (`official:` trust domain).
+    pub qq_official: ChannelExtensionSlotConfig,
+}
+
 /// Top-level Solen static configuration loaded from `config.toml` and `SOLEN_*` overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -398,6 +642,8 @@ pub struct SolenConfig {
     pub engine: EngineSettings,
     /// Unified tool host, built-in tools, reminders, and MCP server definitions.
     pub tools: ToolsConfig,
+    /// IM channel adapters and reserved extension slots.
+    pub channels: ChannelsConfig,
 }
 
 /// HTTP server bind settings.
@@ -671,6 +917,12 @@ pub enum ConfigError {
         /// Safe validation reason.
         detail: String,
     },
+    /// IM channel adapter configuration failed Fail-Closed validation.
+    #[error("invalid channels configuration: {detail}")]
+    InvalidChannelSetting {
+        /// Safe validation reason (never containing raw tokens).
+        detail: String,
+    },
 }
 
 impl SolenConfig {
@@ -733,11 +985,14 @@ impl SolenConfig {
             return Err(ConfigError::EmptyDataDir);
         }
         self.logging.validate()?;
-        self.validate_providers_and_engine()?;
+        self.validate_providers()?;
+        self.validate_engine()?;
+        self.validate_tools()?;
+        self.validate_channels()?;
         Ok(())
     }
 
-    fn validate_providers_and_engine(&self) -> Result<(), ConfigError> {
+    fn validate_providers(&self) -> Result<(), ConfigError> {
         let mut seen_ids = std::collections::BTreeSet::new();
         for provider in &self.providers {
             let id = provider.id.trim();
@@ -780,6 +1035,10 @@ impl SolenConfig {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_engine(&self) -> Result<(), ConfigError> {
         if self.engine.max_inflight_turns == 0 {
             return Err(ConfigError::InvalidEngineSetting {
                 detail: "max_inflight_turns must be >= 1".to_owned(),
@@ -811,7 +1070,67 @@ impl SolenConfig {
                 detail: "max_read_tool_concurrency must be in 1..=16".to_owned(),
             });
         }
-        self.validate_tools()?;
+        if self.engine.summary_max_concurrency == 0 || self.engine.summary_max_concurrency > 8 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "summary_max_concurrency must be in 1..=8".to_owned(),
+            });
+        }
+        if self.engine.group_debounce_ms > MAX_GROUP_DEBOUNCE_MS {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!("group_debounce_ms must be <= {MAX_GROUP_DEBOUNCE_MS}"),
+            });
+        }
+        if self.engine.group_debounce_max_messages == 0
+            || self.engine.group_debounce_max_messages > MAX_GROUP_DEBOUNCE_MESSAGES
+        {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "group_debounce_max_messages must be in 1..={MAX_GROUP_DEBOUNCE_MESSAGES}"
+                ),
+            });
+        }
+        if self.engine.group_interjection_probability > MAX_GROUP_INTERJECTION_PROBABILITY {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "group_interjection_probability must be <= {MAX_GROUP_INTERJECTION_PROBABILITY}"
+                ),
+            });
+        }
+        if self.engine.group_interjection_cooldown_secs < MIN_GROUP_INTERJECTION_COOLDOWN_SECS {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "group_interjection_cooldown_secs must be >= {MIN_GROUP_INTERJECTION_COOLDOWN_SECS}"
+                ),
+            });
+        }
+        if self.engine.inbound_dedup_ttl_secs < 60 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "inbound_dedup_ttl_secs must be >= 60".to_owned(),
+            });
+        }
+        if self.engine.inbound_dedup_prune_interval_secs == 0 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "inbound_dedup_prune_interval_secs must be >= 1".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_channels(&self) -> Result<(), ConfigError> {
+        validate_onebot_v11(&self.channels.onebot_v11)?;
+        if self.channels.feishu.enabled {
+            return Err(ConfigError::InvalidChannelSetting {
+                detail: "channels.feishu is a reserved extension slot and not enabled in Phase 3a"
+                    .to_owned(),
+            });
+        }
+        if self.channels.qq_official.enabled {
+            return Err(ConfigError::InvalidChannelSetting {
+                detail:
+                    "channels.qq_official is a reserved extension slot and not enabled in Phase 3a"
+                        .to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -935,6 +1254,114 @@ impl SolenConfig {
         self.validate_with_policy(port_policy)?;
         Ok(self)
     }
+}
+
+fn validate_onebot_v11(ob: &OneBotV11Config) -> Result<(), ConfigError> {
+    if ob.reconnect_initial_ms < 50 || ob.reconnect_max_ms < ob.reconnect_initial_ms {
+        return Err(ConfigError::InvalidChannelSetting {
+            detail: "onebot_v11 reconnect_initial_ms (>= 50) must be <= reconnect_max_ms"
+                .to_owned(),
+        });
+    }
+    if ob.heartbeat_timeout_secs < 5 || ob.http_timeout_ms < 500 {
+        return Err(ConfigError::InvalidChannelSetting {
+            detail: "onebot_v11 heartbeat_timeout_secs >= 5 and http_timeout_ms >= 500 required"
+                .to_owned(),
+        });
+    }
+    if ob.max_ws_frame_bytes < 4_096
+        || ob.max_ws_frame_bytes > MAX_CHANNEL_FRAME_BYTES
+        || ob.max_http_response_bytes < 4_096
+        || ob.max_http_response_bytes > MAX_CHANNEL_FRAME_BYTES
+    {
+        return Err(ConfigError::InvalidChannelSetting {
+            detail: format!(
+                "onebot_v11 frame/http bounds must be in 4096..={MAX_CHANNEL_FRAME_BYTES}"
+            ),
+        });
+    }
+    if ob.max_outbound_chars < 100
+        || ob.max_outbound_chars > 10_000
+        || ob.max_image_bytes == 0
+        || ob.max_image_bytes > MAX_INLINE_IMAGE_BYTES
+    {
+        return Err(ConfigError::InvalidChannelSetting {
+            detail: format!(
+                "onebot_v11 max_outbound_chars (100..=10000) or max_image_bytes (1..={MAX_INLINE_IMAGE_BYTES}) out of range"
+            ),
+        });
+    }
+    if let Some(ws_url) = &ob.ws_url {
+        validate_static_endpoint_url(ws_url, EndpointSchemeKind::WebSocket).map_err(|err| {
+            ConfigError::InvalidChannelSetting {
+                detail: format!("onebot_v11.ws_url invalid: {err}"),
+            }
+        })?;
+    }
+    if let Some(http_url) = &ob.http_api_url {
+        validate_static_endpoint_url(http_url, EndpointSchemeKind::Http).map_err(|err| {
+            ConfigError::InvalidChannelSetting {
+                detail: format!("onebot_v11.http_api_url invalid: {err}"),
+            }
+        })?;
+    }
+    let rev_path = ob.reverse_ws_path.trim();
+    if !rev_path.starts_with('/') || rev_path.chars().any(char::is_whitespace) {
+        return Err(ConfigError::InvalidChannelSetting {
+            detail: "onebot_v11.reverse_ws_path must start with '/' and contain no whitespace"
+                .to_owned(),
+        });
+    }
+    validate_onebot_enabled_requirements(ob)
+}
+
+fn validate_onebot_enabled_requirements(ob: &OneBotV11Config) -> Result<(), ConfigError> {
+    if !ob.enabled {
+        return Ok(());
+    }
+    match ob.mode {
+        OneBotConnectionMode::ForwardWs => {
+            if ob
+                .ws_url
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Err(ConfigError::InvalidChannelSetting {
+                    detail: "onebot_v11.ws_url is required when enabled in forward_ws mode"
+                        .to_owned(),
+                });
+            }
+        }
+        OneBotConnectionMode::ReverseWs => {
+            if ob
+                .access_token_ref
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Err(ConfigError::InvalidChannelSetting {
+                    detail:
+                        "onebot_v11.access_token_ref is required in reverse_ws mode (Fail-Closed)"
+                            .to_owned(),
+                });
+            }
+        }
+        OneBotConnectionMode::HttpOnly => {
+            if ob
+                .http_api_url
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Err(ConfigError::InvalidChannelSetting {
+                    detail: "onebot_v11.http_api_url is required when enabled in http_only mode"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1110,5 +1537,55 @@ mod tests {
             bad_rounds.validate_with_policy(PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidEngineSetting { .. })
         ));
+    }
+
+    #[test]
+    fn onebot_config_debug_redacts_token_and_enforces_fail_closed_validation() {
+        let mut cfg = SolenConfig::default();
+        cfg.channels.onebot_v11.enabled = true;
+        cfg.channels.onebot_v11.mode = super::OneBotConnectionMode::ReverseWs;
+        cfg.channels.onebot_v11.access_token_ref = None;
+        assert!(matches!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort),
+            Err(ConfigError::InvalidChannelSetting { .. })
+        ));
+
+        cfg.channels.onebot_v11.access_token_ref = Some("secret-onebot-tok-10001".to_owned());
+        assert!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort)
+                .is_ok()
+        );
+        let dbg = format!("{:?}", cfg.channels.onebot_v11);
+        assert!(dbg.contains("<configured>"));
+        assert!(!dbg.contains("secret-onebot-tok-10001"));
+
+        // Forward WS requires ws:// or wss:// and forbids embedded credentials.
+        cfg.channels.onebot_v11.mode = super::OneBotConnectionMode::ForwardWs;
+        cfg.channels.onebot_v11.ws_url = Some("ws://user:pass@127.0.0.1:3001".to_owned());
+        assert!(matches!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort),
+            Err(ConfigError::InvalidChannelSetting { .. })
+        ));
+        cfg.channels.onebot_v11.ws_url = Some("ws://127.0.0.1:3001".to_owned());
+        assert!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort)
+                .is_ok()
+        );
+
+        // Conversation pacing override enforces conservative bounds and deny_unknown_fields.
+        let valid_pacing = super::ConversationPacingOverride::parse_json(
+            r#"{"debounce_ms":250,"interjection_enabled":true,"interjection_probability":15,"interjection_cooldown_secs":45}"#,
+        )
+        .expect("valid pacing override");
+        assert_eq!(valid_pacing.debounce_ms, Some(250));
+        assert!(
+            super::ConversationPacingOverride::parse_json(r#"{"interjection_probability":50}"#)
+                .is_err()
+        );
+        assert!(
+            super::ConversationPacingOverride::parse_json(r#"{"interjection_cooldown_secs":10}"#)
+                .is_err()
+        );
+        assert!(super::ConversationPacingOverride::parse_json(r#"{"unknown":1}"#).is_err());
     }
 }

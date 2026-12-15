@@ -130,6 +130,12 @@ impl IngressGuard {
         Arc::clone(&self.inflight_semaphore)
     }
 
+    /// Returns the underlying persistent [`DedupRepo`] for periodic TTL cleanup.
+    #[must_use]
+    pub fn dedup_repo(&self) -> Arc<dyn DedupRepo> {
+        Arc::clone(&self.dedup_repo)
+    }
+
     /// Evaluates trust-domain isolation, RBAC, rate limit, and two-layer dedup for one inbound event.
     ///
     /// # Errors

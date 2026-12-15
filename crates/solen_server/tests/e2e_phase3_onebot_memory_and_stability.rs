@@ -1,0 +1,976 @@
+//! Phase 3 end-to-end verification: `OneBot` v11 forward/reverse WS & HTTP API, SSRF image
+//! degradation, quote lookup, Markdown chunking, `official:` domain isolation, group debounce &
+//! mute, rolling `fast` summaries, `inbound_dedup` TTL cleanup, and high-frequency stability.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aster_forge_crypto::MasterKey;
+use aster_forge_utils::time::TimeSource;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use futures_util::SinkExt as _;
+use serde_json::{Value, json};
+use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::config::{
+    EnvOverrides, ModelRouteCandidate, OneBotConnectionMode, OneBotV11Config, PortPolicy,
+    ProviderEndpointConfig, ProviderProtocol, SolenConfig,
+};
+use solen_core::content::ContentBlock;
+use solen_core::error::ErrorKind;
+use solen_core::policy::{ChatVisibility, PrincipalRole};
+use solen_core::ports::{
+    AccessRule, AccessRuleRepo, ConversationRecord, ConversationRepo, ConversationSummary,
+    DedupRepo, DedupStatus, InboundMessage, MemoryFact, MemoryRepo, OutboundMessage, SecretStore,
+    SecretValue,
+};
+use solen_engine::{EngineRuntime, PacingDecision, TurnOutcome};
+use solen_server::prepare_server_with_storage_options;
+use solen_storage::{MasterKeySource, SolenStorage, StorageOpenOptions, load_config_from_str};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+struct VirtualClock(AtomicI64);
+impl VirtualClock {
+    fn new(unix: i64) -> Self {
+        Self(AtomicI64::new(unix))
+    }
+    fn advance(&self, delta: i64) {
+        self.0.fetch_add(delta, Ordering::AcqRel);
+    }
+}
+impl TimeSource for VirtualClock {
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(self.0.load(Ordering::Acquire), 0).expect("valid ts")
+    }
+}
+
+fn test_storage_options() -> StorageOpenOptions {
+    let key =
+        MasterKey::new("solen-phase3-e2e-master-key-10001-abcdef0123456789").expect("master key");
+    StorageOpenOptions {
+        master_key: MasterKeySource::Explicit(key),
+        env_lookup: Some(Arc::new(|_k| None)),
+        reader_pool_size: 2,
+    }
+}
+
+fn openai_sse_reply(text: &str) -> String {
+    let chunk = json!({
+        "id": "chatcmpl-p3",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": text },
+            "finish_reason": null
+        }]
+    });
+    let done = json!({
+        "id": "chatcmpl-p3",
+        "object": "chat.completion.chunk",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+    });
+    format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+}
+
+struct MockLlmState {
+    requests: Mutex<Vec<Value>>,
+    reply_text: Mutex<String>,
+}
+
+async fn spawn_mock_openai_server(
+    reply_text: &str,
+) -> (SocketAddr, Arc<MockLlmState>, tokio::task::JoinHandle<()>) {
+    let state = Arc::new(MockLlmState {
+        requests: Mutex::new(Vec::new()),
+        reply_text: Mutex::new(reply_text.to_owned()),
+    });
+    let st = Arc::clone(&state);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let st = Arc::clone(&st);
+            async move {
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_owned();
+                st.requests.lock().expect("lock").push(body);
+                let out = if model == "mock-fast" {
+                    "rolling summary snapshot".to_owned()
+                } else {
+                    st.reply_text.lock().expect("lock").clone()
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    openai_sse_reply(&out),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock llm");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    (addr, state, handle)
+}
+
+fn base_config(data_dir: PathBuf, llm_addr: SocketAddr) -> SolenConfig {
+    let mut cfg = SolenConfig::default();
+    "127.0.0.1".clone_into(&mut cfg.server.bind_host);
+    cfg.server.port = 0;
+    cfg.storage.data_dir = data_dir;
+    cfg.tools.reminders.enabled = false;
+    cfg.providers = vec![ProviderEndpointConfig {
+        id: "mock-openai".to_owned(),
+        kind: ProviderProtocol::OpenAiCompatible,
+        base_url: format!("http://{llm_addr}/v1"),
+        default_model: "mock-default".to_owned(),
+        api_key_ref: None,
+        priority: 10,
+        supports_vision: true,
+        breaker_failure_threshold: 3,
+        breaker_cooldown_secs: 30,
+        timeout_ms: 10_000,
+    }];
+    cfg.models = BTreeMap::from([
+        (
+            "default".to_owned(),
+            vec![ModelRouteCandidate {
+                provider_id: "mock-openai".to_owned(),
+                model: Some("mock-default".to_owned()),
+            }],
+        ),
+        (
+            "fast".to_owned(),
+            vec![ModelRouteCandidate {
+                provider_id: "mock-openai".to_owned(),
+                model: Some("mock-fast".to_owned()),
+            }],
+        ),
+        (
+            "smart-override".to_owned(),
+            vec![ModelRouteCandidate {
+                provider_id: "mock-openai".to_owned(),
+                model: Some("mock-smart".to_owned()),
+            }],
+        ),
+    ]);
+    cfg
+}
+
+async fn spawn_mock_onebot_http(
+    expected_token: &'static str,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<(String, Value)>>>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let get_msg_calls = Arc::new(AtomicUsize::new(0));
+    let sent_g = Arc::clone(&sent);
+    let sent_p = Arc::clone(&sent);
+    let gm = Arc::clone(&get_msg_calls);
+
+    let app = Router::new()
+        .route(
+            "/send_group_msg",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let log = Arc::clone(&sent_g);
+                async move {
+                    let expected_hdr = format!("Bearer {expected_token}");
+                    let got = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if got != Some(expected_hdr.as_str()) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"retcode": 401})));
+                    }
+                    log.lock().expect("lock").push(("group".to_owned(), body));
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status":"ok","retcode":0,"data":{"message_id":4001}})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/send_private_msg",
+            post(move |Json(body): Json<Value>| {
+                let log = Arc::clone(&sent_p);
+                async move {
+                    log.lock().expect("lock").push(("private".to_owned(), body));
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status":"ok","retcode":0,"data":{"message_id":4002}})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/get_msg",
+            post(move |Json(body): Json<Value>| {
+                let count = Arc::clone(&gm);
+                async move {
+                    count.fetch_add(1, Ordering::AcqRel);
+                    let id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    Json(json!({
+                        "status":"ok",
+                        "retcode":0,
+                        "data":{
+                            "message_id": id,
+                            "message":[{"type":"text","data":{"text":"original quoted question"}}]
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    (addr, sent, get_msg_calls, handle)
+}
+
+async fn spawn_reconnecting_mock_napcat() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let ws_outbound: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let att_clone = Arc::clone(&attempts);
+    let out_clone = Arc::clone(&ws_outbound);
+
+    let mock_napcat = Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let att = Arc::clone(&att_clone);
+            let out = Arc::clone(&out_clone);
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    if att.fetch_add(1, Ordering::AcqRel) == 0 {
+                        drop(socket.close().await);
+                        return;
+                    }
+                    let dm = json!({
+                        "post_type": "message",
+                        "message_type": "private",
+                        "self_id": 10000,
+                        "user_id": 10009,
+                        "message_id": 6001,
+                        "sender": {"nickname": "DmUser"},
+                        "message": "hello forward ws"
+                    });
+                    drop(socket.send(AxumWsMsg::Text(dm.to_string().into())).await);
+                    while let Some(Ok(frame)) = socket.recv().await {
+                        match frame {
+                            AxumWsMsg::Text(txt) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                    let echo = val
+                                        .get("echo")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    out.lock().expect("lock").push(val);
+                                    let ack = json!({
+                                        "echo": echo,
+                                        "status": "ok",
+                                        "retcode": 0,
+                                        "data": {"message_id": 6002}
+                                    });
+                                    drop(
+                                        socket.send(AxumWsMsg::Text(ack.to_string().into())).await,
+                                    );
+                                }
+                            }
+                            AxumWsMsg::Close(_) => break,
+                            AxumWsMsg::Binary(_) | AxumWsMsg::Ping(_) | AxumWsMsg::Pong(_) => {}
+                        }
+                    }
+                })
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        drop(axum::serve(listener, mock_napcat).await);
+    });
+    (addr, attempts, ws_outbound, handle)
+}
+
+async fn verify_assets_guard_and_unauth_ws(addr: SocketAddr) {
+    let http_cli = reqwest::Client::new();
+    let asset_res = http_cli
+        .get(format!("http://{addr}/web/assets/missing.js"))
+        .send()
+        .await
+        .expect("asset req");
+    assert_eq!(asset_res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        asset_res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        tokio_tungstenite::connect_async(format!("ws://{addr}/channels/onebot/ws"))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/channels/onebot/ws?access_token=wrong-token"
+        ))
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn config_example_toml_parses_and_validates_strictly() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("config.example.toml");
+    let raw = std::fs::read_to_string(&path).expect("read config.example.toml");
+    let cfg = load_config_from_str(
+        Some(&raw),
+        &EnvOverrides::default(),
+        PortPolicy::RequireExplicitPort,
+    )
+    .expect("config.example.toml must validate");
+    assert_eq!(cfg.engine.group_debounce_ms, 400);
+    assert!(!cfg.engine.group_interjection_enabled);
+    assert_eq!(cfg.engine.summary_trigger_messages, 24);
+    assert_eq!(cfg.engine.inbound_dedup_ttl_secs, 86_400);
+    assert!(!cfg.channels.onebot_v11.enabled);
+}
+
+async fn drive_reverse_ws_message_roundtrip(
+    addr: SocketAddr,
+    sent_http: &Arc<Mutex<Vec<(String, Value)>>>,
+    onebot: &solen_channels::OneBotV11Channel,
+) {
+    let mut ws_req = format!("ws://{addr}/channels/onebot/ws")
+        .into_client_request()
+        .expect("ws req");
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer rev-ws-token-10001".parse().expect("auth header"),
+    );
+    let (mut ws_client, _resp) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("authorized reverse ws");
+
+    let heartbeat = json!({
+        "post_type": "meta_event",
+        "meta_event_type": "heartbeat",
+        "self_id": 10000,
+        "interval": 5000,
+        "status": {"online": true}
+    });
+    ws_client
+        .send(ClientWsMsg::Text(heartbeat.to_string().into()))
+        .await
+        .expect("send heartbeat");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ready_res = reqwest::Client::new()
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .expect("readyz");
+    assert_eq!(ready_res.status(), StatusCode::OK);
+
+    let msg_event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "self_id": 10000,
+        "group_id": 10001,
+        "user_id": 10002,
+        "message_id": 5501,
+        "sender": {"nickname": "MemberA"},
+        "message": [
+            {"type": "reply", "data": {"id": "5500"}},
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": " explain this"}},
+            {"type": "image", "data": {"url": "http://169.254.169.254/latest/meta-data/"}}
+        ]
+    });
+    let self_echo = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "self_id": 10000,
+        "group_id": 10001,
+        "user_id": 10000,
+        "message_id": 5502,
+        "message": "self echo"
+    });
+    for payload in [&msg_event, &msg_event, &self_echo] {
+        ws_client
+            .send(ClientWsMsg::Text(payload.to_string().into()))
+            .await
+            .expect("send ws event");
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sent_http.lock().expect("lock").len() < 2
+            || onebot.metrics_snapshot().dropped_self_echo < 1
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("expected chunked outbound response and self-echo drop");
+}
+
+#[tokio::test]
+async fn e2e_onebot_reverse_ws_auth_quote_ssrf_chunking_dedup_self_loop_and_assets_guard() {
+    let tmp = TempDir::new().expect("tempdir");
+    let long_fence_reply = "Answer:\n```rust\nfn step_one() { println!(\"1\"); }\nfn step_two() { println!(\"2\"); }\nfn step_three() { println!(\"3\"); }\nfn step_four() { println!(\"4\"); }\n```";
+    let (llm_addr, llm_state, llm_srv) = spawn_mock_openai_server(long_fence_reply).await;
+    let (ob_http_addr, sent_http, get_msg_calls, ob_http_srv) =
+        spawn_mock_onebot_http("rev-ws-token-10001").await;
+
+    let mut cfg = base_config(tmp.path().to_path_buf(), llm_addr);
+    cfg.engine.group_debounce_ms = 0;
+    cfg.channels.onebot_v11 = OneBotV11Config {
+        enabled: true,
+        mode: OneBotConnectionMode::ReverseWs,
+        http_api_url: Some(format!("http://{ob_http_addr}")),
+        access_token_ref: Some("onebot_access_token".to_owned()),
+        self_id: Some("10000".to_owned()),
+        max_outbound_chars: 100,
+        ..OneBotV11Config::default()
+    };
+
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let server = prepare_server_with_storage_options(&cfg, clock, test_storage_options())
+        .await
+        .expect("prepare server");
+    server
+        .storage()
+        .put(
+            "onebot_access_token",
+            &SecretValue::new("rev-ws-token-10001"),
+            1_700_000_000,
+        )
+        .await
+        .expect("put token");
+    server
+        .storage()
+        .upsert_rule(&AccessRule {
+            scope_key: "group:10001".to_owned(),
+            principal_id: "*".to_owned(),
+            role: PrincipalRole::Member,
+            direct_allowlisted: false,
+            allowed_tools: Vec::new(),
+            updated_unix: 1_700_000_000,
+        })
+        .await
+        .expect("seed rule");
+
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_token();
+    let onebot = Arc::clone(server.onebot_channel().expect("onebot enabled"));
+    let run_handle = tokio::spawn(async move { server.run().await });
+
+    verify_assets_guard_and_unauth_ws(addr).await;
+    drive_reverse_ws_message_roundtrip(addr, &sent_http, &onebot).await;
+
+    assert_eq!(llm_state.requests.lock().expect("lock").len(), 1);
+    assert!(get_msg_calls.load(Ordering::Acquire) >= 1);
+    let llm_payload = llm_state
+        .requests
+        .lock()
+        .expect("lock")
+        .first()
+        .expect("first llm req")
+        .to_string();
+    assert!(llm_payload.contains("original quoted question"));
+    assert!(llm_payload.contains("blocked_by_ssrf_policy"));
+
+    shutdown.cancel();
+    run_handle.await.expect("join").expect("clean shutdown");
+    llm_srv.abort();
+    ob_http_srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_onebot_forward_ws_reconnect_and_private_reply() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (llm_addr, _llm_state, llm_srv) = spawn_mock_openai_server("dm-reply-ok").await;
+    let (ws_addr, attempts, ws_outbound, napcat_srv) = spawn_reconnecting_mock_napcat().await;
+
+    let mut cfg = base_config(tmp.path().to_path_buf(), llm_addr);
+    cfg.channels.onebot_v11 = OneBotV11Config {
+        enabled: true,
+        mode: OneBotConnectionMode::ForwardWs,
+        ws_url: Some(format!("ws://{ws_addr}/ws")),
+        reconnect_initial_ms: 50,
+        reconnect_max_ms: 150,
+        heartbeat_timeout_secs: 10,
+        ..OneBotV11Config::default()
+    };
+
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let server = prepare_server_with_storage_options(&cfg, clock, test_storage_options())
+        .await
+        .expect("prepare server");
+    server
+        .storage()
+        .upsert_rule(&AccessRule {
+            scope_key: "dm:10009".to_owned(),
+            principal_id: "10009".to_owned(),
+            role: PrincipalRole::Owner,
+            direct_allowlisted: true,
+            allowed_tools: Vec::new(),
+            updated_unix: 1_700_000_000,
+        })
+        .await
+        .expect("seed dm rule");
+
+    let shutdown = server.shutdown_token();
+    let run_handle = tokio::spawn(async move { server.run().await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ws_outbound.lock().expect("lock").is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("forward ws should reconnect and deliver private reply over ws");
+
+    assert!(attempts.load(Ordering::Acquire) >= 2);
+    let sent = ws_outbound.lock().expect("lock").clone();
+    assert_eq!(
+        sent.first()
+            .and_then(|v| v.get("action"))
+            .and_then(Value::as_str),
+        Some("send_private_msg")
+    );
+
+    shutdown.cancel();
+    run_handle.await.expect("join").expect("clean shutdown");
+    napcat_srv.abort();
+    llm_srv.abort();
+}
+
+async fn seed_official_vs_private_fixtures(
+    storage: &SolenStorage,
+    priv_key: &ConversationKey,
+    off_key: &ConversationKey,
+) {
+    storage
+        .upsert_rule(&AccessRule {
+            scope_key: "*".to_owned(),
+            principal_id: "*".to_owned(),
+            role: PrincipalRole::Owner,
+            direct_allowlisted: true,
+            allowed_tools: Vec::new(),
+            updated_unix: 1,
+        })
+        .await
+        .expect("seed wildcard");
+    for (key, kind, summary, fact) in [
+        (
+            priv_key,
+            ChannelKind::QqPrivate,
+            "PRIVATE_SECRET_SUMMARY_TOKEN",
+            "PRIVATE_ONLY_FACT alpha coffee",
+        ),
+        (
+            off_key,
+            ChannelKind::QqOfficial,
+            "OFFICIAL_PUBLIC_SUMMARY_TOKEN",
+            "OFFICIAL_ONLY_FACT alpha coffee",
+        ),
+    ] {
+        storage
+            .upsert(&ConversationRecord {
+                conversation_key: key.clone(),
+                channel_kind: kind,
+                title_masked: kind.as_str().to_owned(),
+                persona_id: None,
+                model_override: None,
+                pacing_json: None,
+                muted: false,
+                last_active_unix: 1,
+            })
+            .await
+            .expect("upsert conv");
+        storage
+            .upsert_summary(&ConversationSummary {
+                conversation_key: key.clone(),
+                summary_text: summary.to_owned(),
+                covered_until_msg_id: 1,
+                updated_unix: 1,
+            })
+            .await
+            .expect("upsert summary");
+        storage
+            .write_fact(&MemoryFact {
+                id: 0,
+                scope_key: key.clone(),
+                subject_id: Some("u1".to_owned()),
+                category: "note".to_owned(),
+                content: fact.to_owned(),
+                updated_unix: 1,
+            })
+            .await
+            .expect("write fact");
+    }
+}
+
+async fn assert_fts5_and_dedup_isolation(
+    storage: &SolenStorage,
+    priv_key: &ConversationKey,
+    off_key: &ConversationKey,
+) {
+    let off_facts = storage
+        .search_facts(off_key, "coffee", 10)
+        .await
+        .expect("off facts");
+    let priv_facts = storage
+        .search_facts(priv_key, "coffee", 10)
+        .await
+        .expect("priv facts");
+    assert_eq!(off_facts.len(), 1);
+    assert!(
+        off_facts
+            .first()
+            .is_some_and(|f| f.content.contains("OFFICIAL_ONLY_FACT"))
+    );
+    assert_eq!(priv_facts.len(), 1);
+    assert!(
+        priv_facts
+            .first()
+            .is_some_and(|f| f.content.contains("PRIVATE_ONLY_FACT"))
+    );
+    assert_eq!(
+        storage
+            .record_if_new(ChannelKind::QqPrivate, "shared-evt", 100)
+            .await
+            .expect("priv dedup"),
+        DedupStatus::Fresh
+    );
+    assert_eq!(
+        storage
+            .record_if_new(ChannelKind::QqOfficial, "shared-evt", 100)
+            .await
+            .expect("off dedup"),
+        DedupStatus::Fresh
+    );
+}
+
+#[tokio::test]
+async fn e2e_official_domain_isolation_across_fts5_summaries_pacing_dedup_and_rbac() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (llm_addr, llm_state, llm_srv) = spawn_mock_openai_server("isolated-ok").await;
+
+    let mut cfg = base_config(tmp.path().to_path_buf(), llm_addr);
+    cfg.engine.group_debounce_ms = 0;
+    cfg.engine.group_interjection_enabled = true;
+    cfg.engine.group_interjection_probability = 20;
+
+    let clock = Arc::new(VirtualClock::new(1_700_100_000));
+    let server = prepare_server_with_storage_options(&cfg, clock, test_storage_options())
+        .await
+        .expect("prepare");
+    let storage = server.storage().clone();
+    let priv_key = ConversationKey::parse("group:10001").expect("priv");
+    let off_key = ConversationKey::parse("official:group:10001").expect("off");
+    seed_official_vs_private_fixtures(&storage, &priv_key, &off_key).await;
+
+    let official_msg = |event_id: &str, mentions_bot: bool| InboundMessage {
+        channel: ChannelKind::QqOfficial,
+        conversation_key: off_key.clone(),
+        event_id: event_id.to_owned(),
+        platform_msg_id: None,
+        sender_id: "u2".to_owned(),
+        sender_name: "U2".to_owned(),
+        visibility: ChatVisibility::Group,
+        mentions_bot,
+        blocks: vec![ContentBlock::Text {
+            text: "alpha coffee".to_owned(),
+        }],
+        model_alias: None,
+    };
+
+    let denied = server
+        .engine()
+        .handle_message(official_msg("iso-1", true), None, None)
+        .await
+        .expect_err("private wildcard must never authorize official:");
+    assert_eq!(denied.kind(), ErrorKind::PolicyDenied);
+
+    storage
+        .upsert_rule(&AccessRule {
+            scope_key: "official:group:10001".to_owned(),
+            principal_id: "*".to_owned(),
+            role: PrincipalRole::Owner,
+            direct_allowlisted: true,
+            allowed_tools: Vec::new(),
+            updated_unix: 2,
+        })
+        .await
+        .expect("seed official rule");
+    let ambient = server
+        .engine()
+        .handle_message(official_msg("iso-ambient", false), None, None)
+        .await
+        .expect("ambient returns suppressed");
+    assert_eq!(
+        ambient,
+        TurnOutcome::Suppressed(PacingDecision::SuppressedPacing)
+    );
+
+    assert_fts5_and_dedup_isolation(&storage, &priv_key, &off_key).await;
+    assert!(
+        server
+            .channel_router()
+            .send_routed(&OutboundMessage {
+                conversation_key: off_key,
+                reply_to_message_id: None,
+                blocks: vec![ContentBlock::Text {
+                    text: "blocked".to_owned(),
+                }],
+            })
+            .await
+            .is_err()
+    );
+    assert!(llm_state.requests.lock().expect("lock").is_empty());
+
+    let shutdown = server.shutdown_token();
+    let run_handle = tokio::spawn(async move { server.run().await });
+    shutdown.cancel();
+    run_handle.await.expect("join").expect("clean shutdown");
+    llm_srv.abort();
+}
+
+async fn run_muted_check(storage: &SolenStorage, engine: &EngineRuntime) {
+    let muted_key = ConversationKey::parse("local:muted-grp").expect("muted");
+    storage
+        .upsert(&ConversationRecord {
+            conversation_key: muted_key.clone(),
+            channel_kind: ChannelKind::Local,
+            title_masked: "muted".to_owned(),
+            persona_id: None,
+            model_override: None,
+            pacing_json: None,
+            muted: true,
+            last_active_unix: 1_700_200_000,
+        })
+        .await
+        .expect("upsert muted");
+    let muted_out = engine
+        .handle_message(
+            InboundMessage {
+                channel: ChannelKind::Local,
+                conversation_key: muted_key,
+                event_id: "muted-1".to_owned(),
+                platform_msg_id: None,
+                sender_id: "u1".to_owned(),
+                sender_name: "U1".to_owned(),
+                visibility: ChatVisibility::Group,
+                mentions_bot: true,
+                blocks: vec![ContentBlock::Text {
+                    text: "ping muted".to_owned(),
+                }],
+                model_alias: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("muted turn");
+    assert_eq!(
+        muted_out,
+        TurnOutcome::Suppressed(PacingDecision::SuppressedMuted)
+    );
+}
+
+async fn run_burst_override_check(
+    storage: &SolenStorage,
+    engine: &EngineRuntime,
+    llm_state: &Arc<MockLlmState>,
+) {
+    let burst_key = ConversationKey::parse("local:burst-grp").expect("burst");
+    storage
+        .upsert(&ConversationRecord {
+            conversation_key: burst_key.clone(),
+            channel_kind: ChannelKind::Local,
+            title_masked: "burst".to_owned(),
+            persona_id: Some("terse-analyst".to_owned()),
+            model_override: Some("smart-override".to_owned()),
+            pacing_json: Some(r#"{"debounce_ms":80,"debounce_max_messages":3}"#.to_owned()),
+            muted: false,
+            last_active_unix: 1_700_200_000,
+        })
+        .await
+        .expect("upsert burst");
+
+    let mut burst_rxs = Vec::new();
+    for idx in 1..=3_u32 {
+        let rx = engine
+            .submit(
+                InboundMessage {
+                    channel: ChannelKind::Local,
+                    conversation_key: burst_key.clone(),
+                    event_id: format!("burst-{idx}"),
+                    platform_msg_id: Some(format!("bm-{idx}")),
+                    sender_id: "u1".to_owned(),
+                    sender_name: "Alice".to_owned(),
+                    visibility: ChatVisibility::Group,
+                    mentions_bot: idx == 1,
+                    blocks: vec![ContentBlock::Text {
+                        text: format!("burst line {idx}"),
+                    }],
+                    model_alias: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("submit burst");
+        burst_rxs.push(rx);
+    }
+    for rx in burst_rxs {
+        assert!(matches!(
+            rx.await.expect("rx"),
+            Ok(TurnOutcome::Replied { .. })
+        ));
+    }
+    let reqs = llm_state.requests.lock().expect("lock");
+    assert_eq!(
+        reqs.len(),
+        1,
+        "3 rapid group messages must coalesce into 1 LLM call"
+    );
+    let first_req = reqs.first().expect("first req");
+    assert_eq!(
+        first_req.get("model").and_then(Value::as_str),
+        Some("mock-smart")
+    );
+    assert!(first_req.to_string().contains("terse-analyst"));
+}
+
+#[tokio::test]
+async fn e2e_group_debounce_mute_rolling_summary_dedup_pruner_and_stability_stress() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (llm_addr, llm_state, llm_srv) = spawn_mock_openai_server("stress-ok").await;
+
+    let mut cfg = base_config(tmp.path().to_path_buf(), llm_addr);
+    cfg.engine.summary_trigger_messages = 4;
+    cfg.engine.summary_max_concurrency = 2;
+    cfg.engine.group_debounce_ms = 60;
+    cfg.engine.group_debounce_max_messages = 4;
+    cfg.engine.actor_idle_evict_secs = 10;
+    cfg.engine.inbound_dedup_ttl_secs = 60;
+    cfg.engine.inbound_dedup_prune_interval_secs = 60;
+
+    let clock = Arc::new(VirtualClock::new(1_700_200_000));
+    let server = prepare_server_with_storage_options(
+        &cfg,
+        Arc::clone(&clock) as Arc<dyn TimeSource>,
+        test_storage_options(),
+    )
+    .await
+    .expect("prepare");
+    let storage = server.storage().clone();
+
+    run_muted_check(&storage, server.engine()).await;
+    run_burst_override_check(&storage, server.engine(), &llm_state).await;
+
+    // High-frequency cross-conversation stress (16 conversations x 6 turns = 96 turns).
+    let mut stress_handles = Vec::new();
+    for conv_idx in 0..16_u32 {
+        let eng = server.engine().clone();
+        let ch = server.local_channel().clone();
+        stress_handles.push(tokio::spawn(async move {
+            for turn in 0..6_u32 {
+                let inbound = ch
+                    .build_inbound(
+                        &format!("stress-{conv_idx}"),
+                        &format!("u-{conv_idx}"),
+                        "StressUser",
+                        format!("conv {conv_idx} turn {turn}"),
+                        None,
+                    )
+                    .expect("inbound");
+                let out = eng
+                    .handle_message(inbound, None, None)
+                    .await
+                    .expect("stress turn ok");
+                assert!(matches!(out, TurnOutcome::Replied { .. }));
+            }
+        }));
+    }
+    for h in stress_handles {
+        h.await.expect("stress task join");
+    }
+
+    let sample_key = ConversationKey::parse("local:stress-0").expect("k");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while storage
+            .get_summary(&sample_key)
+            .await
+            .expect("get summary")
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("rolling summary generated for stress conversation");
+    assert!(
+        storage
+            .search_facts(&sample_key, "stress", 10)
+            .await
+            .expect("facts")
+            .is_empty(),
+        "rolling summaries must never silently pollute memory_facts"
+    );
+
+    clock.advance(120);
+    let reaped = server.engine().reap_idle_actors().await;
+    assert!(reaped >= 16, "expected >= 16 reaped actors, got {reaped}");
+    assert_eq!(server.engine().active_actor_count(), 0);
+    let pruned = server
+        .engine()
+        .prune_expired_dedup(60)
+        .await
+        .expect("prune dedup");
+    assert!(
+        pruned >= 96,
+        "expected >= 96 pruned dedup rows, got {pruned}"
+    );
+
+    let shutdown = server.shutdown_token();
+    let run_handle = tokio::spawn(async move { server.run().await });
+    shutdown.cancel();
+    run_handle.await.expect("join").expect("clean shutdown");
+    llm_srv.abort();
+}

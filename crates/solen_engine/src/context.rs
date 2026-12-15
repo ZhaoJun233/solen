@@ -7,9 +7,10 @@ use solen_core::config::EngineSettings;
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::ports::{
-    ConversationRecord, ConversationRepo, ConversationSummary, InboundMessage, LlmMessage,
-    LlmProviderPort, LlmRequest, MemoryRepo, StoredMessage, ToolSpec,
+    CancelTokenPort, ConversationRecord, ConversationRepo, ConversationSummary, InboundMessage,
+    LlmMessage, LlmProviderPort, LlmRequest, MemoryRepo, StoredMessage, ToolSpec,
 };
+use solen_core::redaction::redact_text_shape;
 
 /// Rough token cost reserved per inline image block when enforcing the prompt budget.
 const TOKENS_PER_IMAGE_BLOCK: usize = 256;
@@ -192,20 +193,55 @@ pub async fn assemble_context(
     })
 }
 
-/// Checks if unsummarized messages exceed `summary_trigger_messages` and updates
-/// `conversation_summaries` via the `fast` logical model alias.
+/// Parameters controlling a single background rolling-summary compaction job.
+pub struct SummaryCompactionRequest {
+    /// Target conversation scope key.
+    pub key: ConversationKey,
+    /// Fallback `covered_until_msg_id` floor when no summary row is cached yet.
+    pub fallback_covered_until_id: i64,
+    /// Minimum unsummarized message count required to trigger `fast` compaction.
+    pub trigger_threshold: usize,
+    /// Wall-clock Unix timestamp (seconds) recorded on the updated summary row.
+    pub updated_unix: i64,
+}
+
+/// Checks if unsummarized messages exceed `trigger_threshold` and updates
+/// `conversation_summaries` via the `fast` logical model alias without writing to `memory_facts`.
 pub async fn maybe_compact_summary(
-    key: ConversationKey,
-    covered_until_id: i64,
-    trigger_threshold: usize,
-    updated_unix: i64,
+    params: SummaryCompactionRequest,
     conv_repo: Arc<dyn ConversationRepo>,
     memory_repo: Arc<dyn MemoryRepo>,
     llm: Arc<dyn LlmProviderPort>,
+    cancel: Option<&dyn CancelTokenPort>,
 ) {
-    if trigger_threshold == 0 {
+    let SummaryCompactionRequest {
+        key,
+        fallback_covered_until_id,
+        trigger_threshold,
+        updated_unix,
+    } = params;
+    if trigger_threshold == 0 || cancel.is_some_and(CancelTokenPort::is_cancelled) {
         return;
     }
+
+    // Re-read latest persisted summary pointer so consecutive turns never compact stale ranges.
+    let existing_summary = match memory_repo.get_summary(&key).await {
+        Ok(found) => found,
+        Err(err) => {
+            aster_forge_logging::warn!(
+                scope = %redact_text_shape(key.as_str()),
+                error_kind = err.kind().as_str(),
+                "failed reading existing summary for async summary compaction"
+            );
+            return;
+        }
+    };
+    let covered_until_id = existing_summary
+        .as_ref()
+        .map_or(fallback_covered_until_id, |s| {
+            s.covered_until_msg_id.max(fallback_covered_until_id)
+        });
+
     let pending: Vec<StoredMessage> = match conv_repo
         .messages_after(&key, covered_until_id, trigger_threshold.saturating_add(16))
         .await
@@ -213,41 +249,24 @@ pub async fn maybe_compact_summary(
         Ok(msgs) => msgs,
         Err(err) => {
             aster_forge_logging::warn!(
-                error = %err,
+                scope = %redact_text_shape(key.as_str()),
+                error_kind = err.kind().as_str(),
                 "failed reading unsummarized messages for async summary compaction"
             );
             return;
         }
     };
-    if pending.len() < trigger_threshold {
+    if pending.len() < trigger_threshold || cancel.is_some_and(CancelTokenPort::is_cancelled) {
         return;
     }
     let Some(last_msg_id) = pending.last().map(|m| m.id) else {
         return;
     };
 
-    let existing_summary = memory_repo
-        .get_summary(&key)
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.summary_text);
-
-    let mut prompt = String::from(
-        "Summarize the following conversation concisely, preserving key facts and decisions:\n",
+    let prompt = build_summary_prompt(
+        existing_summary.as_ref().map(|s| s.summary_text.as_str()),
+        &pending,
     );
-    if let Some(prev) = existing_summary {
-        prompt.push_str("\nPrevious summary:\n");
-        prompt.push_str(&prev);
-        prompt.push('\n');
-    }
-    prompt.push_str("\nNew messages:\n");
-    for msg in &pending {
-        prompt.push_str(&msg.role);
-        prompt.push_str(": ");
-        prompt.push_str(&msg.content);
-        prompt.push('\n');
-    }
 
     let request = LlmRequest {
         model_alias: "fast".to_owned(),
@@ -259,17 +278,21 @@ pub async fn maybe_compact_summary(
         max_output_tokens: Some(512),
     };
 
-    match llm.complete(&request).await {
+    match llm.complete_stream(&request, None, cancel).await {
         Ok(resp) if !resp.text.trim().is_empty() => {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return;
+            }
             let summary = ConversationSummary {
-                conversation_key: key,
+                conversation_key: key.clone(),
                 summary_text: resp.text.trim().to_owned(),
                 covered_until_msg_id: last_msg_id,
                 updated_unix,
             };
             if let Err(err) = memory_repo.upsert_summary(&summary).await {
                 aster_forge_logging::warn!(
-                    error = %err,
+                    scope = %redact_text_shape(key.as_str()),
+                    error_kind = err.kind().as_str(),
                     "failed persisting rolling conversation summary"
                 );
             }
@@ -277,9 +300,31 @@ pub async fn maybe_compact_summary(
         Ok(_) => {}
         Err(err) => {
             aster_forge_logging::warn!(
-                error = %err,
+                scope = %redact_text_shape(key.as_str()),
+                error_kind = err.kind().as_str(),
                 "async fast-model summary compaction skipped due to provider error"
             );
         }
     }
+}
+
+fn build_summary_prompt(previous_summary: Option<&str>, pending: &[StoredMessage]) -> String {
+    let mut prompt = String::from(
+        "Summarize the following conversation concisely, preserving key facts and decisions:\n",
+    );
+    if let Some(prev) = previous_summary
+        && !prev.trim().is_empty()
+    {
+        prompt.push_str("\nPrevious summary:\n");
+        prompt.push_str(prev.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str("\nNew messages:\n");
+    for msg in pending {
+        prompt.push_str(&msg.role);
+        prompt.push_str(": ");
+        prompt.push_str(&msg.content);
+        prompt.push('\n');
+    }
+    prompt
 }

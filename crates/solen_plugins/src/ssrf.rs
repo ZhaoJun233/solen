@@ -1,7 +1,7 @@
 //! SSRF-hardened outbound HTTP client with pre-connect DNS resolution, all-IP CIDR filtering,
 //! DNS-rebinding pinning, manual hop-by-hop redirect validation, and bounded response streaming.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,10 @@ use http::header::{
 };
 use http::{HeaderMap, Method, StatusCode};
 use solen_core::error::SolenError;
+use solen_core::net_policy::{
+    NetPolicyError, validate_http_scheme, validate_no_embedded_credentials,
+    validate_public_ip as core_validate_public_ip, validate_redirect_transition,
+};
 use solen_core::ports::{BoxFuture, CancelTokenPort};
 use thiserror::Error;
 use url::{Host, Url};
@@ -134,127 +138,22 @@ impl SsrfError {
 
 /// Validates that an [`IpAddr`] is globally routable public unicast (Fail-Closed).
 ///
-/// Blocks loopback, unspecified, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local / cloud
-/// metadata (`169.254.0.0/16`), multicast, reserved, documentation, ULA (`fc00::/7`), IPv6
-/// link-local (`fe80::/10`), NAT64 (`64:ff9b::/96`), Teredo, 6to4, and IPv4-mapped IPv6
-/// (`::ffff:0:0/96`) unpacked through the same IPv4 rules.
+/// Delegates to the shared Layer 0 [`solen_core::net_policy::validate_public_ip`] rule set.
 ///
 /// # Errors
 /// Returns [`SsrfError::NonPublicIpBlocked`] if the IP is non-public.
 pub fn validate_public_ip(ip: IpAddr) -> Result<(), SsrfError> {
-    match ip {
-        IpAddr::V4(v4) => {
-            if is_non_public_ipv4(v4) {
-                Err(SsrfError::NonPublicIpBlocked { ip })
-            } else {
-                Ok(())
-            }
-        }
-        IpAddr::V6(v6) => {
-            if is_non_public_ipv6(v6) {
-                Err(SsrfError::NonPublicIpBlocked { ip })
-            } else {
-                Ok(())
-            }
-        }
-    }
+    core_validate_public_ip(ip).map_err(map_net_policy_err)
 }
 
-const fn is_non_public_ipv4(v4: Ipv4Addr) -> bool {
-    let [o0, o1, o2, _o3] = v4.octets();
-    // 0.0.0.0/8 (unspecified / "this network")
-    if o0 == 0 {
-        return true;
+fn map_net_policy_err(err: NetPolicyError) -> SsrfError {
+    match err {
+        NetPolicyError::InvalidUrl { detail } => SsrfError::InvalidUrl { detail },
+        NetPolicyError::DisallowedScheme { scheme } => SsrfError::DisallowedScheme { scheme },
+        NetPolicyError::DowngradeRedirectBlocked => SsrfError::DowngradeRedirectBlocked,
+        NetPolicyError::EmbeddedCredentialsForbidden => SsrfError::EmbeddedCredentialsForbidden,
+        NetPolicyError::NonPublicIpBlocked { ip } => SsrfError::NonPublicIpBlocked { ip },
     }
-    // 10.0.0.0/8 (RFC 1918 private)
-    if o0 == 10 {
-        return true;
-    }
-    // 100.64.0.0/10 (RFC 6598 CGNAT)
-    if o0 == 100 && (o1 & 0b1100_0000) == 64 {
-        return true;
-    }
-    // 127.0.0.0/8 (loopback)
-    if o0 == 127 {
-        return true;
-    }
-    // 169.254.0.0/16 (link-local + cloud IMDS 169.254.169.254)
-    if o0 == 169 && o1 == 254 {
-        return true;
-    }
-    // 172.16.0.0/12 (RFC 1918 private)
-    if o0 == 172 && o1 >= 16 && o1 <= 31 {
-        return true;
-    }
-    // 192.0.0.0/24 (IETF protocol assignments) and 192.0.2.0/24 (TEST-NET-1)
-    if o0 == 192 && o1 == 0 && (o2 == 0 || o2 == 2) {
-        return true;
-    }
-    // 192.88.99.0/24 (6to4 relay anycast)
-    if o0 == 192 && o1 == 88 && o2 == 99 {
-        return true;
-    }
-    // 192.168.0.0/16 (RFC 1918 private)
-    if o0 == 192 && o1 == 168 {
-        return true;
-    }
-    // 198.18.0.0/15 (benchmarking)
-    if o0 == 198 && (o1 == 18 || o1 == 19) {
-        return true;
-    }
-    // 198.51.100.0/24 (TEST-NET-2) and 203.0.113.0/24 (TEST-NET-3)
-    if (o0 == 198 && o1 == 51 && o2 == 100) || (o0 == 203 && o1 == 0 && o2 == 113) {
-        return true;
-    }
-    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    o0 >= 224
-}
-
-const fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
-    let [s0, s1, s2, s3, s4, s5, _s6, _s7] = v6.segments();
-    // Unspecified (::) and loopback (::1)
-    if v6.is_unspecified() || v6.is_loopback() {
-        return true;
-    }
-    // IPv4-mapped (::ffff:0:0/96): unpack and check through IPv4 rules.
-    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-        return is_non_public_ipv4(mapped_v4);
-    }
-    // Deprecated IPv4-compatible (::/96)
-    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
-        return true;
-    }
-    // IPv4-translated (::ffff:0:0:0/96)
-    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0 {
-        return true;
-    }
-    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
-    if s0 == 0x0064 && s1 == 0xff9b && ((s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0) || s2 == 0x0001)
-    {
-        return true;
-    }
-    // Discard-only (100::/64)
-    if s0 == 0x0100 && s1 == 0 && s2 == 0 && s3 == 0 {
-        return true;
-    }
-    // Teredo (2001::/32), benchmarking (2001:2::/48), documentation (2001:db8::/32)
-    if s0 == 0x2001 && (s1 == 0 || (s1 == 0x0002 && s2 == 0) || s1 == 0x0db8) {
-        return true;
-    }
-    // 6to4 (2002::/16) — can embed private IPv4
-    if s0 == 0x2002 {
-        return true;
-    }
-    // Unique local (fc00::/7)
-    if (s0 & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    // Link-local (fe80::/10) and deprecated site-local (fec0::/10)
-    if (s0 & 0xffc0) == 0xfe80 || (s0 & 0xffc0) == 0xfec0 {
-        return true;
-    }
-    // Multicast (ff00::/8)
-    (s0 & 0xff00) == 0xff00
 }
 
 /// Injectable async DNS resolver so SSRF tests can deterministically validate multi-IP resolution.
@@ -583,14 +482,9 @@ fn parse_and_validate_url(raw: &str) -> Result<Url, SsrfError> {
     let parsed = Url::parse(trimmed).map_err(|parse_err| SsrfError::InvalidUrl {
         detail: format!("malformed URL: {parse_err}"),
     })?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(SsrfError::DisallowedScheme {
-            scheme: parsed.scheme().to_owned(),
-        });
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(SsrfError::EmbeddedCredentialsForbidden);
-    }
+    validate_http_scheme(parsed.scheme()).map_err(map_net_policy_err)?;
+    validate_no_embedded_credentials(parsed.username(), parsed.password())
+        .map_err(map_net_policy_err)?;
     if parsed.host().is_none() {
         return Err(SsrfError::InvalidUrl {
             detail: "URL missing host".to_owned(),
@@ -618,17 +512,9 @@ fn resolve_redirect_url(current: &Url, headers: &HeaderMap) -> Result<Url, SsrfE
     let next = current
         .join(raw_loc)
         .map_err(|_join_err| SsrfError::InvalidRedirectLocation)?;
-    if !matches!(next.scheme(), "http" | "https") {
-        return Err(SsrfError::DisallowedScheme {
-            scheme: next.scheme().to_owned(),
-        });
-    }
-    if current.scheme() == "https" && next.scheme() == "http" {
-        return Err(SsrfError::DowngradeRedirectBlocked);
-    }
-    if !next.username().is_empty() || next.password().is_some() {
-        return Err(SsrfError::EmbeddedCredentialsForbidden);
-    }
+    validate_redirect_transition(current.scheme(), next.scheme()).map_err(map_net_policy_err)?;
+    validate_no_embedded_credentials(next.username(), next.password())
+        .map_err(map_net_policy_err)?;
     Ok(next)
 }
 

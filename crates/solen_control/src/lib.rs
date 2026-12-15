@@ -18,18 +18,27 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use aster_forge_metrics::MetricsProvider;
 use aster_forge_utils::time::TimeSource;
-use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use serde::Serialize;
+use futures_util::{SinkExt as _, StreamExt as _};
+use serde::{Deserialize, Serialize};
 use solen_core::DAEMON_NAME;
-use solen_core::ports::ReadinessProbe;
+use solen_core::error::SolenError;
+use solen_core::ports::{ReadinessProbe, ReverseWsIngressPort, WsAuthDecision, WsFrameSender};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
+
+/// Bounded per-connection outbound text frame queue for reverse `WebSocket` sessions.
+const REVERSE_WS_OUTBOUND_QUEUE: usize = 64;
 
 /// Shared state injected into the Axum control-plane router.
 #[derive(Clone)]
@@ -38,6 +47,8 @@ pub struct ControlPlaneState {
     time_source: Arc<dyn TimeSource>,
     ready: Arc<AtomicBool>,
     probes: Arc<Vec<Arc<dyn ReadinessProbe>>>,
+    reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
+    shutdown_token: CancellationToken,
 }
 
 impl ControlPlaneState {
@@ -59,7 +70,23 @@ impl ControlPlaneState {
             time_source,
             ready: Arc::new(AtomicBool::new(true)),
             probes: Arc::new(probes),
+            reverse_ws: None,
+            shutdown_token: CancellationToken::new(),
         }
+    }
+
+    /// Attaches a token-authenticated reverse `WebSocket` ingress port (for example `OneBot` v11).
+    #[must_use]
+    pub fn with_reverse_ws(mut self, port: Arc<dyn ReverseWsIngressPort>) -> Self {
+        self.reverse_ws = Some(port);
+        self
+    }
+
+    /// Binds a shared graceful-shutdown token so active reverse `WebSocket` sessions close cleanly.
+    #[must_use]
+    pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
+        self.shutdown_token = shutdown_token;
+        self
     }
 
     /// Updates the top-level operational readiness gate (for example during graceful shutdown).
@@ -122,18 +149,140 @@ struct ReadyResponse {
     components: BTreeMap<&'static str, bool>,
 }
 
-/// Builds the Axum control-plane router with observability endpoints and strict cache headers.
+/// Builds the Axum control-plane router with observability endpoints, optional authenticated
+/// reverse `WebSocket` channel ingress, and strict cache headers.
 pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Router {
     let metrics_router =
         aster_forge_observability::axum::prometheus_router("/metrics").layer(Extension(metrics));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/web/assets/{*path}", get(missing_web_asset))
+        .route("/web/assets/{*path}", get(missing_web_asset));
+
+    if let Some(ws_port) = state.reverse_ws.as_ref() {
+        let mount_path = ws_port.mount_path().to_owned();
+        router = router.route(&mount_path, get(reverse_ws_upgrade));
+    }
+
+    router
         .with_state(state)
         .merge(metrics_router)
         .layer(CompressionLayer::new())
+}
+
+#[derive(Deserialize)]
+struct ReverseWsQuery {
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+struct AxumWsFrameSender {
+    tx: mpsc::Sender<String>,
+    close_cancel: CancellationToken,
+}
+
+impl WsFrameSender for AxumWsFrameSender {
+    fn send_text(&self, payload: String) -> Result<(), SolenError> {
+        self.tx
+            .try_send(payload)
+            .map_err(|_err| SolenError::Transient {
+                component: "control",
+                detail: "reverse websocket outbound queue full or closed".to_owned(),
+            })
+    }
+
+    fn close(&self) {
+        self.close_cancel.cancel();
+    }
+}
+
+async fn reverse_ws_upgrade(
+    State(state): State<ControlPlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<ReverseWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(port) = state.reverse_ws.as_ref().map(Arc::clone) else {
+        return no_store_response(StatusCode::NOT_FOUND, "not found");
+    };
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let decision = port
+        .authorize(auth_header, query.access_token.as_deref())
+        .await;
+    if !matches!(decision, Ok(WsAuthDecision::Authorized)) {
+        return no_store_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let max_bytes = port.max_frame_bytes();
+    let shutdown = state.shutdown_token.clone();
+    ws.max_frame_size(max_bytes)
+        .max_message_size(max_bytes)
+        .on_upgrade(move |socket| drive_reverse_ws_session(socket, port, max_bytes, shutdown))
+}
+
+async fn drive_reverse_ws_session(
+    socket: WebSocket,
+    port: Arc<dyn ReverseWsIngressPort>,
+    max_bytes: usize,
+    shutdown: CancellationToken,
+) {
+    let (mut ws_sink, mut ws_read) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(REVERSE_WS_OUTBOUND_QUEUE);
+    let session_cancel = shutdown.child_token();
+    let sender = Arc::new(AxumWsFrameSender {
+        tx: out_tx,
+        close_cancel: session_cancel.clone(),
+    });
+    let conn_id = port.on_connected(sender);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = session_cancel.cancelled() => {
+                drop(tokio::time::timeout(Duration::from_millis(500), ws_sink.send(WsMessage::Close(None))).await);
+                break;
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(payload) = maybe_out else {
+                    break;
+                };
+                if ws_sink.send(WsMessage::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_in = ws_read.next() => {
+                let Some(Ok(frame)) = maybe_in else {
+                    break;
+                };
+                match frame {
+                    WsMessage::Text(text) => {
+                        if text.len() > max_bytes {
+                            aster_forge_logging::warn!("reverse websocket frame exceeded hard byte limit; closing");
+                            break;
+                        }
+                        if let Err(err) = port.on_text_frame(conn_id, text.to_string()).await {
+                            aster_forge_logging::warn!(
+                                error_kind = err.kind().as_str(),
+                                "reverse websocket inbound frame handler error"
+                            );
+                        }
+                    }
+                    WsMessage::Ping(data) => {
+                        if ws_sink.send(WsMessage::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    WsMessage::Close(_) => break,
+                    WsMessage::Pong(_) | WsMessage::Binary(_) => {}
+                }
+            }
+        }
+    }
+
+    port.on_disconnected(conn_id);
 }
 
 async fn healthz(State(state): State<ControlPlaneState>) -> Response {
@@ -295,6 +444,150 @@ mod tests {
 
         assert_eq!(get_uri(&router, "/metrics").await.status(), StatusCode::OK);
 
+        metrics
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .expect("metrics shutdown");
+    }
+
+    struct MockReverseWs {
+        expected_token: String,
+        received: std::sync::Mutex<Vec<String>>,
+        sender: std::sync::Mutex<Option<Arc<dyn solen_core::ports::WsFrameSender>>>,
+        disconnected: AtomicBool,
+    }
+
+    impl solen_core::ports::ReverseWsIngressPort for MockReverseWs {
+        fn channel_kind(&self) -> solen_core::channel::ChannelKind {
+            solen_core::channel::ChannelKind::QqPrivate
+        }
+        fn mount_path(&self) -> &'static str {
+            "/channels/onebot/ws"
+        }
+        fn max_frame_bytes(&self) -> usize {
+            65_536
+        }
+        fn authorize<'a>(
+            &'a self,
+            authorization_header: Option<&'a str>,
+            query_access_token: Option<&'a str>,
+        ) -> solen_core::ports::BoxFuture<
+            'a,
+            Result<solen_core::ports::WsAuthDecision, solen_core::error::SolenError>,
+        > {
+            let ok_bearer = authorization_header
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .is_some_and(|t| t == self.expected_token);
+            let ok_query = query_access_token.is_some_and(|t| t == self.expected_token);
+            Box::pin(async move {
+                Ok(if ok_bearer || ok_query {
+                    solen_core::ports::WsAuthDecision::Authorized
+                } else {
+                    solen_core::ports::WsAuthDecision::Unauthorized
+                })
+            })
+        }
+        fn on_connected(&self, sender: Arc<dyn solen_core::ports::WsFrameSender>) -> u64 {
+            *self.sender.lock().expect("lock") = Some(sender);
+            1
+        }
+        fn on_text_frame(
+            &self,
+            _connection_id: u64,
+            payload: String,
+        ) -> solen_core::ports::BoxFuture<'_, Result<(), solen_core::error::SolenError>> {
+            self.received.lock().expect("lock").push(payload.clone());
+            if let Some(tx) = self.sender.lock().expect("lock").as_ref() {
+                drop(tx.send_text(format!("ack:{payload}")));
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn on_disconnected(&self, _connection_id: u64) {
+            self.disconnected.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_ws_enforces_401_without_valid_token_and_exchanges_frames_when_authorized() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use solen_core::ports::ReverseWsIngressPort;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message as ClientWsMsg;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        use tokio_util::sync::CancellationToken;
+
+        let mock_ws = Arc::new(MockReverseWs {
+            expected_token: "rev-secret-10001".to_owned(),
+            received: std::sync::Mutex::new(Vec::new()),
+            sender: std::sync::Mutex::new(None),
+            disconnected: AtomicBool::new(false),
+        });
+        let shutdown = CancellationToken::new();
+        let state = ControlPlaneState::new("0.1.0-alpha.1", Arc::new(SystemClock))
+            .with_reverse_ws(Arc::clone(&mock_ws) as Arc<dyn ReverseWsIngressPort>)
+            .with_shutdown_token(shutdown.clone());
+        let metrics = MetricsProvider::builder()
+            .with_prometheus()
+            .expect("prometheus")
+            .build()
+            .expect("metrics");
+        let router = build_router(state, metrics.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, router).await);
+        });
+
+        let missing_err =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/channels/onebot/ws"))
+                .await
+                .expect_err("missing token must fail handshake");
+        assert!(format!("{missing_err}").contains("401"));
+
+        let wrong_err = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/channels/onebot/ws?access_token=wrong"
+        ))
+        .await
+        .expect_err("wrong token must fail handshake");
+        assert!(format!("{wrong_err}").contains("401"));
+
+        let mut req = format!("ws://{addr}/channels/onebot/ws")
+            .into_client_request()
+            .expect("ws req");
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            "Bearer rev-secret-10001".parse().expect("header"),
+        );
+        let (mut client_ws, _resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("authorized ws connect");
+        client_ws
+            .send(ClientWsMsg::Text("ping-json".into()))
+            .await
+            .expect("send text");
+        let reply = client_ws
+            .next()
+            .await
+            .expect("reply frame")
+            .expect("ok frame");
+        assert_eq!(reply, ClientWsMsg::Text("ack:ping-json".into()));
+        assert_eq!(
+            *mock_ws.received.lock().expect("lock"),
+            vec!["ping-json".to_owned()]
+        );
+
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !mock_ws.disconnected.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("disconnect callback runs on shutdown");
+        assert!(mock_ws.disconnected.load(Ordering::Acquire));
+
+        server.abort();
         metrics
             .shutdown(std::time::Duration::from_secs(1))
             .await

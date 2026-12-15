@@ -38,18 +38,22 @@ use aster_forge_runtime::{
     try_runtime_component_with_shutdown,
 };
 use aster_forge_utils::time::{SystemClock, TimeSource};
-use solen_channels::{ChannelRegistry, LocalChannel};
+use solen_channels::{
+    ChannelRouter, LocalChannel, OneBotChannelDeps, OneBotV11Channel, ReservedWebhookSlot,
+};
 use solen_control::{ControlPlaneState, ReadinessState, build_router};
 use solen_core::channel::ChannelKind;
 use solen_core::config::{
-    ConfigError, LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings, PortPolicy,
-    SolenConfig,
+    ConfigError, LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings,
+    OneBotConnectionMode, PortPolicy, SolenConfig,
 };
+use solen_core::error::SolenError;
 #[cfg(feature = "reminders")]
 use solen_core::ports::ReminderStorePort;
 use solen_core::ports::{
-    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort, MemoryRepo,
-    ReadinessProbe, SecretStore, ToolRegistryPort,
+    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, InboundDispatchPort,
+    LlmProviderPort, MemoryRepo, ReadinessProbe, ReverseWsIngressPort, SecretStore,
+    ToolRegistryPort,
 };
 #[cfg(feature = "reminders")]
 use solen_engine::ReminderDispatcher;
@@ -66,7 +70,6 @@ use solen_storage::{
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
-#[cfg(feature = "reminders")]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -90,6 +93,9 @@ pub enum ServerError {
     /// Unified tool registry or MCP client initialization failed.
     #[error(transparent)]
     Plugins(#[from] PluginHostBuildError),
+    /// Channel adapter initialization failed.
+    #[error(transparent)]
+    Channel(#[from] SolenError),
     /// Logging initialization failed.
     #[error("logging initialization failed: {0}")]
     Logging(String),
@@ -118,6 +124,9 @@ pub struct PreparedServer {
     reminder_dispatcher: Option<Arc<ReminderDispatcher>>,
     #[cfg(feature = "reminders")]
     reminder_task: Option<(CancellationToken, JoinHandle<()>)>,
+    onebot_channel: Option<Arc<OneBotV11Channel>>,
+    onebot_forward_task: Option<(CancellationToken, JoinHandle<()>)>,
+    channel_router: ChannelRouter,
     local_channel: LocalChannel,
     shutdown_grace: Duration,
 }
@@ -153,6 +162,18 @@ impl PreparedServer {
         &self.local_channel
     }
 
+    /// Returns a reference to the unified [`ChannelRouter`].
+    #[must_use]
+    pub const fn channel_router(&self) -> &ChannelRouter {
+        &self.channel_router
+    }
+
+    /// Returns the active [`OneBotV11Channel`] when `channels.onebot_v11.enabled` is `true`.
+    #[must_use]
+    pub fn onebot_channel(&self) -> Option<&Arc<OneBotV11Channel>> {
+        self.onebot_channel.as_ref()
+    }
+
     /// Returns a reference to the live unified [`ToolRegistry`] (supports atomic MCP hot-reload).
     #[must_use]
     pub const fn tool_registry(&self) -> &Arc<ToolRegistry> {
@@ -177,7 +198,15 @@ impl PreparedServer {
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
 
-        // Shutdown order: 1) ReminderDispatcher -> 2) Engine actors -> 3) MCP/ToolRegistry -> 4) SQLite WAL -> 5) Metrics.
+        // Shutdown order:
+        // 1) HTTP/Reverse WS (runtime.run) -> 2) OneBot Forward WS -> 3) ReminderDispatcher
+        // -> 4) Engine actors/reaper/dedup-pruner/summary pool -> 5) MCP/ToolRegistry
+        // -> 6) SQLite WAL checkpoint -> 7) Metrics.
+        if let Some((ob_cancel, ob_handle)) = self.onebot_forward_task {
+            ob_cancel.cancel();
+            drop(tokio::time::timeout(Duration::from_secs(5), ob_handle).await);
+        }
+
         #[cfg(feature = "reminders")]
         if let Some((rem_cancel, rem_handle)) = self.reminder_task {
             rem_cancel.cancel();
@@ -292,8 +321,17 @@ pub async fn prepare_server_with_storage_options(
         Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
         Arc::clone(&time_source),
     )?);
-    let channels_reg = Arc::new(ChannelRegistry::baseline());
     let local_channel = LocalChannel::new();
+    let (mut channel_router, onebot_channel) = build_channel_router(
+        config,
+        &local_channel,
+        &storage_arc,
+        Arc::clone(&time_source),
+    )?;
+    channel_router.register_webhook(Arc::new(ReservedWebhookSlot::feishu()));
+    channel_router.register_webhook(Arc::new(ReservedWebhookSlot::qq_official()));
+    let router_probe = Arc::new(channel_router.clone());
+
     let tool_registry = Arc::new(
         build_tool_registry(
             &config.tools,
@@ -309,11 +347,7 @@ pub async fn prepare_server_with_storage_options(
         .await?,
     );
 
-    let mut outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
-    outbound_map.insert(
-        ChannelKind::Local,
-        Arc::new(local_channel.clone()) as Arc<dyn ChannelOutboundPort>,
-    );
+    let outbound_map = channel_router.channel_map();
     let engine = build_engine_runtime(
         config,
         &storage_arc,
@@ -322,19 +356,26 @@ pub async fn prepare_server_with_storage_options(
         outbound_map.clone(),
         Arc::clone(&time_source),
     );
+    if let Some(ref onebot) = onebot_channel {
+        onebot.set_inbound_sink(Arc::new(engine.clone()) as Arc<dyn InboundDispatchPort>);
+    }
 
-    let probes: Vec<Arc<dyn ReadinessProbe>> = vec![
-        Arc::clone(&storage_arc) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&providers) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&channels_reg) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&tool_registry) as Arc<dyn ReadinessProbe>,
-        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
-    ];
-    let control_state =
-        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), Arc::clone(&time_source), probes);
+    let probes = build_readiness_probes(
+        &storage_arc,
+        &providers,
+        router_probe,
+        &tool_registry,
+        &engine,
+        onebot_channel.as_ref(),
+    );
 
-    let (local_addr, runtime, shutdown_token, metrics) =
-        match setup_http_plane(config, &control_state) {
+    let reverse_ws_port = onebot_channel.as_ref().and_then(|onebot| {
+        (config.channels.onebot_v11.mode == OneBotConnectionMode::ReverseWs)
+            .then(|| Arc::clone(onebot) as Arc<dyn ReverseWsIngressPort>)
+    });
+
+    let (local_addr, runtime, shutdown_token, metrics, control_state) =
+        match setup_http_plane(config, Arc::clone(&time_source), probes, reverse_ws_port) {
             Ok(parts) => parts,
             Err(err) => {
                 // Guarantee stdio MCP child process trees and engine background tasks are torn
@@ -344,6 +385,9 @@ pub async fn prepare_server_with_storage_options(
                 return Err(err);
             }
         };
+
+    let onebot_forward_task =
+        spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref(), &shutdown_token);
 
     #[cfg(feature = "reminders")]
     let reminders = spawn_optional_reminders(
@@ -367,20 +411,95 @@ pub async fn prepare_server_with_storage_options(
         reminder_dispatcher: reminders.dispatcher,
         #[cfg(feature = "reminders")]
         reminder_task: reminders.task,
+        onebot_channel,
+        onebot_forward_task,
+        channel_router,
         local_channel,
         shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
     })
 }
 
+fn build_readiness_probes(
+    storage: &Arc<SolenStorage>,
+    providers: &Arc<ProviderRouter>,
+    router_probe: Arc<ChannelRouter>,
+    tool_registry: &Arc<ToolRegistry>,
+    engine: &EngineRuntime,
+    onebot_channel: Option<&Arc<OneBotV11Channel>>,
+) -> Vec<Arc<dyn ReadinessProbe>> {
+    let mut probes: Vec<Arc<dyn ReadinessProbe>> = vec![
+        Arc::clone(storage) as Arc<dyn ReadinessProbe>,
+        Arc::clone(providers) as Arc<dyn ReadinessProbe>,
+        router_probe as Arc<dyn ReadinessProbe>,
+        Arc::clone(tool_registry) as Arc<dyn ReadinessProbe>,
+        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
+    ];
+    if let Some(onebot) = onebot_channel {
+        probes.push(Arc::clone(onebot) as Arc<dyn ReadinessProbe>);
+    }
+    probes
+}
+
+fn spawn_onebot_forward_if_enabled(
+    config: &SolenConfig,
+    onebot_channel: Option<&Arc<OneBotV11Channel>>,
+    shutdown_token: &CancellationToken,
+) -> Option<(CancellationToken, JoinHandle<()>)> {
+    if config.channels.onebot_v11.mode != OneBotConnectionMode::ForwardWs {
+        return None;
+    }
+    let onebot = onebot_channel?;
+    let ob_cancel = shutdown_token.child_token();
+    let ob_handle = Arc::clone(onebot).spawn_forward_ws(ob_cancel.clone());
+    Some((ob_cancel, ob_handle))
+}
+
+fn build_channel_router(
+    config: &SolenConfig,
+    local_channel: &LocalChannel,
+    storage: &Arc<SolenStorage>,
+    time_source: Arc<dyn TimeSource>,
+) -> Result<(ChannelRouter, Option<Arc<OneBotV11Channel>>), ServerError> {
+    let mut router = ChannelRouter::new();
+    router.register_outbound(
+        "Synthetic Local Channel",
+        Arc::new(local_channel.clone()) as Arc<dyn ChannelOutboundPort>,
+        None,
+    );
+    let onebot = if config.channels.onebot_v11.enabled {
+        let adapter = Arc::new(OneBotV11Channel::new(
+            config.channels.onebot_v11.clone(),
+            OneBotChannelDeps {
+                secret_store: Some(Arc::clone(storage) as Arc<dyn SecretStore>),
+                time_source,
+                inbound_sink: None,
+                image_fetcher: None,
+            },
+        )?);
+        router.register_outbound(
+            "OneBot v11 Channel",
+            Arc::clone(&adapter) as Arc<dyn ChannelOutboundPort>,
+            Some(Arc::clone(&adapter) as Arc<dyn ReadinessProbe>),
+        );
+        Some(adapter)
+    } else {
+        None
+    };
+    Ok((router, onebot))
+}
+
 fn setup_http_plane(
     config: &SolenConfig,
-    control_state: &ControlPlaneState,
+    time_source: Arc<dyn TimeSource>,
+    probes: Vec<Arc<dyn ReadinessProbe>>,
+    reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
 ) -> Result<
     (
         SocketAddr,
         AsterRuntime<HttpServiceFuture>,
         CancellationToken,
         MetricsProvider,
+        ControlPlaneState,
     ),
     ServerError,
 > {
@@ -391,9 +510,9 @@ fn setup_http_plane(
         .map_err(|err| ServerError::Metrics(err.to_string()))?;
     let listener = bind_tcp_listener(config.server.socket_addr()?)?;
     let local_addr = listener.local_addr()?;
-    let (runtime, shutdown_token) =
-        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
-    Ok((local_addr, runtime, shutdown_token, metrics))
+    let (runtime, shutdown_token, control_state) =
+        build_http_runtime(listener, time_source, probes, reverse_ws, metrics.clone())?;
+    Ok((local_addr, runtime, shutdown_token, metrics, control_state))
 }
 
 fn build_engine_runtime(
@@ -420,12 +539,8 @@ fn build_engine_runtime(
         tools: Some(Arc::clone(tool_registry) as Arc<dyn ToolRegistryPort>),
         time_source,
     });
-    let engine = EngineRuntime::with_ports(
-        config.engine.clone(),
-        ReplyPacingDefaults::default(),
-        guard,
-        engine_ports,
-    );
+    let pacing = ReplyPacingDefaults::from_engine_settings(&config.engine);
+    let engine = EngineRuntime::with_ports(config.engine.clone(), pacing, guard, engine_ports);
     let reaper_interval_secs = u64::try_from(
         config
             .engine
@@ -435,6 +550,10 @@ fn build_engine_runtime(
     )
     .unwrap_or(60);
     engine.start_idle_reaper(Duration::from_secs(reaper_interval_secs));
+    engine.start_dedup_pruner(
+        Duration::from_secs(config.engine.inbound_dedup_prune_interval_secs.max(1)),
+        config.engine.inbound_dedup_ttl_secs,
+    );
     engine
 }
 
@@ -481,13 +600,28 @@ fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
 
 fn build_http_runtime(
     listener: TcpListener,
-    control_state: ControlPlaneState,
+    time_source: Arc<dyn TimeSource>,
+    probes: Vec<Arc<dyn ReadinessProbe>>,
+    reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
     metrics: MetricsProvider,
-) -> Result<(AsterRuntime<HttpServiceFuture>, CancellationToken), ServerError> {
-    let router = build_router(control_state.clone(), metrics);
-    let ready_flag = control_state;
+) -> Result<
+    (
+        AsterRuntime<HttpServiceFuture>,
+        CancellationToken,
+        ControlPlaneState,
+    ),
+    ServerError,
+> {
     let builder = AsterRuntime::builder();
     let shutdown_token = builder.shutdown_token().clone();
+    let mut control_state =
+        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes)
+            .with_shutdown_token(shutdown_token.clone());
+    if let Some(port) = reverse_ws {
+        control_state = control_state.with_reverse_ws(port);
+    }
+    let router = build_router(control_state.clone(), metrics);
+    let ready_flag = control_state.clone();
     let runtime = builder
         .component(try_runtime_component_with_shutdown(
             move |shutdown: CancellationToken| -> io::Result<RuntimeServiceComponent<HttpServiceFuture>> {
@@ -513,7 +647,7 @@ fn build_http_runtime(
             },
         ))?
         .build()?;
-    Ok((runtime, shutdown_token))
+    Ok((runtime, shutdown_token, control_state))
 }
 
 /// Process entrypoint installing `AsterForge` panic & logging hooks and running `solend`.

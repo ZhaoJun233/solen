@@ -80,6 +80,7 @@ axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
 http = "1"
 process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 reqwest = { version = "0.13", default-features = false }
@@ -87,9 +88,11 @@ sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "
 sea-orm-migration = { version = "2.0.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tokio-util = "0.7"
 toml = "1.1"
 tower = { version = "0.5", features = ["util"] }
