@@ -1,4 +1,6 @@
-//! Layer 1 messaging channel adapters (`OneBot` v11, QQ Official, Feishu, Local, Owner Workspace).
+//! Layer 1 messaging channel adapters (`OneBot` v11, `Local`, followed by `Feishu` and `QQ Official`).
+//!
+//! Workbench channel (`workspace:owner`) is retired per RFC 0002.
 
 #![cfg_attr(
     not(test),
@@ -24,27 +26,21 @@ pub struct ChannelDescriptor {
     pub label: &'static str,
 }
 
-/// Registry of enabled channel adapters (expanded with live transports in Phase 3).
+/// Registry of enabled channel adapters (`Local` in Phase 1; `OneBot` v11 first in Phase 3a).
 #[derive(Debug, Clone, Default)]
 pub struct ChannelRegistry {
     channels: Vec<ChannelDescriptor>,
 }
 
 impl ChannelRegistry {
-    /// Creates a registry containing the default baseline owner workbench and local channel.
+    /// Creates a baseline registry containing the synthetic local channel.
     #[must_use]
-    pub fn phase0_baseline() -> Self {
+    pub fn baseline() -> Self {
         Self {
-            channels: vec![
-                ChannelDescriptor {
-                    kind: ChannelKind::OwnerWorkspace,
-                    label: "Owner Workbench (workspace:owner)",
-                },
-                ChannelDescriptor {
-                    kind: ChannelKind::Local,
-                    label: "Synthetic Local Channel",
-                },
-            ],
+            channels: vec![ChannelDescriptor {
+                kind: ChannelKind::Local,
+                label: "Synthetic Local Channel",
+            }],
         }
     }
 
@@ -68,12 +64,17 @@ impl ReadinessProbe for ChannelRegistry {
 #[cfg(test)]
 mod tests {
     use super::ChannelRegistry;
+    use solen_core::channel::ChannelKind;
     use solen_core::ports::ReadinessProbe;
 
     #[test]
-    fn baseline_registry_is_ready() {
-        let registry = ChannelRegistry::phase0_baseline();
-        assert_eq!(registry.descriptors().len(), 2);
+    fn baseline_registry_is_ready_with_local_channel() {
+        let registry = ChannelRegistry::baseline();
+        assert_eq!(registry.descriptors().len(), 1);
+        assert_eq!(
+            registry.descriptors().first().map(|d| d.kind),
+            Some(ChannelKind::Local)
+        );
         assert!(registry.is_ready());
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "solen_providers"
+description = "Layer 1 multi-provider LLM routing, failover, and circuit breaker adapters for Solen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+solen_core.workspace = true

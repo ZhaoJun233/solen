@@ -1,6 +1,6 @@
 [package]
 name = "solen_engine"
-description = "Model routing, reply pacing, layered memory, and persistent Agent session engine for Solen."
+description = "Pure Bot runtime (7-stage pipeline, per-conversation Actor/Mailbox, pacing, and bounded memory) for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

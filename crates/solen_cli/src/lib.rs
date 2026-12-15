@@ -1,5 +1,5 @@
 //! Layer 3 CLI library (`solen`) for configuration validation, runtime diagnostics, and the
-//! frozen read-only `migrate-from-botagent` command contract.
+//! frozen selective read-only `migrate-from-botagent` command contract (RFC 0002).
 
 #![cfg_attr(
     not(test),
@@ -18,9 +18,10 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use solen_core::config::{ConfigError, EnvOverrides, PortPolicy};
-use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
+use solen_core::migration::{CORE_TARGET_TABLES, LegacyMigrationSpec, MigrationMode};
 use solen_storage::{
-    MigrationPreflightError, StorageLayout, load_config_file, preflight_legacy_migration,
+    ConfigLoadError, MigrationPreflightError, StorageLayout, load_config_file,
+    preflight_legacy_migration,
 };
 use thiserror::Error;
 
@@ -29,7 +30,7 @@ use thiserror::Error;
 #[command(
     name = "solen",
     version,
-    about = "Solen multi-channel Agent CLI (config validation, control, and legacy migration)"
+    about = "Solen pure Bot assistant CLI (config validation, headless status, and selective read-only legacy migration)"
 )]
 pub struct Cli {
     /// Subcommand to execute.
@@ -46,13 +47,13 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// Inspect runtime daemon status (expanded with ZBA v1 client in Phase 4).
+    /// Inspect runtime daemon status (expanded with `/api/v1/status` client in Phase 4).
     Status {
         /// Base URL of a running `solend` instance.
         #[arg(long, default_value = "http://127.0.0.1:18245")]
         url: String,
     },
-    /// Offline read-only migration from legacy `BotAgent` (`botagent.db` v20 + `.env`).
+    /// Offline selective read-only migration from legacy `BotAgent` (`botagent.db` v20 + `.env`).
     MigrateFromBotagent {
         /// Path to legacy `botagent.db` (opened strictly read-only; never modified).
         #[arg(long)]
@@ -83,15 +84,18 @@ pub enum ConfigCommand {
 /// Errors produced by CLI command execution.
 #[derive(Debug, Error)]
 pub enum CliError {
-    /// Configuration loading or validation failed.
+    /// Configuration file reading, parsing, or validation failed.
+    #[error(transparent)]
+    ConfigLoad(#[from] ConfigLoadError),
+    /// Pure domain configuration validation failed.
     #[error(transparent)]
     Config(#[from] ConfigError),
     /// Legacy migration preflight check failed.
     #[error(transparent)]
     MigrationPreflight(#[from] MigrationPreflightError),
-    /// `--apply` write mode is explicitly refused until Phase 5 implements the v20 converter.
+    /// `--apply` write mode is explicitly refused until Phase 4 implements the selective converter.
     #[error(
-        "migrate-from-botagent --apply is not yet implemented in Phase 0 (planned for Phase 5); omit --apply for read-only preflight"
+        "migrate-from-botagent --apply is not yet implemented in Phase 0.5 (planned for Phase 4 selective core-table import); omit --apply for read-only preflight"
     )]
     MigrationApplyNotImplemented,
     /// Output writing failed.
@@ -113,16 +117,16 @@ pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(),
             let layout = StorageLayout::from_config(&loaded.storage);
             writeln!(
                 out,
-                "config ok: bind={bind_addr} db={} log_level={:?}",
+                "config ok: bind={bind_addr} db={} log_level={}",
                 layout.database_path().display(),
-                loaded.logging.level
+                loaded.logging.level.as_str()
             )?;
             Ok(())
         }
         Command::Status { url } => {
             writeln!(
                 out,
-                "solen status target={url} (Phase 0 baseline: query GET {url}/healthz; full ZBA v1 CLI client lands in Phase 4)"
+                "solen status target={url} (Phase 0.5 headless baseline: query GET {url}/healthz; /api/v1/status CLI client lands in Phase 4)"
             )?;
             Ok(())
         }
@@ -148,7 +152,8 @@ pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(),
                 MigrationMode::DryRun => {
                     writeln!(
                         out,
-                        "migrate-from-botagent preflight ok (read-only contract verified; mode=DryRun; full v20 table converter lands in Phase 5)"
+                        "migrate-from-botagent preflight ok (read-only contract verified; mode=DryRun; selective core_tables={}; converter lands in Phase 4)",
+                        CORE_TARGET_TABLES.len()
                     )?;
                     Ok(())
                 }
@@ -173,6 +178,7 @@ mod tests {
         let output = String::from_utf8(buf).expect("utf-8 output");
         assert!(output.contains("config ok: bind=127.0.0.1:18245"));
         assert!(output.contains("solen.db"));
+        assert!(output.contains("log_level=info"));
 
         let cli_v6 = Cli::try_parse_from(["solen", "config", "check"]).expect("parse ipv6 cli");
         let v6_env = EnvOverrides {
@@ -196,7 +202,7 @@ mod tests {
         let mut buf2 = Vec::new();
         assert!(matches!(
             execute(cli2, &bad_env, &mut buf2),
-            Err(CliError::Config(_))
+            Err(CliError::ConfigLoad(_))
         ));
     }
 
@@ -233,6 +239,7 @@ mod tests {
         assert!(res.is_ok(), "dry-run preflight should succeed: {res:?}");
         let text = String::from_utf8(out_buf).expect("utf-8");
         assert!(text.contains("preflight ok"));
+        assert!(text.contains("core_tables=10"));
         assert!(!out_dir.exists());
 
         let cli_apply = Cli::try_parse_from([
@@ -249,7 +256,7 @@ mod tests {
         let apply_res = execute(cli_apply, &EnvOverrides::default(), &mut apply_buf);
         assert!(
             matches!(apply_res, Err(CliError::MigrationApplyNotImplemented)),
-            "--apply must fail closed in Phase 0, got: {apply_res:?}"
+            "--apply must fail closed in Phase 0.5, got: {apply_res:?}"
         );
         assert!(apply_buf.is_empty());
         assert!(!out_dir.exists());

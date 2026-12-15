@@ -4,4 +4,5 @@
 
 | RFC | 标题 | 状态 | 日期 |
 | :---: | :--- | :---: | :---: |
-| [0001](0001-solen-rust-architecture-baseline.md) | Solen Rust 架构基线、Crate 分层与共享底座边界 | Accepted | 2026-12-14 |
+| [0001](0001-solen-rust-architecture-baseline.md) | Solen Rust 架构基线、Crate 分层与共享底座边界 | Superseded by 0002 | 2026-12-14 |
+| [0002](0002-solen-pure-bot-architecture.md) | Solen 纯净 Bot 助手架构优化与范围收敛 | Accepted | 2026-12-15 |

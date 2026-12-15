@@ -1,7 +1,9 @@
-//! Layer 1 storage boundary for Solen (`solen.db`, secrets envelope, and hot backups).
+//! Layer 1 storage boundary for Solen (`solen.db`, TOML/env configuration loading, secrets
+//! envelope, hot backups, and selective read-only legacy migration guards).
 //!
-//! Phase 0 establishes single-binding path resolution and read-only legacy migration validation;
-//! Phase 1 wires `SeaORM` 2 + `aster_forge_db` `SQLite` WAL migrations and `aster-fs` locks.
+//! Phase 0.5 establishes single-binding path resolution, TOML/env loading (moved out of Layer 0
+//! `solen_core`), and selective read-only migration preflight; Phase 1 wires `SeaORM` 2 +
+//! `aster_forge_db` `SQLite` WAL migrations (`10 + 1` tables) and `aster-fs` locks.
 
 #![cfg_attr(
     not(test),
@@ -72,6 +74,26 @@ impl ReadinessProbe for StorageLayout {
     }
 }
 
+/// Errors produced when reading, parsing, or validating [`SolenConfig`] in Layer 1.
+#[derive(Debug, Error)]
+pub enum ConfigLoadError {
+    /// Failed to read configuration file from disk.
+    #[error("failed to read config file '{path}': {source}")]
+    ReadFile {
+        /// File path that could not be read.
+        path: PathBuf,
+        /// Underlying IO error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Invalid TOML syntax or unknown field (Fail-Closed).
+    #[error("failed to parse TOML configuration: {0}")]
+    ParseToml(#[from] toml::de::Error),
+    /// Pure domain validation or `SOLEN_*` override error.
+    #[error(transparent)]
+    Validate(#[from] ConfigError),
+}
+
 /// Errors produced when validating a legacy migration plan on disk.
 #[derive(Debug, Error)]
 pub enum MigrationPreflightError {
@@ -103,20 +125,37 @@ pub fn env_overrides_from_process() -> EnvOverrides {
     }
 }
 
+/// Parses optional raw TOML content (or defaults when `None`), applies `SOLEN_*` overrides,
+/// and validates all invariants.
+///
+/// # Errors
+/// Returns [`ConfigLoadError`] on TOML parse, override, or validation failure.
+pub fn load_config_from_str(
+    raw_toml: Option<&str>,
+    env: &EnvOverrides,
+    port_policy: PortPolicy,
+) -> Result<SolenConfig, ConfigLoadError> {
+    let parsed = match raw_toml {
+        Some(raw) => toml::from_str::<SolenConfig>(raw)?,
+        None => SolenConfig::default(),
+    };
+    Ok(parsed.finalize(env, port_policy)?)
+}
+
 /// Loads [`SolenConfig`] from an optional TOML file on disk, applies `SOLEN_*` overrides, and
 /// validates all invariants.
 ///
 /// # Errors
-/// Returns [`ConfigError`] on file read, TOML parse, env override, or validation failure.
+/// Returns [`ConfigLoadError`] on file read, TOML parse, env override, or validation failure.
 pub fn load_config_file(
     path: Option<&Path>,
     env: &EnvOverrides,
     port_policy: PortPolicy,
-) -> Result<SolenConfig, ConfigError> {
+) -> Result<SolenConfig, ConfigLoadError> {
     let raw = match path {
         Some(file_path) => {
             let content =
-                std::fs::read_to_string(file_path).map_err(|source| ConfigError::ReadFile {
+                std::fs::read_to_string(file_path).map_err(|source| ConfigLoadError::ReadFile {
                     path: file_path.to_path_buf(),
                     source,
                 })?;
@@ -124,7 +163,7 @@ pub fn load_config_file(
         }
         None => None,
     };
-    SolenConfig::load_from_str(raw.as_deref(), env, port_policy)
+    load_config_from_str(raw.as_deref(), env, port_policy)
 }
 
 /// Read-only preflight check for `solen migrate-from-botagent`.
@@ -152,8 +191,11 @@ pub fn preflight_legacy_migration(
 
 #[cfg(test)]
 mod tests {
-    use super::{MigrationPreflightError, StorageLayout, preflight_legacy_migration};
-    use solen_core::config::StorageConfig;
+    use super::{
+        ConfigLoadError, MigrationPreflightError, StorageLayout, load_config_from_str,
+        preflight_legacy_migration,
+    };
+    use solen_core::config::{EnvOverrides, PortPolicy, StorageConfig};
     use solen_core::migration::{LegacyMigrationSpec, MigrationMode};
     use solen_core::ports::{ReadinessProbe, StoragePort};
     use std::path::PathBuf;
@@ -166,6 +208,38 @@ mod tests {
         assert_eq!(layout.data_dir(), PathBuf::from("runtime-test").as_path());
         assert!(layout.database_location().ends_with("solen.db"));
         assert!(layout.is_ready());
+    }
+
+    #[test]
+    fn toml_loader_accepts_example_and_rejects_unknown_fields_fail_closed() {
+        let valid_toml = r#"
+[server]
+bind_host = "127.0.0.1"
+port = 18245
+
+[storage]
+data_dir = "./data"
+
+[logging]
+level = "info"
+
+[[logging.outputs]]
+kind = "console"
+format = "text"
+"#;
+        let cfg = load_config_from_str(
+            Some(valid_toml),
+            &EnvOverrides::default(),
+            PortPolicy::RequireExplicitPort,
+        );
+        assert!(cfg.is_ok(), "example config should parse: {cfg:?}");
+
+        let unknown = load_config_from_str(
+            Some("[server]\nunknown_flag = true\n"),
+            &EnvOverrides::default(),
+            PortPolicy::RequireExplicitPort,
+        );
+        assert!(matches!(unknown, Err(ConfigLoadError::ParseToml(_))));
     }
 
     #[test]

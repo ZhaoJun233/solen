@@ -1,6 +1,7 @@
-//! Pure domain primitives, configuration contracts, privacy redaction, and port traits for Solen.
+//! Pure domain primitives, multimodal blocks, error taxonomy, RBAC policy, configuration DTOs,
+//! privacy redaction, and port traits for Solen.
 //!
-//! Layer 0 crate: contains zero database, HTTP, or process IO implementations.
+//! Layer 0 crate: zero filesystem, environment, database, HTTP, or framework IO dependencies.
 
 #![cfg_attr(
     not(test),
@@ -16,7 +17,10 @@
 
 pub mod channel;
 pub mod config;
+pub mod content;
+pub mod error;
 pub mod migration;
+pub mod policy;
 pub mod ports;
 pub mod redaction;
 

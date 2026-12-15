@@ -1,7 +1,8 @@
-//! Layer 1 dual-track CLR-free plugin host contracts.
+//! Layer 1 unified `ToolProvider` extension host for Solen (RFC 0002).
 //!
-//! Supports language-agnostic out-of-process JSON-RPC 2.0 workers (wire-compatible with legacy
-//! Python API 2), Streamable HTTP MCP servers, and Rust-native feature modules.
+//! Prioritizes focused Rust-native tools (`websearch`, `fetch_doc`, optional `reminder`) and
+//! SSRF-guarded standard MCP clients (Streamable HTTP / optional stdio). Legacy marketplace
+//! staging, sandbox UI iframes, and private Python v2 workers are retired/deferred.
 
 #![cfg_attr(
     not(test),
@@ -17,41 +18,41 @@
 
 use solen_core::ports::ReadinessProbe;
 
-/// Wire protocol version matching legacy Python Worker `ApiVersion: 2`.
-pub const WORKER_PROTOCOL_VERSION: u32 = 1;
-/// Maximum NDJSON frame size in bytes (512 KiB).
-pub const WORKER_MAX_FRAME_BYTES: usize = 512 * 1024;
-/// Maximum declared tools per worker package.
-pub const WORKER_MAX_TOOLS: usize = 64;
+/// Default hard ceiling for a single tool response payload in bytes (`24 KiB`).
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
+/// Maximum declared tools per external MCP server.
+pub const MAX_TOOLS_PER_PROVIDER: usize = 64;
 
-/// Supported CLR-free plugin runtime classes in Solen.
+/// Supported tool extension backends behind Layer 0 [`solen_core::ports::ToolProvider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginRuntimeKind {
-    /// Out-of-process stdio NDJSON JSON-RPC 2.0 worker (Python or Rust binary).
-    OutOfProcessV2,
-    /// Remote or local Streamable HTTP MCP server.
+pub enum ToolBackendKind {
+    /// Compiled-in Rust native core tool (for example `websearch`, `fetch_doc`, `reminder`).
+    RustNativeTool,
+    /// Remote or local Streamable HTTP MCP server (SSRF-guarded, write-only Bearer auth).
     McpStreamableHttp,
-    /// Compiled-in Rust native feature module (replacement for legacy `.NET` official presets).
-    RustNativeFeature,
+    /// Local stdio MCP server managed via controlled child process isolation.
+    McpStdio,
 }
 
-/// Plugin host registry (0 preinstalled third-party plugins by default, Fail-Closed).
+/// Tool host registry (zero unconfigured external MCP servers by default, Fail-Closed).
 #[derive(Debug, Clone, Default)]
 pub struct PluginHostState {
-    installed_count: usize,
+    registered_providers: usize,
 }
 
 impl PluginHostState {
-    /// Creates an empty plugin host state with zero auto-network discovery.
+    /// Creates an empty tool host state with zero auto-network discovery.
     #[must_use]
     pub const fn new() -> Self {
-        Self { installed_count: 0 }
+        Self {
+            registered_providers: 0,
+        }
     }
 
-    /// Returns the number of installed plugin packages.
+    /// Returns the number of registered tool providers.
     #[must_use]
-    pub const fn installed_count(&self) -> usize {
-        self.installed_count
+    pub const fn registered_providers(&self) -> usize {
+        self.registered_providers
     }
 }
 
@@ -67,23 +68,19 @@ impl ReadinessProbe for PluginHostState {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PluginHostState, PluginRuntimeKind, WORKER_MAX_FRAME_BYTES, WORKER_MAX_TOOLS,
-        WORKER_PROTOCOL_VERSION,
-    };
+    use super::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOLS_PER_PROVIDER, PluginHostState, ToolBackendKind};
     use solen_core::ports::ReadinessProbe;
 
     #[test]
-    fn defaults_to_zero_preinstalled_and_locks_wire_limits() {
+    fn defaults_to_zero_external_providers_and_locks_output_limits() {
         let host = PluginHostState::new();
-        assert_eq!(host.installed_count(), 0);
+        assert_eq!(host.registered_providers(), 0);
         assert!(host.is_ready());
-        assert_eq!(WORKER_PROTOCOL_VERSION, 1);
-        assert_eq!(WORKER_MAX_FRAME_BYTES, 524_288);
-        assert_eq!(WORKER_MAX_TOOLS, 64);
+        assert_eq!(MAX_TOOL_OUTPUT_BYTES, 24_576);
+        assert_eq!(MAX_TOOLS_PER_PROVIDER, 64);
         assert_ne!(
-            PluginRuntimeKind::OutOfProcessV2,
-            PluginRuntimeKind::RustNativeFeature
+            ToolBackendKind::RustNativeTool,
+            ToolBackendKind::McpStreamableHttp
         );
     }
 }

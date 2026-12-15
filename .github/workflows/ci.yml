@@ -46,7 +46,9 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Enforce Solen crate layer boundaries
-        run: python3 scripts/check-crate-layers.py
+        run: |
+          python3 scripts/check-crate-layers.py
+          python3 scripts/test_check_crate_layers.py
 
       - name: Validate brand SVG and JSON config files
         run: |

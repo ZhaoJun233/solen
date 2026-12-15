@@ -1,6 +1,6 @@
 [package]
 name = "solen_storage"
-description = "SQLite WAL persistence layout, storage ports, and offline migration guards for Solen."
+description = "SQLite WAL persistence layout, TOML/env config loading, and selective read-only migration guards for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 solen_core.workspace = true
 thiserror.workspace = true
+toml.workspace = true

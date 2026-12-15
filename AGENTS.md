@@ -25,10 +25,10 @@
    - Never call `SystemTime::now()` or `chrono::Utc::now()` directly in business code; inject `aster_forge_utils::time::TimeSource` (or `aster_forge_db::clock::Clock`).
    - All server/library logs go through `aster_forge_logging::{info!, warn!, error!, debug!, trace!}`.
 4. **Strict Layered Crate DAG (enforced by `scripts/check-crate-layers.py`)**:
-   - **Layer 0**: `solen_core` (pure domain models, config types, redaction, port traits — zero DB/HTTP/filesystem IO).
-   - **Layer 1**: `solen_storage`, `solen_channels`, `solen_plugins` (depend only on `solen_core`; no peer dependencies).
-   - **Layer 2**: `solen_engine`, `solen_control` (depend only on `solen_core`; no peer dependencies).
-   - **Layer 3**: `solen_server` (`solend`), `solen_cli` (`solen`), `solen_node` (`solen-node` in Phase 3) — composition roots.
+   - **Layer 0**: `solen_core` (pure domain models, multimodal blocks, error taxonomy, RBAC policy, config DTOs, redaction, and port traits — zero IO/DB/HTTP/framework dependencies).
+   - **Layer 1**: `solen_storage`, `solen_providers`, `solen_channels`, `solen_plugins` (depend only on `solen_core`; no peer dependencies).
+   - **Layer 2**: `solen_engine`, `solen_control` (depend only on `solen_core`; no peer dependencies; zero direct DB/network IO).
+   - **Layer 3**: `solen_server` (`solend`), `solen_cli` (`solen`) — composition roots.
 5. **Comments**: High signal-to-noise only (explain *Why*, invariants, security boundaries, or protocol quirks — never restate obvious code).
 
 ---

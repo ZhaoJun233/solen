@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/solen_core",
     "crates/solen_storage",
+    "crates/solen_providers",
     "crates/solen_channels",
     "crates/solen_plugins",
     "crates/solen_engine",
@@ -53,6 +54,7 @@ wildcard_enum_match_arm = "deny"
 # Internal layered crates
 solen_core = { path = "crates/solen_core" }
 solen_storage = { path = "crates/solen_storage" }
+solen_providers = { path = "crates/solen_providers" }
 solen_channels = { path = "crates/solen_channels" }
 solen_plugins = { path = "crates/solen_plugins" }
 solen_engine = { path = "crates/solen_engine" }

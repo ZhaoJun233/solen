@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Quiet relay, gated action.</strong><br />
-  Self-hosted, modular, multi-channel Agent daemon and controlled workbench in Rust.
+  Self-hosted, headless, modular multi-channel Bot assistant in Rust.
 </p>
 
 <p align="center">
@@ -21,36 +21,38 @@
 
 ## Overview
 
-**Solen** (枢联) is an independent personal Rust rewrite of a multi-channel Agent runtime designed for low-memory (`~1 GiB RAM`) Linux hosts and personal self-hosting:
+**Solen** (枢联) is an independent personal Rust multi-channel Bot assistant engineered for low-memory (`~1 GiB RAM`) Linux hosts and personal self-hosting:
 
-- **Single-binary daemon (`solend`)** built on Rust Edition 2024 (`MSRV 1.95.0`), Axum `0.8`, and selective product-neutral primitives from `AsterForge` (`runtime`, `logging`, `panic`, `observability`, `metrics`, `utils`).
-- **Fail-Closed by default**: loopback bind by default, memory-only control-plane tokens, strict compile-time zero-`unsafe` / zero-panic workspace lint floor, and explicit approval gates.
-- **Layered, acyclic workspace**: strict Layer 0 → Layer 3 crate boundaries enforced automatically in CI via `scripts/check-crate-layers.py`.
-- **Dual-track CLR-free extensibility** *(Phase 2)*: language-agnostic out-of-process Plugin Protocol v2 (wire-compatible with legacy Python API 2 stdio JSON-RPC 2.0), Streamable HTTP MCP, and Rust-native feature modules.
-- **Embedded Web Console** *(Phase 4)*: single-binary `rust-embed` delivery with strict `404 no-store` on missing assets.
-- **Offline read-only legacy migration** *(Phase 5)*: `solen migrate-from-botagent` imports legacy `botagent.db` (Schema `v20`) without mutating source files.
+- **Two lean binaries (`solend` + `solen`)** built on Rust Edition 2024 (`MSRV 1.95.0`), Axum `0.8`, SeaORM `2` (SQLite WAL), and selective product-neutral primitives from `AsterForge` (`runtime`, `logging`, `panic`, `observability`, `metrics`, `utils`).
+- **Fail-Closed by default**: loopback bind by default, three-tier RBAC (`Owner` / `Admin` / `Member` + explicit `Blocked`) with read/write tool gating, strict `official:` trust-domain isolation, and compile-time zero-`unsafe` / zero-panic workspace lint floor.
+- **9-crate acyclic layered workspace**: strict Layer 0 → Layer 3 boundaries (with isolated Layer 1 `solen_providers` and zero-IO Layer 2 `solen_engine`) enforced automatically in CI via `scripts/check-crate-layers.py`.
+- **Headless control plane (`/api/v1/*`)**: zero frontend bundle, `/healthz` / `/readyz` / `/metrics` + concise REST admin endpoints + OpenAPI 3.1, preserving `/web/assets/*` `404 no-store` guardrails.
+- **Native Rust tools + standard MCP**: focused built-in tools (`websearch`, `fetch_doc`, optional `reminder`) and SSRF-guarded Streamable HTTP / optional stdio MCP behind a single `ToolProvider` abstraction.
+- **Selective read-only legacy migration**: `solen migrate-from-botagent` reads legacy `botagent.db` (`v20`) in strict read-only mode to import core bot data without mutating source files.
 
 ## Workspace Layout
 
 | Layer | Crate | Role |
 | :---: | :--- | :--- |
-| **L0** | `solen_core` | Pure domain types, config model, redaction, and port traits (zero IO/DB/HTTP) |
-| **L1** | `solen_storage` | SQLite WAL persistence, secrets envelope, and hot-backup adapters |
-| **L1** | `solen_channels` | Multi-channel adapters (OneBot v11, QQ Official, Feishu, Local, Owner Workspace) |
-| **L1** | `solen_plugins` | Out-of-process Plugin Protocol v2, MCP client, and Rust-native feature modules |
-| **L2** | `solen_engine` | Model router, reply pacing, layered memory, persistent Agent sessions, and scheduler |
-| **L2** | `solen_control` | Axum `0.8` HTTP control plane (`/healthz`, `/readyz`, `/metrics`, ZBA v1, embedded Web UI) |
+| **L0** | `solen_core` | Pure domain models, multimodal blocks, typed errors, RBAC policy, config DTOs, redaction, and port traits (zero IO) |
+| **L1** | `solen_storage` | SQLite WAL persistence (`10 + 1` tables), dual-track secrets, hot backups, and read-only legacy migration guards |
+| **L1** | `solen_providers` | Multi-provider LLM HTTP/SSE routing, failover, circuit breaker, and token accounting |
+| **L1** | `solen_channels` | Messaging channel adapters (`OneBot v11`, `Local`, followed by `Feishu` & `QQ Official`) |
+| **L1** | `solen_plugins` | Unified `ToolProvider` host (native Rust tools + SSRF-guarded MCP client) |
+| **L2** | `solen_engine` | Pure Bot runtime (7-stage pipeline, per-conversation Actor/Mailbox, pacing, bounded memory) |
+| **L2** | `solen_control` | Axum `0.8` headless HTTP control plane (`/healthz`, `/readyz`, `/metrics`, webhooks, `/api/v1/*`) |
 | **L3** | `solen_server` | Daemon entrypoint binary (`solend`) wired to `AsterRuntime` |
-| **L3** | `solen_cli` | Management & offline migration CLI binary (`solen`) |
+| **L3** | `solen_cli` | Management & offline read-only migration CLI binary (`solen`) |
 
-## Quick Start (Phase 0 Baseline)
+## Quick Start (Phase 0.5 Baseline)
 
 ```bash
-# Format, lint, layer check, and test
+# Format, lint, layer check (with negative self-tests), and test
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 python3 scripts/check-crate-layers.py
+python3 scripts/test_check_crate_layers.py
 
 # Run the daemon (defaults to 127.0.0.1:18245)
 cp config.example.toml config.toml
@@ -63,8 +65,9 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 
 ## Documentation
 
-- [Rust Migration Plan](docs/architecture/RUST-MIGRATION-PLAN.md)
-- [RFC 0001: Architecture Baseline](docs/rfcs/0001-solen-rust-architecture-baseline.md)
+- [Pure Bot Architecture Plan (v1.0)](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
+- [RFC 0002: Pure Bot Assistant Architecture](docs/rfcs/0002-solen-pure-bot-architecture.md)
+- [RFC 0001: Historical Phase 0 Baseline](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Brand & Visual Guide](docs/brand/BRAND-GUIDE.md)
 - [Engineering Rules (`AGENTS.md`)](AGENTS.md)
 

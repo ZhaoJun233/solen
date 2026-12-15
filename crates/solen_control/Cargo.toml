@@ -1,6 +1,6 @@
 [package]
 name = "solen_control"
-description = "Axum 0.8 HTTP control plane, health probes, Prometheus metrics, and embedded console boundary for Solen."
+description = "Headless Axum 0.8 HTTP control plane (/healthz, /readyz, /metrics, /api/v1/*) for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

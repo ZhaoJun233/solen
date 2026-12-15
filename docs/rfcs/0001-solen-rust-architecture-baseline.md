@@ -1,8 +1,8 @@
 # RFC 0001：Solen Rust 架构基线、Crate 分层与共享底座边界
 
-- **状态**：Accepted
+- **状态**：Superseded in part by [RFC 0002](0002-solen-pure-bot-architecture.md)（保留历史基线可追溯性；最新有效架构以 RFC 0002 为准）
 - **日期**：2026-12-14
-- **关联计划**：[RUST-MIGRATION-PLAN.md](../architecture/RUST-MIGRATION-PLAN.md)
+- **关联计划**：[RUST-MIGRATION-PLAN.md](../architecture/RUST-MIGRATION-PLAN.md) · [PURE-BOT-ARCHITECTURE-PLAN.md](../architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
 
 ---
 

@@ -18,9 +18,13 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-/// Solen (`solend`) multi-channel Agent daemon.
+/// Solen (`solend`) headless multi-channel Bot daemon.
 #[derive(Debug, Parser)]
-#[command(name = "solend", version, about = "Solen multi-channel Agent daemon")]
+#[command(
+    name = "solend",
+    version,
+    about = "Solen headless multi-channel Bot assistant daemon"
+)]
 struct DaemonArgs {
     /// Optional path to `config.toml` (defaults to built-in loopback defaults + `SOLEN_*` env).
     #[arg(long, env = "SOLEN_CONFIG")]

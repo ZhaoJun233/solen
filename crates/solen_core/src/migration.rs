@@ -1,8 +1,59 @@
-//! Frozen Phase 0 CLI contract for read-only migration from legacy `BotAgent` (`botagent.db` v20).
+//! Frozen CLI contract for selective read-only migration from legacy `BotAgent` (`botagent.db` v20).
+//!
+//! Per RFC 0002, migration imports only core Bot data into Solen's lean `10 + 1` table schema
+//! and explicitly skips retired workbench, CAS configuration, and entertainment plugin tables.
 
 use std::path::PathBuf;
 
 use thiserror::Error;
+
+/// Core Solen physical tables populated by selective migration (10 tables).
+pub const CORE_TARGET_TABLES: &[&str] = &[
+    "meta",
+    "settings",
+    "secrets",
+    "model_providers",
+    "conversations",
+    "messages",
+    "conversation_summaries",
+    "memory_facts",
+    "access_rules",
+    "inbound_dedup",
+];
+
+/// Optional Cargo-feature target tables supported by Solen (`reminder` enabled by default).
+pub const OPTIONAL_TARGET_TABLES: &[&str] = &["scheduled_jobs"];
+
+/// Legacy `botagent.db` v20 tables intentionally skipped during selective pure-bot migration.
+pub const SKIPPED_LEGACY_TABLES: &[&str] = &[
+    // Retired Agent Workbench & orchestration (10)
+    "agent_sessions",
+    "agent_rollout_entries",
+    "agent_input_queue",
+    "agent_model_attempts",
+    "agent_tool_suspensions",
+    "agent_env_snapshots",
+    "agent_subagents",
+    "agent_tasks",
+    "agent_wake_endpoints",
+    "agent_wake_batches",
+    // Retired 3-layer multi-device CAS configuration state machine (6)
+    "configuration_state",
+    "configuration_generations",
+    "configuration_field_modes",
+    "configuration_operations",
+    "configuration_devices",
+    "configuration_revoked_names",
+    // Retired entertainment / platform-specific plugin tables & heavy archives (8)
+    "stickers",
+    "heard_songs",
+    "mood",
+    "mood_pokes",
+    "token_usage",
+    "tenant_quotas",
+    "security_audit_log",
+    "trace_archive",
+];
 
 /// Execution mode for `solen migrate-from-botagent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +64,7 @@ pub enum MigrationMode {
     Apply,
 }
 
-/// Validated input specification for offline read-only legacy migration.
+/// Validated input specification for offline selective read-only legacy migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyMigrationSpec {
     /// Path to legacy `botagent.db` (opened strictly read-only, never mutated).
@@ -65,8 +116,22 @@ impl LegacyMigrationSpec {
 
 #[cfg(test)]
 mod tests {
-    use super::{LegacyMigrationSpec, MigrationMode, MigrationSpecError};
+    use super::{
+        CORE_TARGET_TABLES, LegacyMigrationSpec, MigrationMode, MigrationSpecError,
+        OPTIONAL_TARGET_TABLES, SKIPPED_LEGACY_TABLES,
+    };
     use std::path::PathBuf;
+
+    #[test]
+    fn selective_migration_table_manifests_are_disjoint() {
+        assert_eq!(CORE_TARGET_TABLES.len(), 10);
+        assert_eq!(OPTIONAL_TARGET_TABLES, &["scheduled_jobs"]);
+        assert_eq!(SKIPPED_LEGACY_TABLES.len(), 24);
+        for skipped in SKIPPED_LEGACY_TABLES {
+            assert!(!CORE_TARGET_TABLES.contains(skipped));
+            assert!(!OPTIONAL_TARGET_TABLES.contains(skipped));
+        }
+    }
 
     #[test]
     fn rejects_empty_or_overlapping_paths() {

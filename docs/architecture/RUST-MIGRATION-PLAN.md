@@ -1,8 +1,9 @@
-# Solen（枢联）Rust 重构迁移正式计划
+# Solen（枢联）Rust 重构迁移正式计划（历史归档基线）
 
-> **文档状态**：**已拍板定稿（v1.0）**（主人已就全部 5 项核心决策正式签批，event `e1367`）  
-> **定稿日期**：`2026-12-14`  
-> **配套品牌资产**：[BRAND-GUIDE.md](../brand/BRAND-GUIDE.md) · [RFC 0001](../rfcs/0001-solen-rust-architecture-baseline.md)  
+> **重要演进说明（2026-12-15）**：Solen 已正式拍板转为**纯净 Bot 助手**定位（彻底无头 `/api/v1/*`、9-Crate 新增 `solen_providers`、移除 `solen-node` 与重型工作台、SQLite 收敛为 10+1 表）。**最新有效架构与路线请以 [PURE-BOT-ARCHITECTURE-PLAN.md](PURE-BOT-ARCHITECTURE-PLAN.md) 与 [RFC 0002](../rfcs/0002-solen-pure-bot-architecture.md) 为准**；本文档仅保留作为 Phase 0 历史决策与旧系统盘点记录。
+>
+> **原始文档状态**：Phase 0 历史基线（`2026-12-14`）  
+> **配套品牌资产**：[BRAND-GUIDE.md](../brand/BRAND-GUIDE.md) · [RFC 0001](../rfcs/0001-solen-rust-architecture-baseline.md) · [RFC 0002](../rfcs/0002-solen-pure-bot-architecture.md)  
 > **适用范围**：从既有 C# / .NET 10 仓（`bot-agent`）向全新独立个人 Rust 仓库 **Solen（`ZhaoJun233/solen`）** 的全生命周期演进、契约对等验收与生产切换。
 
 ---

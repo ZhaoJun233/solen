@@ -76,6 +76,10 @@
         "paths": ["crates/solen_storage/**"]
       },
       {
+        "label": "Scope: Providers",
+        "paths": ["crates/solen_providers/**"]
+      },
+      {
         "label": "Scope: Channels",
         "paths": ["crates/solen_channels/**"]
       },

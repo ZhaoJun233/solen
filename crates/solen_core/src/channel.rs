@@ -1,27 +1,23 @@
-//! Five-channel trust boundary types and conversation key invariants.
+//! Multi-channel trust boundary types and conversation key invariants.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Prefix reserved strictly for QQ Official Open Platform conversations.
 pub const OFFICIAL_CHANNEL_PREFIX: &str = "official:";
-/// Canonical source key for the isolated personal owner workbench.
-pub const OWNER_WORKSPACE_KEY: &str = "workspace:owner";
 
-/// Supported Solen message and workspace channels.
+/// Supported Solen Bot messaging channels (workbench channel retired per RFC 0002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
     /// QQ private protocol via `OneBot` v11 (`NapCat`).
     QqPrivate,
-    /// QQ Official Open Platform (strictly isolated from private whitelist/ledger).
+    /// QQ Official Open Platform (strictly isolated from private whitelist and memory).
     QqOfficial,
     /// Feishu / Lark Open Platform (`WebSocket` and signed Webhook).
     Feishu,
-    /// Synthetic local sandbox channel.
+    /// Synthetic local CLI / test sandbox channel.
     Local,
-    /// Isolated personal owner workbench (`workspace:owner`).
-    OwnerWorkspace,
 }
 
 impl ChannelKind {
@@ -33,8 +29,13 @@ impl ChannelKind {
             Self::QqOfficial => "qq_official",
             Self::Feishu => "feishu",
             Self::Local => "local",
-            Self::OwnerWorkspace => "owner_workspace",
         }
+    }
+
+    /// Returns `true` when this channel requires the `official:` trust-domain prefix.
+    #[must_use]
+    pub const fn requires_official_prefix(self) -> bool {
+        matches!(self, Self::QqOfficial)
     }
 }
 
@@ -81,42 +82,36 @@ impl ConversationKey {
         self.0.starts_with(OFFICIAL_CHANNEL_PREFIX)
     }
 
-    /// Returns `true` if the conversation is the personal owner workbench.
+    /// Checks whether this key is permitted on the given [`ChannelKind`] (Fail-Closed).
     #[must_use]
-    pub fn is_owner_workspace(&self) -> bool {
-        self.0 == OWNER_WORKSPACE_KEY
+    pub fn matches_channel_trust_domain(&self, channel: ChannelKind) -> bool {
+        self.is_official() == channel.requires_official_prefix()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ChannelKind, ConversationKey, ConversationKeyError, OWNER_WORKSPACE_KEY};
+    use super::{ChannelKind, ConversationKey, ConversationKeyError};
 
     #[test]
-    fn official_prefix_is_isolated() {
-        let official = ConversationKey::parse("official:group:10001");
-        assert!(official.is_ok());
-        if let Ok(key) = official {
-            assert!(key.is_official());
-            assert!(!key.is_owner_workspace());
-        }
+    fn official_prefix_is_strictly_isolated() {
+        let official = ConversationKey::parse("official:group:10001").expect("official key");
+        assert!(official.is_official());
+        assert!(official.matches_channel_trust_domain(ChannelKind::QqOfficial));
+        assert!(!official.matches_channel_trust_domain(ChannelKind::QqPrivate));
+        assert!(!official.matches_channel_trust_domain(ChannelKind::Feishu));
+        assert!(!official.matches_channel_trust_domain(ChannelKind::Local));
 
-        let private_group = ConversationKey::parse("group:10001");
-        assert!(private_group.is_ok());
-        if let Ok(key) = private_group {
-            assert!(!key.is_official());
-        }
+        let private_group = ConversationKey::parse("group:10001").expect("private key");
+        assert!(!private_group.is_official());
+        assert!(private_group.matches_channel_trust_domain(ChannelKind::QqPrivate));
+        assert!(private_group.matches_channel_trust_domain(ChannelKind::Feishu));
+        assert!(private_group.matches_channel_trust_domain(ChannelKind::Local));
+        assert!(!private_group.matches_channel_trust_domain(ChannelKind::QqOfficial));
     }
 
     #[test]
-    fn owner_workspace_and_invalid_keys() {
-        let workspace = ConversationKey::parse(OWNER_WORKSPACE_KEY);
-        assert!(workspace.is_ok());
-        if let Ok(key) = workspace {
-            assert!(key.is_owner_workspace());
-            assert!(!key.is_official());
-        }
-
+    fn rejects_empty_and_control_character_keys() {
         assert_eq!(
             ConversationKey::parse("   "),
             Err(ConversationKeyError::Empty)
@@ -125,6 +120,9 @@ mod tests {
             ConversationKey::parse("group:10001\nfake"),
             Err(ConversationKeyError::ControlCharacters)
         );
-        assert_eq!(ChannelKind::OwnerWorkspace.as_str(), "owner_workspace");
+        assert_eq!(ChannelKind::QqPrivate.as_str(), "qq_private");
+        assert_eq!(ChannelKind::QqOfficial.as_str(), "qq_official");
+        assert_eq!(ChannelKind::Feishu.as_str(), "feishu");
+        assert_eq!(ChannelKind::Local.as_str(), "local");
     }
 }

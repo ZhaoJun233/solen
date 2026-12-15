@@ -1,7 +1,8 @@
-//! Layer 2 HTTP control plane built on Axum 0.8 and `aster_forge_observability`.
+//! Layer 2 headless HTTP control plane built on Axum 0.8 and `aster_forge_observability`.
 //!
-//! Phase 0 provides `/healthz`, `/readyz`, `/metrics`, and the Fail-Closed `/web/assets/*`
-//! 404 `no-store` boundary reserved for Phase 4 `rust-embed` Web Console delivery.
+//! Provides `/healthz`, `/readyz`, `/metrics`, and the Fail-Closed `/web/assets/*` 404
+//! `Cache-Control: no-store` anti-CDN-poisoning guardrail. Per RFC 0002, Solen is permanently
+//! headless (zero frontend code) and exposes a concise `/api/v1/*` admin surface in Phase 4.
 
 #![cfg_attr(
     not(test),

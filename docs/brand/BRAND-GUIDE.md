@@ -1,6 +1,6 @@
 # Solen（枢联）品牌与视觉规范
 
-> **定位**：独立个人开源多通道 Agent 常驻内核与受控工作台（`ZhaoJun233/solen`）。  
+> **定位**：独立个人开源轻量多通道纯净 Bot 助手（`ZhaoJun233/solen`）。  
 > **Slogan**：*Quiet relay, gated action.* / 「静默中继，受权而动。」
 
 ---
@@ -14,7 +14,6 @@
 | 个人 GitHub 仓库 | `ZhaoJun233/solen` |
 | 服务端守护进程 | `solend` |
 | 命令行管理工具 | `solen` |
-| 远端执行节点 | `solen-node` |
 | 环境变量前缀 | `SOLEN_*` |
 | 唯一活动数据库 | `solen.db` |
 | Rust Crate 前缀 | `solen_*` |

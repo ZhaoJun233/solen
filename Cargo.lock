@@ -1617,12 +1617,9 @@ dependencies = [
 name = "solen_core"
 version = "0.1.0-alpha.1"
 dependencies = [
- "aster_forge_config",
- "aster_forge_logging",
- "aster_forge_utils",
  "serde",
+ "serde_json",
  "thiserror",
- "toml",
 ]
 
 [[package]]
@@ -1636,6 +1633,14 @@ dependencies = [
 name = "solen_plugins"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "solen_core",
+]
+
+[[package]]
+name = "solen_providers"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
  "solen_core",
 ]
 
@@ -1656,6 +1661,7 @@ dependencies = [
  "solen_core",
  "solen_engine",
  "solen_plugins",
+ "solen_providers",
  "solen_storage",
  "thiserror",
  "tokio",
@@ -1668,6 +1674,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "solen_core",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

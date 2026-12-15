@@ -36,7 +36,8 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
         port: Some("0".to_owned()),
         ..EnvOverrides::default()
     };
-    let config = SolenConfig::load_from_str(None, &env, PortPolicy::AllowEphemeral)
+    let config = SolenConfig::default()
+        .finalize(&env, PortPolicy::AllowEphemeral)
         .expect("ephemeral ipv4 config");
     let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv4");
     let addr = server.local_addr();
@@ -101,7 +102,8 @@ async fn solend_binds_ipv6_loopback_and_shuts_down_gracefully() {
         port: Some("0".to_owned()),
         ..EnvOverrides::default()
     };
-    let config = SolenConfig::load_from_str(None, &env, PortPolicy::AllowEphemeral)
+    let config = SolenConfig::default()
+        .finalize(&env, PortPolicy::AllowEphemeral)
         .expect("ephemeral ipv6 config");
     let server = prepare_server(&config, Arc::new(SystemClock)).expect("prepare solend ipv6");
     let addr = server.local_addr();

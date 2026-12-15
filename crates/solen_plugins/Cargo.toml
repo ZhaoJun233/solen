@@ -1,6 +1,6 @@
 [package]
 name = "solen_plugins"
-description = "Dual-track CLR-free plugin host contracts (Process Protocol v2, MCP, and Rust-native features)."
+description = "Unified ToolProvider host (native Rust core tools and SSRF-guarded MCP client) for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

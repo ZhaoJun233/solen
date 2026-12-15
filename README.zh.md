@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>静默中继，受权而动。</strong><br />
-  面向低内存 Linux 主机与个人自托管的模块化多通道 Agent Rust 常驻内核与受控工作台。
+  面向低内存 Linux 主机与个人自托管的轻量、无头、模块化 Rust 纯净 Bot 助手。
 </p>
 
 <p align="center">
@@ -21,22 +21,23 @@
 
 ## 项目概览
 
-**Solen（枢联）** 是完全独立的个人 Rust 开源项目（`ZhaoJun233/solen`），面向 `1 vCPU / ~1 GiB RAM` 自托管环境重新构建多通道 Agent 常驻内核：
+**Solen（枢联）** 是独立个人开源 Rust 项目（`ZhaoJun233/solen`），面向 `1 vCPU / ~1 GiB RAM` 自托管环境打造高内聚、低耦合的纯净 Bot 助手（仅产出 `solend` 守护进程与 `solen` CLI 双二进制）：
 
-- **轻量单二进制守护进程（`solend`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8` 与按需引入的 `AsterForge` 通用服务原语（`runtime`、`logging`、`panic`、`observability`、`metrics`、`utils`）。
-- **默认 Fail-Closed 与编译期护栏**：默认仅绑定回环地址，全仓强制零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`，并通过 `scripts/check-crate-layers.py` 自动守卫单向无环分层。
-- **双轨去 CLR 扩展生态** *(Phase 2)*：语言无关进程外插件协议 v2（100% 线协议兼容既有 Python API 2 stdio JSON-RPC 2.0）、Streamable HTTP MCP 与 13 项原生 Rust 功能模块。
-- **单二进制内嵌控制台** *(Phase 4)*：复用 Vue 3 + TypeScript 控制台并完成 Solen 品牌换肤，经 `rust-embed` 内嵌，缺失静态资源严格返回 `404 no-store`。
-- **只读离线数据迁移** *(Phase 5)*：`solen migrate-from-botagent` 只读导入旧 `botagent.db`（Schema `v20`）与 `.env`，绝不原地修改旧库。
+- **轻量单二进制守护进程（`solend`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8`、SeaORM `2`（SQLite WAL）与按需引入的 `AsterForge` 通用服务原语（`runtime`、`logging`、`panic`、`observability`、`metrics`、`utils`），目标常驻 RSS `< 35–50 MiB`。
+- **默认 Fail-Closed 与编译期护栏**：默认仅绑定回环地址，内置三级权限（`Owner` / `Admin` / `Member` + `Blocked`）读写分离与 `official:` 信任域隔离；全仓零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`，并通过 `scripts/check-crate-layers.py` 自动守卫 9-Crate 单向无环分层。
+- **彻底无头控制面（`/api/v1/*`）**：零前端代码包袱，提供 `/healthz` `/readyz` `/metrics`、平台验签回调与极简 `/api/v1/*` 管理接口，保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。
+- **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选核心工具（`websearch`、`fetch_doc`、独立可选 `reminder`）+ SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
+- **精选核心数据只读迁移**：`solen migrate-from-botagent` 严格只读导入历史 `botagent.db` 核心 Bot 数据与 `.env`，绝不原地修改旧库。
 
-## 快速开始（Phase 0 基线）
+## 快速开始（Phase 0.5 基线）
 
 ```bash
 # 格式化、Clippy 严苛检查、分层守卫与全量测试
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 python3 scripts/check-crate-layers.py
+python3 scripts/test_check_crate_layers.py
 
 # 启动守护进程（默认监听 127.0.0.1:18245，提供 /healthz /readyz /metrics）
 cp config.example.toml config.toml
@@ -49,8 +50,9 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 
 ## 文档导航
 
-- [Rust 重构迁移正式计划](docs/architecture/RUST-MIGRATION-PLAN.md)
-- [RFC 0001：Rust 架构基线与分层契约](docs/rfcs/0001-solen-rust-architecture-baseline.md)
+- [纯净 Bot 助手架构正式规划（v1.0）](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
+- [RFC 0002：纯净 Bot 助手架构优化与范围收敛](docs/rfcs/0002-solen-pure-bot-architecture.md)
+- [RFC 0001：Phase 0 历史架构基线](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Solen 品牌与视觉规范](docs/brand/BRAND-GUIDE.md)
 - [仓库工程标准与隐私红线（`AGENTS.md`）](AGENTS.md)
 

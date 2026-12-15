@@ -1,10 +1,8 @@
-# Solen Web Console（Phase 4 预留目录）
+# Solen 无头控制面说明（零前端代码）
 
-本目录为 Solen Web 控制台（Vue 3 + TypeScript + Vite）的正式承载位置。
+根据 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) 已锁定的核心架构决策，Solen 定位为**彻底无头的纯净 Bot 助手**，**不迁入或维护前端 Web 控制台代码**。
 
-## 阶段规划
-- **Phase 0（当前）**：预留目录与 `rust-embed` 内嵌交付边界；`solend` 暂仅暴露核心观测与健康端点（`/healthz`、`/readyz`、`/metrics`）。
-- **Phase 4**：将既有 `src/web` 控制台完整迁入本目录，完成 Solen 品牌换肤（钴蓝 `#1D4ED8/#60A5FA` + 赤铜 `#C2572C/#EA7A4E` 与 `assets/brand/solen-*.svg`），并通过 `build.rs` + `rust-embed` 编入 `solend` 单二进制：
-  - Release 构建缺失 `frontend/dist/index.html` 时 Fail-Closed 拒编；
-  - `/web/assets/*` 缺失资源严格返回 `404` + `Cache-Control: no-store`；
-  - 保持纯 ZBA v1 控制面、内存态 Bearer 令牌与 `origin === "null"` 沙箱插件 iframe 兼容。
+## 保留的安全边界
+- 运维与交互入口统一收敛为声明式 `config.toml`、`solen` CLI 与极简 `/api/v1/*` HTTP 管理接口（默认仅绑定 `127.0.0.1:18245`）；
+- `solen_control` 永久保留 `/web/assets/{*path}` 缺失即返回 `404` + `Cache-Control: no-store` 护栏，避免在反代或未来挂载静态资源时发生缓存投毒；
+- 本目录仅保留本说明文件作为架构决策记录，不引入 Node/Vite/Playwright 前端构建链。

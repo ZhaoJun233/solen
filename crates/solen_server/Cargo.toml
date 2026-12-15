@@ -28,6 +28,7 @@ solen_control.workspace = true
 solen_core.workspace = true
 solen_engine.workspace = true
 solen_plugins.workspace = true
+solen_providers.workspace = true
 solen_storage.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

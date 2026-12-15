@@ -1,6 +1,6 @@
 [package]
 name = "solen_core"
-description = "Pure domain models, configuration types, redaction, and port contracts for Solen."
+description = "Pure domain models, multimodal blocks, typed errors, RBAC policy, config DTOs, redaction, and port traits for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-aster_forge_config.workspace = true
-aster_forge_logging.workspace = true
-aster_forge_utils.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
-toml.workspace = true
