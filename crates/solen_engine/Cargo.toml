@@ -11,6 +11,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["reminders"]
+reminders = []
+
 [dependencies]
 aster_forge_logging.workspace = true
 aster_forge_utils.workspace = true

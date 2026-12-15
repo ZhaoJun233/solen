@@ -1,6 +1,6 @@
 [package]
 name = "solen_plugins"
-description = "Unified ToolProvider host (native Rust core tools and SSRF-guarded MCP client) for Solen."
+description = "Unified ToolProvider registry, SSRF-guarded HTTP/stdio MCP clients, and focused Rust built-in tools for Solen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,5 +11,37 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = [
+    "builtin-websearch",
+    "builtin-fetch-doc",
+    "builtin-memory-write",
+    "reminders",
+    "mcp-stdio",
+]
+builtin-websearch = []
+builtin-fetch-doc = []
+builtin-memory-write = []
+reminders = []
+mcp-stdio = ["dep:process-wrap"]
+
 [dependencies]
+aster_forge_http.workspace = true
+aster_forge_logging.workspace = true
+aster_forge_utils.workspace = true
+http.workspace = true
+process-wrap = { workspace = true, optional = true }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 solen_core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tokio-util.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+chrono.workspace = true
+tempfile.workspace = true

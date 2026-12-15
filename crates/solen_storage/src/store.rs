@@ -20,6 +20,8 @@ use sea_orm::{
 use serde_json::Value as JsonValue;
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::config::{ProviderProtocol, StorageConfig};
+#[cfg(feature = "reminders")]
+use solen_core::cron::CronExpr;
 use solen_core::error::SolenError;
 use solen_core::policy::PrincipalRole;
 use solen_core::ports::{
@@ -27,8 +29,8 @@ use solen_core::ports::{
     ConversationSummary, DedupRepo, DedupStatus, MemoryFact, MemoryRepo, ModelProviderRecord,
     ModelProviderRepo, ReadinessProbe, SecretStore, SecretValue, StoragePort, StoredMessage,
 };
-#[cfg(feature = "reminder")]
-use solen_core::ports::{ReminderJob, ReminderSchedule, ReminderStorePort};
+#[cfg(feature = "reminders")]
+use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind, ScheduledJob};
 use thiserror::Error;
 
 use crate::StorageLayout;
@@ -1324,35 +1326,62 @@ impl ModelProviderRepo for SolenStorage {
     }
 }
 
-#[cfg(feature = "reminder")]
+#[cfg(feature = "reminders")]
 impl ReminderStorePort for SolenStorage {
-    fn create_job<'a>(&'a self, job: &'a ReminderJob) -> BoxFuture<'a, Result<(), SolenError>> {
+    fn create_job<'a>(
+        &'a self,
+        job: &'a NewScheduledJob,
+    ) -> BoxFuture<'a, Result<ScheduledJob, SolenError>> {
         Box::pin(async move {
-            let schedule_json =
-                serde_json::to_string(&job.schedule).map_err(|err| SolenError::Permanent {
+            if job.schedule_kind == ScheduleKind::Cron {
+                let expr = job
+                    .cron_expr
+                    .as_deref()
+                    .ok_or_else(|| SolenError::Permanent {
+                        component: "storage",
+                        detail: "cron scheduled job missing cron_expr".to_owned(),
+                    })?;
+                let _parsed = CronExpr::parse(expr).map_err(|err| SolenError::Permanent {
                     component: "storage",
-                    detail: format!("failed to serialize reminder schedule: {err}"),
+                    detail: format!("invalid cron_expr: {err}"),
                 })?;
-            let job = job.clone();
+            }
+            let record = ScheduledJob {
+                id: job.id.clone(),
+                conversation_key: job.conversation_key.clone(),
+                created_by: job.created_by.clone(),
+                schedule_kind: job.schedule_kind,
+                cron_expr: job.cron_expr.clone(),
+                next_run_at: job.next_run_at,
+                payload_text: job.payload_text.clone(),
+                enabled: true,
+                last_run_at: None,
+                created_at: job.now_unix,
+                updated_at: job.now_unix,
+            };
+            let to_insert = record.clone();
             with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
                 |Attempt { txn, .. }| {
-                    let job = job.clone();
-                    let schedule_json = schedule_json.clone();
+                    let row = to_insert.clone();
                     Box::pin(async move {
                         txn.execute_raw(Statement::from_sql_and_values(
                             DatabaseBackend::Sqlite,
                             "INSERT INTO scheduled_jobs \
-                             (id, conversation_key, creator_id, prompt, schedule_json, next_fire_unix) \
-                             VALUES (?, ?, ?, ?, ?, ?)",
+                             (id, conversation_key, created_by, schedule_kind, cron_expr, \
+                              next_run_at, payload_text, enabled, last_run_at, created_at, updated_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)",
                             vec![
-                                job.id.into(),
-                                job.conversation_key.as_str().into(),
-                                job.creator_id.into(),
-                                job.prompt.into(),
-                                schedule_json.into(),
-                                job.next_fire_unix.into(),
+                                row.id.into(),
+                                row.conversation_key.as_str().into(),
+                                row.created_by.into(),
+                                row.schedule_kind.as_str().into(),
+                                opt_str_value(row.cron_expr),
+                                row.next_run_at.into(),
+                                row.payload_text.into(),
+                                row.created_at.into(),
+                                row.updated_at.into(),
                             ],
                         ))
                         .await
@@ -1363,85 +1392,65 @@ impl ReminderStorePort for SolenStorage {
                 DbError::is_retryable,
             )
             .await
-            .map_err(|err| map_db_err(&err))
+            .map_err(|err| map_db_err(&err))?;
+            Ok(record)
         })
     }
 
-    fn list_due_jobs(&self, now_unix: i64) -> BoxFuture<'_, Result<Vec<ReminderJob>, SolenError>> {
+    fn list_jobs_for_conversation<'a>(
+        &'a self,
+        conversation_key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<Vec<ScheduledJob>, SolenError>> {
         Box::pin(async move {
             let rows = self
                 .handles
                 .reader()
                 .query_all_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
-                    "SELECT id, conversation_key, creator_id, prompt, schedule_json, next_fire_unix \
-                     FROM scheduled_jobs WHERE next_fire_unix <= ? ORDER BY next_fire_unix ASC, id ASC",
-                    vec![now_unix.into()],
+                    "SELECT id, conversation_key, created_by, schedule_kind, cron_expr, \
+                     next_run_at, payload_text, enabled, last_run_at, created_at, updated_at \
+                     FROM scheduled_jobs \
+                     WHERE conversation_key = ? AND enabled = 1 \
+                     ORDER BY next_run_at ASC, id ASC",
+                    vec![conversation_key.as_str().into()],
                 ))
                 .await
                 .map_err(map_sea_err)?;
             let mut jobs = Vec::with_capacity(rows.len());
             for row in rows {
-                let id: String = row.try_get_by_index(0).map_err(map_sea_err)?;
-                let raw_key: String = row.try_get_by_index(1).map_err(map_sea_err)?;
-                let creator_id: String = row.try_get_by_index(2).map_err(map_sea_err)?;
-                let prompt: String = row.try_get_by_index(3).map_err(map_sea_err)?;
-                let schedule_raw: String = row.try_get_by_index(4).map_err(map_sea_err)?;
-                let next_fire_unix: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
-                let conversation_key =
-                    ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
-                        component: "storage",
-                        detail: format!("corrupt reminder conversation_key: {err}"),
-                    })?;
-                let schedule: ReminderSchedule =
-                    serde_json::from_str(&schedule_raw).map_err(|err| SolenError::Internal {
-                        component: "storage",
-                        detail: format!("corrupt reminder schedule JSON: {err}"),
-                    })?;
-                jobs.push(ReminderJob {
-                    id,
-                    conversation_key,
-                    creator_id,
-                    prompt,
-                    schedule,
-                    next_fire_unix,
-                });
+                jobs.push(decode_scheduled_job(&row)?);
             }
             Ok(jobs)
         })
     }
 
-    fn advance_or_complete<'a>(
+    fn cancel_job_for_conversation<'a>(
         &'a self,
+        conversation_key: &'a ConversationKey,
         job_id: &'a str,
-        next_fire_unix: Option<i64>,
-    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        now_unix: i64,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
         Box::pin(async move {
-            let job_id = job_id.to_owned();
+            let conv = conversation_key.as_str().to_owned();
+            let id = job_id.to_owned();
             with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
                 |Attempt { txn, .. }| {
-                    let job_id = job_id.clone();
+                    let conv = conv.clone();
+                    let id = id.clone();
                     Box::pin(async move {
-                        if let Some(next_ts) = next_fire_unix {
-                            txn.execute_raw(Statement::from_sql_and_values(
+                        let res = txn
+                            .execute_raw(Statement::from_sql_and_values(
                                 DatabaseBackend::Sqlite,
-                                "UPDATE scheduled_jobs SET next_fire_unix = ? WHERE id = ?",
-                                vec![next_ts.into(), job_id.into()],
+                                "UPDATE scheduled_jobs \
+                                 SET enabled = 0, updated_at = ? \
+                                 WHERE id = ? AND conversation_key = ? AND enabled = 1",
+                                vec![now_unix.into(), id.into(), conv.into()],
                             ))
                             .await
                             .map_err(driver_db_err)?;
-                        } else {
-                            txn.execute_raw(Statement::from_sql_and_values(
-                                DatabaseBackend::Sqlite,
-                                "DELETE FROM scheduled_jobs WHERE id = ?",
-                                vec![job_id.into()],
-                            ))
-                            .await
-                            .map_err(driver_db_err)?;
-                        }
-                        Ok::<(), DbError>(())
+                        Ok::<bool, DbError>(res.rows_affected() > 0)
                     })
                 },
                 DbError::is_retryable,
@@ -1451,9 +1460,154 @@ impl ReminderStorePort for SolenStorage {
         })
     }
 
-    fn delete_job<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
-        self.advance_or_complete(job_id, None)
+    fn claim_due_jobs(
+        &self,
+        now_unix: i64,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ScheduledJob>, SolenError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    Box::pin(async move {
+                        // Single-writer BEGIN IMMEDIATE transaction guarantees atomic claim + advance,
+                        // eliminating duplicate firing across concurrent ticks or process restarts.
+                        let rows = txn
+                            .query_all_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "SELECT id, conversation_key, created_by, schedule_kind, cron_expr, \
+                                 next_run_at, payload_text, enabled, last_run_at, created_at, updated_at \
+                                 FROM scheduled_jobs \
+                                 WHERE enabled = 1 AND next_run_at <= ? \
+                                 ORDER BY next_run_at ASC, id ASC LIMIT ?",
+                                vec![now_unix.into(), limit_i64.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+
+                        let mut claimed = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            let mut job = decode_scheduled_job_db(&row)?;
+                            match job.schedule_kind {
+                                ScheduleKind::Once => {
+                                    txn.execute_raw(Statement::from_sql_and_values(
+                                        DatabaseBackend::Sqlite,
+                                        "UPDATE scheduled_jobs \
+                                         SET enabled = 0, last_run_at = ?, updated_at = ? \
+                                         WHERE id = ? AND enabled = 1",
+                                        vec![now_unix.into(), now_unix.into(), job.id.clone().into()],
+                                    ))
+                                    .await
+                                    .map_err(driver_db_err)?;
+                                    job.enabled = false;
+                                    job.last_run_at = Some(now_unix);
+                                    job.updated_at = now_unix;
+                                }
+                                ScheduleKind::Cron => {
+                                    let next_ts = job
+                                        .cron_expr
+                                        .as_deref()
+                                        .and_then(|raw| CronExpr::parse(raw).ok())
+                                        .and_then(|expr| expr.next_after(now_unix));
+                                    if let Some(next_run) = next_ts {
+                                        txn.execute_raw(Statement::from_sql_and_values(
+                                            DatabaseBackend::Sqlite,
+                                            "UPDATE scheduled_jobs \
+                                             SET next_run_at = ?, last_run_at = ?, updated_at = ? \
+                                             WHERE id = ? AND enabled = 1",
+                                            vec![
+                                                next_run.into(),
+                                                now_unix.into(),
+                                                now_unix.into(),
+                                                job.id.clone().into(),
+                                            ],
+                                        ))
+                                        .await
+                                        .map_err(driver_db_err)?;
+                                        job.next_run_at = next_run;
+                                        job.last_run_at = Some(now_unix);
+                                        job.updated_at = now_unix;
+                                    } else {
+                                        txn.execute_raw(Statement::from_sql_and_values(
+                                            DatabaseBackend::Sqlite,
+                                            "UPDATE scheduled_jobs \
+                                             SET enabled = 0, last_run_at = ?, updated_at = ? \
+                                             WHERE id = ? AND enabled = 1",
+                                            vec![
+                                                now_unix.into(),
+                                                now_unix.into(),
+                                                job.id.clone().into(),
+                                            ],
+                                        ))
+                                        .await
+                                        .map_err(driver_db_err)?;
+                                        job.enabled = false;
+                                        job.last_run_at = Some(now_unix);
+                                        job.updated_at = now_unix;
+                                    }
+                                }
+                            }
+                            claimed.push(job);
+                        }
+                        Ok::<Vec<ScheduledJob>, DbError>(claimed)
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
     }
+}
+
+#[cfg(feature = "reminders")]
+fn decode_scheduled_job(row: &sea_orm::QueryResult) -> Result<ScheduledJob, SolenError> {
+    let id: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+    let raw_key: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+    let created_by: String = row.try_get_by_index(2).map_err(map_sea_err)?;
+    let kind_raw: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+    let cron_expr: Option<String> = row.try_get_by_index(4).map_err(map_sea_err)?;
+    let next_run_at: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
+    let payload_text: String = row.try_get_by_index(6).map_err(map_sea_err)?;
+    let enabled_int: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
+    let last_run_at: Option<i64> = row.try_get_by_index(8).map_err(map_sea_err)?;
+    let created_at: i64 = row.try_get_by_index(9).map_err(map_sea_err)?;
+    let updated_at: i64 = row.try_get_by_index(10).map_err(map_sea_err)?;
+    let conversation_key = ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+        component: "storage",
+        detail: format!("corrupt reminder conversation_key: {err}"),
+    })?;
+    let schedule_kind = ScheduleKind::parse_str(&kind_raw).ok_or_else(|| SolenError::Internal {
+        component: "storage",
+        detail: format!("unknown schedule_kind '{kind_raw}'"),
+    })?;
+    Ok(ScheduledJob {
+        id,
+        conversation_key,
+        created_by,
+        schedule_kind,
+        cron_expr,
+        next_run_at,
+        payload_text,
+        enabled: enabled_int != 0,
+        last_run_at,
+        created_at,
+        updated_at,
+    })
+}
+
+#[cfg(feature = "reminders")]
+fn decode_scheduled_job_db(row: &sea_orm::QueryResult) -> Result<ScheduledJob, DbError> {
+    decode_scheduled_job(row).map_err(|err| {
+        driver_db_err(sea_orm::DbErr::Custom(format!(
+            "failed to decode scheduled_jobs row: {err}"
+        )))
+    })
 }
 
 async fn open_sqlite_reader_pool(

@@ -19,6 +19,8 @@
 pub mod context;
 pub mod guard;
 pub mod pacing;
+#[cfg(feature = "reminders")]
+pub mod reminder;
 pub mod supervisor;
 
 use std::sync::Arc;
@@ -41,6 +43,8 @@ pub use guard::{IngressDecision, IngressGuard, IngressGuardConfig};
 pub use pacing::{
     ConversationMute, MentionKind, PacingDecision, ReplyPacingDefaults, ReplyPacingState,
 };
+#[cfg(feature = "reminders")]
+pub use reminder::{DEFAULT_REMINDER_BATCH_LIMIT, ReminderDispatcher, ReminderTickReport};
 pub use supervisor::{BackpressureSnapshot, ConversationSupervisor, EnginePorts, TurnOutcome};
 
 /// Default bounded per-conversation actor mailbox capacity.
@@ -212,11 +216,16 @@ impl BotControlPort for EngineRuntime {
                 .as_ref()
                 .map_or(0, |sup| sup.channel_count());
             let provider_count = usize::from(self.ports.is_some());
+            let tool_count = self
+                .ports
+                .as_ref()
+                .and_then(|p| p.tools.as_ref())
+                .map_or(0, |reg| reg.tool_count());
             Ok(RuntimeStatusSnapshot {
                 active_actors,
                 channel_count,
                 provider_count,
-                tool_count: 0,
+                tool_count,
             })
         })
     }
@@ -1683,5 +1692,389 @@ mod tests {
                 .expect("retry succeeds after DB recovers"),
             super::IngressDecision::Admitted { .. }
         ));
+    }
+
+    struct ConcurrencyRegistry {
+        read_active: AtomicUsize,
+        read_max: AtomicUsize,
+        write_active: AtomicUsize,
+        write_max: AtomicUsize,
+        specs: Vec<ToolSpec>,
+    }
+
+    impl ToolRegistryPort for ConcurrencyRegistry {
+        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
+            self.specs.clone()
+        }
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            tool_name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            let is_read = tool_name.starts_with("read_");
+            Box::pin(async move {
+                if is_read {
+                    let cur = self
+                        .read_active
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    let _ = self.read_max.fetch_max(cur, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    self.read_active.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    let cur = self
+                        .write_active
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    let _ = self.write_max.fetch_max(cur, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    self.write_active.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(ToolOutput::ok_bounded(&format!("ok:{tool_name}"), 4_096))
+            })
+        }
+        fn tool_count(&self) -> usize {
+            self.specs.len()
+        }
+    }
+
+    struct ScriptedToolLlm {
+        step: AtomicUsize,
+        always_loop: bool,
+    }
+
+    impl LlmProviderPort for ScriptedToolLlm {
+        fn provider_id(&self) -> &'static str {
+            "scripted"
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            let idx = self.step.fetch_add(1, Ordering::AcqRel);
+            let always_loop = self.always_loop;
+            Box::pin(async move {
+                if always_loop {
+                    if request.tools.is_empty() {
+                        return Ok(LlmResponse {
+                            provider_id: "scripted".to_owned(),
+                            model: "m".to_owned(),
+                            text: "converged-after-budget".to_owned(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    return Ok(LlmResponse {
+                        provider_id: "scripted".to_owned(),
+                        model: "m".to_owned(),
+                        text: String::new(),
+                        tool_calls: vec![LlmToolCall {
+                            call_id: format!("c-{idx}"),
+                            tool_name: "read_a".to_owned(),
+                            arguments: serde_json::json!({}),
+                        }],
+                        usage: TokenUsage::default(),
+                    });
+                }
+                if idx == 0 {
+                    Ok(LlmResponse {
+                        provider_id: "scripted".to_owned(),
+                        model: "m".to_owned(),
+                        text: String::new(),
+                        tool_calls: ["read_a", "read_b", "read_c", "memory_write", "reminder"]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| LlmToolCall {
+                                call_id: format!("call-{i}"),
+                                tool_name: (*name).to_owned(),
+                                arguments: serde_json::json!({}),
+                            })
+                            .collect(),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        provider_id: "scripted".to_owned(),
+                        model: "m".to_owned(),
+                        text: "all-tools-done".to_owned(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn make_rw_specs() -> Vec<ToolSpec> {
+        [
+            ("read_a", ToolMutability::ReadOnly),
+            ("read_b", ToolMutability::ReadOnly),
+            ("read_c", ToolMutability::ReadOnly),
+            ("memory_write", ToolMutability::Mutating),
+            ("reminder", ToolMutability::Mutating),
+        ]
+        .into_iter()
+        .map(|(name, mutability)| ToolSpec {
+            name: ToolName::parse(name).expect("name"),
+            description: "tool".to_owned(),
+            input_schema: serde_json::json!({}),
+            mutability,
+            timeout_ms: 5_000,
+        })
+        .collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScriptedLlmMode {
+        SingleRwBatch,
+        AlwaysLoop,
+    }
+
+    async fn seed_rw_engine(
+        mode: ScriptedLlmMode,
+    ) -> (
+        EngineRuntime,
+        Arc<ConcurrencyRegistry>,
+        Arc<ScriptedToolLlm>,
+    ) {
+        let repos = Arc::new(InMemoryRepos::default());
+        repos
+            .upsert_rule(&AccessRule {
+                scope_key: "local:rw-test".to_owned(),
+                principal_id: "user-10001".to_owned(),
+                role: PrincipalRole::Owner,
+                direct_allowlisted: true,
+                allowed_tools: vec![
+                    "read_a".to_owned(),
+                    "read_b".to_owned(),
+                    "read_c".to_owned(),
+                    "memory_write".to_owned(),
+                    "reminder".to_owned(),
+                ],
+                updated_unix: 1,
+            })
+            .await
+            .expect("rule");
+        let reg = Arc::new(ConcurrencyRegistry {
+            read_active: AtomicUsize::new(0),
+            read_max: AtomicUsize::new(0),
+            write_active: AtomicUsize::new(0),
+            write_max: AtomicUsize::new(0),
+            specs: make_rw_specs(),
+        });
+        let llm = Arc::new(ScriptedToolLlm {
+            step: AtomicUsize::new(0),
+            always_loop: mode == ScriptedLlmMode::AlwaysLoop,
+        });
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig::default(),
+            Arc::clone(&repos) as Arc<dyn AccessRuleRepo>,
+            Arc::clone(&repos) as Arc<dyn DedupRepo>,
+        ));
+        let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
+        channels.insert(
+            ChannelKind::Local,
+            Arc::clone(&repos) as Arc<dyn ChannelOutboundPort>,
+        );
+        let settings = EngineSettings {
+            max_tool_rounds: 2,
+            max_read_tool_concurrency: 4,
+            ..EngineSettings::default()
+        };
+        let ports = Arc::new(EnginePorts {
+            conversations: Arc::clone(&repos) as Arc<dyn ConversationRepo>,
+            memory: Arc::clone(&repos) as Arc<dyn MemoryRepo>,
+            llm: Arc::clone(&llm) as Arc<dyn LlmProviderPort>,
+            channels,
+            tools: Some(Arc::clone(&reg) as Arc<dyn ToolRegistryPort>),
+            time_source: Arc::new(VirtualClock::new(10_000)),
+        });
+        let engine =
+            EngineRuntime::with_ports(settings, ReplyPacingDefaults::default(), guard, ports);
+        (engine, reg, llm)
+    }
+
+    #[tokio::test]
+    async fn bounded_react_loop_converges_after_max_rounds_and_splits_read_concurrent_vs_write_serial()
+     {
+        let (engine, reg, _llm) = seed_rw_engine(ScriptedLlmMode::SingleRwBatch).await;
+        let outcome = engine
+            .handle_message(
+                local_msg(
+                    "local:rw-test",
+                    "rw-1",
+                    "run all",
+                    ChatVisibility::Direct,
+                    MentionKind::Addressed,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("rw turn");
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text == "all-tools-done"
+        ));
+        assert!(reg.read_max.load(Ordering::Acquire) >= 2);
+        assert_eq!(reg.write_max.load(Ordering::Acquire), 1);
+        let status = solen_core::ports::BotControlPort::runtime_status(&engine)
+            .await
+            .expect("runtime status");
+        assert_eq!(status.tool_count, 5);
+        engine.shutdown(Duration::from_secs(2)).await;
+
+        let (loop_engine, _loop_reg, loop_llm) = seed_rw_engine(ScriptedLlmMode::AlwaysLoop).await;
+        let converged = loop_engine
+            .handle_message(
+                local_msg(
+                    "local:rw-test",
+                    "rw-loop-1",
+                    "loop forever",
+                    ChatVisibility::Direct,
+                    MentionKind::Addressed,
+                ),
+                None,
+                None,
+            )
+            .await
+            .expect("converged turn");
+        assert!(matches!(
+            converged,
+            TurnOutcome::Replied { ref reply_text, .. } if reply_text == "converged-after-budget"
+        ));
+        assert_eq!(loop_llm.step.load(Ordering::Acquire), 3);
+        loop_engine.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[cfg(feature = "reminders")]
+    struct InMemoryReminderStore {
+        jobs: Mutex<Vec<solen_core::ports::ScheduledJob>>,
+    }
+
+    #[cfg(feature = "reminders")]
+    impl solen_core::ports::ReminderStorePort for InMemoryReminderStore {
+        fn create_job<'a>(
+            &'a self,
+            job: &'a solen_core::ports::NewScheduledJob,
+        ) -> BoxFuture<'a, Result<solen_core::ports::ScheduledJob, SolenError>> {
+            let rec = solen_core::ports::ScheduledJob {
+                id: job.id.clone(),
+                conversation_key: job.conversation_key.clone(),
+                created_by: job.created_by.clone(),
+                schedule_kind: job.schedule_kind,
+                cron_expr: job.cron_expr.clone(),
+                next_run_at: job.next_run_at,
+                payload_text: job.payload_text.clone(),
+                enabled: true,
+                last_run_at: None,
+                created_at: job.now_unix,
+                updated_at: job.now_unix,
+            };
+            self.jobs.lock().expect("lock").push(rec.clone());
+            Box::pin(async move { Ok(rec) })
+        }
+        fn list_jobs_for_conversation<'a>(
+            &'a self,
+            conversation_key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Vec<solen_core::ports::ScheduledJob>, SolenError>> {
+            let list = self
+                .jobs
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|j| j.enabled && &j.conversation_key == conversation_key)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(list) })
+        }
+        fn cancel_job_for_conversation<'a>(
+            &'a self,
+            _conversation_key: &'a ConversationKey,
+            _job_id: &'a str,
+            _now_unix: i64,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn claim_due_jobs(
+            &self,
+            now_unix: i64,
+            limit: usize,
+        ) -> BoxFuture<'_, Result<Vec<solen_core::ports::ScheduledJob>, SolenError>> {
+            let mut out = Vec::new();
+            for j in self.jobs.lock().expect("lock").iter_mut() {
+                if out.len() >= limit {
+                    break;
+                }
+                if j.enabled && j.next_run_at <= now_unix {
+                    j.enabled = false;
+                    j.last_run_at = Some(now_unix);
+                    out.push(j.clone());
+                }
+            }
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[cfg(feature = "reminders")]
+    #[tokio::test]
+    async fn reminder_dispatcher_delivers_due_jobs_once_and_shuts_down_cleanly() {
+        use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind};
+
+        let repos = Arc::new(InMemoryRepos::default());
+        let store = Arc::new(InMemoryReminderStore {
+            jobs: Mutex::new(Vec::new()),
+        });
+        store
+            .create_job(&NewScheduledJob {
+                id: "rem-due-1".to_owned(),
+                conversation_key: ConversationKey::parse("local:rem-disp").expect("key"),
+                created_by: "owner".to_owned(),
+                schedule_kind: ScheduleKind::Once,
+                cron_expr: None,
+                next_run_at: 2_000,
+                payload_text: "Drink water".to_owned(),
+                now_unix: 1_000,
+            })
+            .await
+            .expect("seed job");
+
+        let clock = Arc::new(VirtualClock::new(1_500));
+        let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
+        channels.insert(
+            ChannelKind::Local,
+            Arc::clone(&repos) as Arc<dyn ChannelOutboundPort>,
+        );
+        let dispatcher = Arc::new(crate::ReminderDispatcher::new(
+            Arc::clone(&store) as Arc<dyn ReminderStorePort>,
+            channels,
+            Some(Arc::clone(&repos) as Arc<dyn ConversationRepo>),
+            Arc::clone(&clock) as Arc<dyn TimeSource>,
+            Duration::from_millis(50),
+        ));
+
+        assert_eq!(dispatcher.tick_once().await.claimed, 0);
+        clock.advance(600);
+        let r1 = dispatcher.tick_once().await;
+        assert_eq!((r1.claimed, r1.delivered, r1.failed), (1, 1, 0));
+        assert_eq!(dispatcher.tick_once().await.claimed, 0);
+        assert_eq!(repos.sent_outbound.lock().expect("lock").len(), 1);
+
+        let cancel = CancellationToken::new();
+        let handle = dispatcher.spawn(cancel.clone());
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("dispatcher stops within 2s")
+            .expect("dispatcher joins cleanly");
     }
 }

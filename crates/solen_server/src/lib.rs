@@ -45,14 +45,20 @@ use solen_core::config::{
     ConfigError, LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings, PortPolicy,
     SolenConfig,
 };
+#[cfg(feature = "reminders")]
+use solen_core::ports::ReminderStorePort;
 use solen_core::ports::{
     AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort, MemoryRepo,
-    ReadinessProbe, SecretStore,
+    ReadinessProbe, SecretStore, ToolRegistryPort,
 };
+#[cfg(feature = "reminders")]
+use solen_engine::ReminderDispatcher;
 use solen_engine::{
     EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig, ReplyPacingDefaults,
 };
-use solen_plugins::PluginHostState;
+use solen_plugins::{
+    BuiltinToolDeps, PluginHostBuildError, SsrfSafeHttpClient, ToolRegistry, build_tool_registry,
+};
 use solen_providers::{ProviderBuildError, ProviderRouter};
 use solen_storage::{
     ConfigLoadError, SolenStorage, StorageError, StorageOpenOptions, env_overrides_from_process,
@@ -60,6 +66,8 @@ use solen_storage::{
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
+#[cfg(feature = "reminders")]
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 type HttpServiceFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
@@ -79,6 +87,9 @@ pub enum ServerError {
     /// Multi-provider LLM HTTP client construction failed.
     #[error(transparent)]
     Providers(#[from] ProviderBuildError),
+    /// Unified tool registry or MCP client initialization failed.
+    #[error(transparent)]
+    Plugins(#[from] PluginHostBuildError),
     /// Logging initialization failed.
     #[error("logging initialization failed: {0}")]
     Logging(String),
@@ -93,7 +104,7 @@ pub enum ServerError {
     Runtime(#[from] AsterRuntimeError),
 }
 
-/// Prepared `solend` runtime bound to a TCP socket with live storage, providers, and engine.
+/// Prepared `solend` runtime bound to a TCP socket with live storage, providers, tools, and engine.
 pub struct PreparedServer {
     local_addr: SocketAddr,
     runtime: AsterRuntime<HttpServiceFuture>,
@@ -102,6 +113,11 @@ pub struct PreparedServer {
     control_state: ControlPlaneState,
     storage: SolenStorage,
     engine: EngineRuntime,
+    tool_registry: Arc<ToolRegistry>,
+    #[cfg(feature = "reminders")]
+    reminder_dispatcher: Option<Arc<ReminderDispatcher>>,
+    #[cfg(feature = "reminders")]
+    reminder_task: Option<(CancellationToken, JoinHandle<()>)>,
     local_channel: LocalChannel,
     shutdown_grace: Duration,
 }
@@ -137,8 +153,22 @@ impl PreparedServer {
         &self.local_channel
     }
 
-    /// Runs `AsterRuntime` until termination signal or cancellation, then drains engine actors,
-    /// checkpoints `SQLite` WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
+    /// Returns a reference to the live unified [`ToolRegistry`] (supports atomic MCP hot-reload).
+    #[must_use]
+    pub const fn tool_registry(&self) -> &Arc<ToolRegistry> {
+        &self.tool_registry
+    }
+
+    /// Returns the live [`ReminderDispatcher`] when reminders are enabled.
+    #[cfg(feature = "reminders")]
+    #[must_use]
+    pub fn reminder_dispatcher(&self) -> Option<&Arc<ReminderDispatcher>> {
+        self.reminder_dispatcher.as_ref()
+    }
+
+    /// Runs `AsterRuntime` until termination signal or cancellation, then stops the reminder
+    /// dispatcher, drains engine actors, shuts down MCP sessions/subprocesses, checkpoints `SQLite`
+    /// WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
     ///
     /// # Errors
     /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, checkpoint, or metrics shutdown fails.
@@ -146,7 +176,16 @@ impl PreparedServer {
         let control_state = self.control_state;
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
+
+        // Shutdown order: 1) ReminderDispatcher -> 2) Engine actors -> 3) MCP/ToolRegistry -> 4) SQLite WAL -> 5) Metrics.
+        #[cfg(feature = "reminders")]
+        if let Some((rem_cancel, rem_handle)) = self.reminder_task {
+            rem_cancel.cancel();
+            drop(tokio::time::timeout(Duration::from_secs(5), rem_handle).await);
+        }
+
         self.engine.shutdown(self.shutdown_grace).await;
+        self.tool_registry.shutdown().await;
         let storage_result = self.storage.checkpoint_and_close().await;
         let metrics_result = self
             .metrics
@@ -255,29 +294,106 @@ pub async fn prepare_server_with_storage_options(
     )?);
     let channels_reg = Arc::new(ChannelRegistry::baseline());
     let local_channel = LocalChannel::new();
-    let plugins = Arc::new(PluginHostState::new());
-
-    let guard = Arc::new(IngressGuard::new(
-        IngressGuardConfig {
-            max_inflight_turns: config.engine.max_inflight_turns,
-            ..IngressGuardConfig::default()
-        },
-        Arc::clone(&storage_arc) as Arc<dyn AccessRuleRepo>,
-        Arc::clone(&storage_arc) as Arc<dyn DedupRepo>,
-    ));
+    let tool_registry = Arc::new(
+        build_tool_registry(
+            &config.tools,
+            BuiltinToolDeps {
+                http: SsrfSafeHttpClient::new(),
+                secret_store: Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
+                memory_repo: Some(Arc::clone(&storage_arc) as Arc<dyn MemoryRepo>),
+                #[cfg(feature = "reminders")]
+                reminder_store: Some(Arc::clone(&storage_arc) as Arc<dyn ReminderStorePort>),
+                time_source: Arc::clone(&time_source),
+            },
+        )
+        .await?,
+    );
 
     let mut outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
     outbound_map.insert(
         ChannelKind::Local,
         Arc::new(local_channel.clone()) as Arc<dyn ChannelOutboundPort>,
     );
+    let engine = build_engine_runtime(
+        config,
+        &storage_arc,
+        &providers,
+        &tool_registry,
+        outbound_map.clone(),
+        Arc::clone(&time_source),
+    );
+
+    let probes: Vec<Arc<dyn ReadinessProbe>> = vec![
+        Arc::clone(&storage_arc) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&providers) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&channels_reg) as Arc<dyn ReadinessProbe>,
+        Arc::clone(&tool_registry) as Arc<dyn ReadinessProbe>,
+        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
+    ];
+    let control_state =
+        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), Arc::clone(&time_source), probes);
+
+    let metrics = MetricsProvider::builder()
+        .with_prometheus()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?
+        .build()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?;
+
+    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
+    let local_addr = listener.local_addr()?;
+    let (runtime, shutdown_token) =
+        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
+
+    #[cfg(feature = "reminders")]
+    let reminders = spawn_optional_reminders(
+        config,
+        &storage_arc,
+        outbound_map,
+        time_source,
+        &shutdown_token,
+    );
+
+    Ok(PreparedServer {
+        local_addr,
+        runtime,
+        shutdown_token,
+        metrics,
+        control_state,
+        storage,
+        engine,
+        tool_registry,
+        #[cfg(feature = "reminders")]
+        reminder_dispatcher: reminders.dispatcher,
+        #[cfg(feature = "reminders")]
+        reminder_task: reminders.task,
+        local_channel,
+        shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
+    })
+}
+
+fn build_engine_runtime(
+    config: &SolenConfig,
+    storage: &Arc<SolenStorage>,
+    providers: &Arc<ProviderRouter>,
+    tool_registry: &Arc<ToolRegistry>,
+    channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
+    time_source: Arc<dyn TimeSource>,
+) -> EngineRuntime {
+    let guard = Arc::new(IngressGuard::new(
+        IngressGuardConfig {
+            max_inflight_turns: config.engine.max_inflight_turns,
+            ..IngressGuardConfig::default()
+        },
+        Arc::clone(storage) as Arc<dyn AccessRuleRepo>,
+        Arc::clone(storage) as Arc<dyn DedupRepo>,
+    ));
     let engine_ports = Arc::new(EnginePorts {
-        conversations: Arc::clone(&storage_arc) as Arc<dyn ConversationRepo>,
-        memory: Arc::clone(&storage_arc) as Arc<dyn MemoryRepo>,
-        llm: Arc::clone(&providers) as Arc<dyn LlmProviderPort>,
-        channels: outbound_map,
-        tools: None,
-        time_source: Arc::clone(&time_source),
+        conversations: Arc::clone(storage) as Arc<dyn ConversationRepo>,
+        memory: Arc::clone(storage) as Arc<dyn MemoryRepo>,
+        llm: Arc::clone(providers) as Arc<dyn LlmProviderPort>,
+        channels,
+        tools: Some(Arc::clone(tool_registry) as Arc<dyn ToolRegistryPort>),
+        time_source,
     });
     let engine = EngineRuntime::with_ports(
         config.engine.clone(),
@@ -294,39 +410,42 @@ pub async fn prepare_server_with_storage_options(
     )
     .unwrap_or(60);
     engine.start_idle_reaper(Duration::from_secs(reaper_interval_secs));
+    engine
+}
 
-    let probes: Vec<Arc<dyn ReadinessProbe>> = vec![
-        Arc::clone(&storage_arc) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&providers) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&channels_reg) as Arc<dyn ReadinessProbe>,
-        Arc::clone(&plugins) as Arc<dyn ReadinessProbe>,
-        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
-    ];
-    let control_state =
-        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes);
+#[cfg(feature = "reminders")]
+struct SpawnedReminders {
+    dispatcher: Option<Arc<ReminderDispatcher>>,
+    task: Option<(CancellationToken, JoinHandle<()>)>,
+}
 
-    let metrics = MetricsProvider::builder()
-        .with_prometheus()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?
-        .build()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?;
-
-    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
-    let local_addr = listener.local_addr()?;
-    let (runtime, shutdown_token) =
-        build_http_runtime(listener, control_state.clone(), metrics.clone())?;
-
-    Ok(PreparedServer {
-        local_addr,
-        runtime,
-        shutdown_token,
-        metrics,
-        control_state,
-        storage,
-        engine,
-        local_channel,
-        shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
-    })
+#[cfg(feature = "reminders")]
+fn spawn_optional_reminders(
+    config: &SolenConfig,
+    storage: &Arc<SolenStorage>,
+    outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
+    time_source: Arc<dyn TimeSource>,
+    shutdown_token: &CancellationToken,
+) -> SpawnedReminders {
+    if !config.tools.reminders.enabled {
+        return SpawnedReminders {
+            dispatcher: None,
+            task: None,
+        };
+    }
+    let dispatcher = Arc::new(ReminderDispatcher::new(
+        Arc::clone(storage) as Arc<dyn ReminderStorePort>,
+        outbound_map,
+        Some(Arc::clone(storage) as Arc<dyn ConversationRepo>),
+        time_source,
+        Duration::from_secs(config.tools.reminders.poll_interval_secs.max(1)),
+    ));
+    let rem_cancel = shutdown_token.child_token();
+    let rem_handle = Arc::clone(&dispatcher).spawn(rem_cancel.clone());
+    SpawnedReminders {
+        dispatcher: Some(dispatcher),
+        task: Some((rem_cancel, rem_handle)),
+    }
 }
 
 fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {

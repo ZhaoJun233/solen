@@ -53,11 +53,11 @@ wildcard_enum_match_arm = "deny"
 [workspace.dependencies]
 # Internal layered crates
 solen_core = { path = "crates/solen_core" }
-solen_storage = { path = "crates/solen_storage" }
+solen_storage = { path = "crates/solen_storage", default-features = false }
 solen_providers = { path = "crates/solen_providers" }
 solen_channels = { path = "crates/solen_channels" }
-solen_plugins = { path = "crates/solen_plugins" }
-solen_engine = { path = "crates/solen_engine" }
+solen_plugins = { path = "crates/solen_plugins", default-features = false }
+solen_engine = { path = "crates/solen_engine", default-features = false }
 solen_control = { path = "crates/solen_control" }
 
 # Pinned AsterForge shared service primitives (Edition 2024 / MSRV 1.95.0).
@@ -80,6 +80,8 @@ axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+http = "1"
+process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 reqwest = { version = "0.13", default-features = false }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-sqlite", "with-chrono"] }
 sea-orm-migration = { version = "2.0.4", default-features = false }
@@ -92,6 +94,7 @@ tokio-util = "0.7"
 toml = "1.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["compression-gzip"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [profile.dev]

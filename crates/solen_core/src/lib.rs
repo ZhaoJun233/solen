@@ -18,6 +18,7 @@
 pub mod channel;
 pub mod config;
 pub mod content;
+pub mod cron;
 pub mod error;
 pub mod migration;
 pub mod policy;

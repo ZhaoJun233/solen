@@ -6,7 +6,7 @@ use sea_orm_migration::async_trait::async_trait;
 use sea_orm_migration::prelude::*;
 
 /// Highest `meta.schema_version` supported by this binary; newer databases fail closed on open.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Key stored in the `meta` table holding the integer schema version.
 pub const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 
@@ -16,12 +16,18 @@ pub struct SolenMigrator;
 #[async_trait]
 impl MigratorTrait for SolenMigrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        let mut list: Vec<Box<dyn MigrationTrait>> = vec![Box::new(InitCoreTablesMigration)];
-        #[cfg(feature = "reminder")]
+        #[cfg(feature = "reminders")]
         {
-            list.push(Box::new(ScheduledJobsMigration));
+            vec![
+                Box::new(InitCoreTablesMigration),
+                Box::new(ScheduledJobsMigration),
+                Box::new(ScheduledJobsV2Migration),
+            ]
         }
-        list
+        #[cfg(not(feature = "reminders"))]
+        {
+            vec![Box::new(InitCoreTablesMigration)]
+        }
     }
 }
 
@@ -236,17 +242,17 @@ impl MigrationTrait for InitCoreTablesMigration {
     }
 }
 
-#[cfg(feature = "reminder")]
+#[cfg(feature = "reminders")]
 struct ScheduledJobsMigration;
 
-#[cfg(feature = "reminder")]
+#[cfg(feature = "reminders")]
 impl MigrationName for ScheduledJobsMigration {
     fn name(&self) -> &'static str {
         "m20261215_000002_scheduled_jobs"
     }
 }
 
-#[cfg(feature = "reminder")]
+#[cfg(feature = "reminders")]
 #[async_trait]
 impl MigrationTrait for ScheduledJobsMigration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -265,6 +271,63 @@ impl MigrationTrait for ScheduledJobsMigration {
         db.execute_sql(
             "CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_next_fire \
                 ON scheduled_jobs (next_fire_unix)",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Err(DbErr::Migration(
+            "Solen migrations are forward-only; restore from a VACUUM INTO backup to roll back"
+                .to_owned(),
+        ))
+    }
+}
+
+#[cfg(feature = "reminders")]
+struct ScheduledJobsV2Migration;
+
+#[cfg(feature = "reminders")]
+impl MigrationName for ScheduledJobsV2Migration {
+    fn name(&self) -> &'static str {
+        "m20261215_000003_scheduled_jobs_v2"
+    }
+}
+
+#[cfg(feature = "reminders")]
+#[async_trait]
+impl MigrationTrait for ScheduledJobsV2Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        // Forward upgrade from Phase 1 placeholder table to full Phase 2 scheduled_jobs schema.
+        db.execute_sql("DROP INDEX IF EXISTS idx_scheduled_jobs_next_fire")
+            .await?;
+        db.execute_sql("DROP TABLE IF EXISTS scheduled_jobs")
+            .await?;
+        db.execute_sql(
+            "CREATE TABLE IF NOT EXISTS scheduled_jobs (\
+                id TEXT PRIMARY KEY NOT NULL,\
+                conversation_key TEXT NOT NULL CHECK (length(trim(conversation_key)) > 0),\
+                created_by TEXT NOT NULL,\
+                schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('once', 'cron')),\
+                cron_expr TEXT,\
+                next_run_at INTEGER NOT NULL,\
+                payload_text TEXT NOT NULL,\
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),\
+                last_run_at INTEGER,\
+                created_at INTEGER NOT NULL,\
+                updated_at INTEGER NOT NULL\
+            )",
+        )
+        .await?;
+        db.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_due \
+                ON scheduled_jobs (enabled, next_run_at)",
+        )
+        .await?;
+        db.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_conv_enabled \
+                ON scheduled_jobs (conversation_key, enabled, next_run_at)",
         )
         .await?;
         Ok(())

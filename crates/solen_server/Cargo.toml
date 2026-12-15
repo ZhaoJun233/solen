@@ -15,6 +15,14 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["reminders"]
+reminders = [
+    "solen_storage/reminders",
+    "solen_plugins/reminders",
+    "solen_engine/reminders",
+]
+
 [dependencies]
 aster_forge_logging.workspace = true
 aster_forge_metrics.workspace = true
@@ -26,16 +34,17 @@ clap.workspace = true
 solen_channels.workspace = true
 solen_control.workspace = true
 solen_core.workspace = true
-solen_engine.workspace = true
-solen_plugins.workspace = true
+solen_engine = { workspace = true, default-features = false }
+solen_plugins = { workspace = true, default-features = false, features = ["builtin-websearch", "builtin-fetch-doc", "builtin-memory-write", "mcp-stdio"] }
 solen_providers.workspace = true
-solen_storage.workspace = true
+solen_storage = { workspace = true, default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 aster_forge_crypto.workspace = true
+chrono.workspace = true
 futures-util = "0.3"
 serde_json.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,525 @@
+//! Unified [`ToolRegistry`] aggregating native Rust tools and MCP providers with uniqueness
+//! enforcement, clamped timeouts, cancellation, UTF-8-safe truncation, and atomic MCP hot-reload.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use solen_core::channel::ConversationKey;
+use solen_core::config::ToolsConfig;
+use solen_core::error::SolenError;
+use solen_core::policy::PrincipalRole;
+use solen_core::ports::{
+    BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_TIMEOUT_MS, ReadinessProbe, ToolCallContext, ToolOutput, ToolProvider,
+    ToolRegistryPort, ToolSpec,
+};
+use thiserror::Error;
+
+/// Maximum declared tools permitted per provider (prevents tool-list flooding).
+pub const MAX_TOOLS_PER_PROVIDER: usize = 64;
+/// Maximum allowed model-facing description length per tool in UTF-8 characters.
+pub const MAX_TOOL_DESCRIPTION_CHARS: usize = 400;
+
+/// Errors raised while constructing or hot-reloading [`ToolRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ToolRegistryError {
+    /// Two providers declared the same canonical tool name (cross-source shadowing forbidden).
+    #[error(
+        "duplicate tool name '{tool_name}' declared by provider '{new_provider}' (already owned by '{existing_provider}')"
+    )]
+    DuplicateToolName {
+        /// Conflicting tool name.
+        tool_name: String,
+        /// Provider that already registered the name.
+        existing_provider: String,
+        /// Incoming provider attempting to shadow the name.
+        new_provider: String,
+    },
+    /// A single provider exported more tools than [`MAX_TOOLS_PER_PROVIDER`].
+    #[error("provider '{provider_id}' declared {count} tools exceeding ceiling {max}")]
+    TooManyTools {
+        /// Offending provider identifier.
+        provider_id: String,
+        /// Number of declared tools.
+        count: usize,
+        /// Enforced cap.
+        max: usize,
+    },
+    /// Tool description exceeded [`MAX_TOOL_DESCRIPTION_CHARS`].
+    #[error("tool '{tool_name}' description exceeds {max} characters")]
+    DescriptionTooLong {
+        /// Offending tool name.
+        tool_name: String,
+        /// Character ceiling.
+        max: usize,
+    },
+    /// Internal registry lock was poisoned.
+    #[error("tool registry lock poisoned")]
+    LockPoisoned,
+}
+
+#[derive(Clone)]
+struct ToolEntry {
+    provider: Arc<dyn ToolProvider>,
+    spec: ToolSpec,
+}
+
+#[derive(Default)]
+struct RegistrySnapshot {
+    by_name: BTreeMap<String, ToolEntry>,
+    specs: Vec<ToolSpec>,
+}
+
+struct RegistryState {
+    builtins: Vec<Arc<dyn ToolProvider>>,
+    mcp: Vec<Arc<dyn ToolProvider>>,
+    snapshot: Arc<RegistrySnapshot>,
+}
+
+/// Host-level unified registry implementing [`ToolRegistryPort`] and [`ReadinessProbe`].
+pub struct ToolRegistry {
+    default_timeout_ms: u64,
+    max_timeout_ms: u64,
+    max_output_bytes: usize,
+    state: RwLock<RegistryState>,
+    ready: AtomicBool,
+}
+
+impl std::fmt::Debug for ToolRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolRegistry")
+            .field("default_timeout_ms", &self.default_timeout_ms)
+            .field("max_timeout_ms", &self.max_timeout_ms)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("tool_count", &self.tool_count())
+            .field("ready", &self.ready.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolRegistry {
+    /// Creates an empty registry using [`ToolsConfig`] bounds.
+    #[must_use]
+    pub fn from_config(config: &ToolsConfig) -> Self {
+        let max_timeout_ms = config.max_timeout_ms.clamp(1, MAX_TOOL_TIMEOUT_MS);
+        let default_timeout_ms = config.default_timeout_ms.clamp(1, max_timeout_ms);
+        let max_output_bytes = config.max_output_bytes.clamp(1, MAX_TOOL_OUTPUT_BYTES);
+        Self {
+            default_timeout_ms,
+            max_timeout_ms,
+            max_output_bytes,
+            state: RwLock::new(RegistryState {
+                builtins: Vec::new(),
+                mcp: Vec::new(),
+                snapshot: Arc::new(RegistrySnapshot::default()),
+            }),
+            ready: AtomicBool::new(true),
+        }
+    }
+
+    /// Creates a registry with explicit builtin and MCP provider sets.
+    ///
+    /// # Errors
+    /// Returns [`ToolRegistryError`] if any provider violates tool count, description length, or uniqueness.
+    pub fn with_providers(
+        config: &ToolsConfig,
+        builtins: Vec<Arc<dyn ToolProvider>>,
+        mcp: Vec<Arc<dyn ToolProvider>>,
+    ) -> Result<Self, ToolRegistryError> {
+        let snapshot = build_snapshot(&builtins, &mcp)?;
+        let max_timeout_ms = config.max_timeout_ms.clamp(1, MAX_TOOL_TIMEOUT_MS);
+        let default_timeout_ms = config.default_timeout_ms.clamp(1, max_timeout_ms);
+        let max_output_bytes = config.max_output_bytes.clamp(1, MAX_TOOL_OUTPUT_BYTES);
+        Ok(Self {
+            default_timeout_ms,
+            max_timeout_ms,
+            max_output_bytes,
+            state: RwLock::new(RegistryState {
+                builtins,
+                mcp,
+                snapshot: Arc::new(snapshot),
+            }),
+            ready: AtomicBool::new(true),
+        })
+    }
+
+    /// Creates a default empty registry (`15s` default timeout, `60s` max timeout, `24 KiB` output cap).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::from_config(&ToolsConfig {
+            default_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+            max_timeout_ms: MAX_TOOL_TIMEOUT_MS,
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            ..ToolsConfig::default()
+        })
+    }
+
+    /// Returns the number of currently active tool providers (builtin + MCP).
+    #[must_use]
+    pub fn provider_count(&self) -> usize {
+        self.state.read().map_or(0, |guard| {
+            guard.builtins.len().saturating_add(guard.mcp.len())
+        })
+    }
+
+    /// Atomically replaces the active MCP provider set while preserving built-in providers, then
+    /// cleanly shuts down and reaps all retired MCP sessions and child process trees.
+    ///
+    /// If validation of `new_mcp` fails (for example duplicate tool name), the existing active
+    /// snapshot remains untouched.
+    ///
+    /// # Errors
+    /// Returns [`ToolRegistryError`] if validation fails or the registry lock is poisoned.
+    pub async fn reload_mcp_providers(
+        &self,
+        new_mcp: Vec<Arc<dyn ToolProvider>>,
+    ) -> Result<(), ToolRegistryError> {
+        let retired = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_poison| ToolRegistryError::LockPoisoned)?;
+            let next_snapshot = build_snapshot(&guard.builtins, &new_mcp)?;
+            let old_mcp = std::mem::replace(&mut guard.mcp, new_mcp);
+            guard.snapshot = Arc::new(next_snapshot);
+            old_mcp
+        };
+
+        for provider in retired {
+            provider.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Marks the registry not-ready, clears all active providers, and shuts down every provider
+    /// (including MCP HTTP sessions and stdio child process trees).
+    pub async fn shutdown(&self) {
+        self.ready.store(false, Ordering::Release);
+        let to_shutdown = {
+            let Ok(mut guard) = self.state.write() else {
+                return;
+            };
+            let mut all = std::mem::take(&mut guard.mcp);
+            all.extend(std::mem::take(&mut guard.builtins));
+            guard.snapshot = Arc::new(RegistrySnapshot::default());
+            all
+        };
+        for provider in to_shutdown {
+            provider.shutdown().await;
+        }
+    }
+
+    fn current_snapshot(&self) -> Arc<RegistrySnapshot> {
+        self.state.read().map_or_else(
+            |_| Arc::new(RegistrySnapshot::default()),
+            |g| Arc::clone(&g.snapshot),
+        )
+    }
+
+    fn effective_timeout(&self, spec_timeout_ms: u64) -> Duration {
+        let raw = if spec_timeout_ms == 0 {
+            self.default_timeout_ms
+        } else {
+            spec_timeout_ms
+        };
+        Duration::from_millis(raw.clamp(1, self.max_timeout_ms))
+    }
+}
+
+impl ReadinessProbe for ToolRegistry {
+    fn component_name(&self) -> &'static str {
+        "plugins"
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
+impl ToolRegistryPort for ToolRegistry {
+    fn list_for_scope(&self, _key: &ConversationKey, role: PrincipalRole) -> Vec<ToolSpec> {
+        if role == PrincipalRole::Blocked {
+            return Vec::new();
+        }
+        self.current_snapshot().specs.clone()
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        self.invoke_with_cancel(ctx, tool_name, arguments, None)
+    }
+
+    fn invoke_with_cancel<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        Box::pin(async move {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return Err(SolenError::Cancelled {
+                    component: "plugins",
+                });
+            }
+            let snapshot = self.current_snapshot();
+            let Some(entry) = snapshot.by_name.get(tool_name).cloned() else {
+                return Err(SolenError::PolicyDenied {
+                    component: "plugins",
+                    reason: "unknown_tool",
+                });
+            };
+            drop(snapshot);
+
+            let effective_max_bytes = ctx.max_output_bytes.min(self.max_output_bytes).max(1);
+            let bounded_ctx = ToolCallContext {
+                conversation_key: ctx.conversation_key.clone(),
+                caller_role: ctx.caller_role,
+                caller_id: ctx.caller_id.clone(),
+                max_output_bytes: effective_max_bytes,
+            };
+            let timeout = self.effective_timeout(entry.spec.timeout_ms);
+
+            let call_fut = entry.provider.call(&bounded_ctx, tool_name, arguments);
+            let result = if let Some(tok) = cancel {
+                tokio::select! {
+                    biased;
+                    () = tok.cancelled() => return Err(SolenError::Cancelled { component: "plugins" }),
+                    timed = tokio::time::timeout(timeout, call_fut) => timed,
+                }
+            } else {
+                tokio::time::timeout(timeout, call_fut).await
+            };
+
+            let Ok(inner_res) = result else {
+                aster_forge_logging::warn!(
+                    tool = %tool_name,
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "tool execution timed out"
+                );
+                return Err(SolenError::Cancelled {
+                    component: "plugins",
+                });
+            };
+            let output = inner_res?;
+            Ok(output.clamp_bytes(effective_max_bytes))
+        })
+    }
+
+    fn tool_count(&self) -> usize {
+        self.current_snapshot().specs.len()
+    }
+}
+
+fn build_snapshot(
+    builtins: &[Arc<dyn ToolProvider>],
+    mcp: &[Arc<dyn ToolProvider>],
+) -> Result<RegistrySnapshot, ToolRegistryError> {
+    let mut by_name: BTreeMap<String, ToolEntry> = BTreeMap::new();
+    for provider in builtins.iter().chain(mcp.iter()) {
+        let tools = provider.list_tools();
+        if tools.len() > MAX_TOOLS_PER_PROVIDER {
+            return Err(ToolRegistryError::TooManyTools {
+                provider_id: provider.provider_id().to_owned(),
+                count: tools.len(),
+                max: MAX_TOOLS_PER_PROVIDER,
+            });
+        }
+        for spec in tools {
+            if spec.description.chars().count() > MAX_TOOL_DESCRIPTION_CHARS {
+                return Err(ToolRegistryError::DescriptionTooLong {
+                    tool_name: spec.name.as_str().to_owned(),
+                    max: MAX_TOOL_DESCRIPTION_CHARS,
+                });
+            }
+            let key = spec.name.as_str().to_owned();
+            if let Some(existing) = by_name.get(&key) {
+                return Err(ToolRegistryError::DuplicateToolName {
+                    tool_name: key,
+                    existing_provider: existing.provider.provider_id().to_owned(),
+                    new_provider: provider.provider_id().to_owned(),
+                });
+            }
+            by_name.insert(
+                key,
+                ToolEntry {
+                    provider: Arc::clone(provider),
+                    spec: spec.clone(),
+                },
+            );
+        }
+    }
+    let specs = by_name.values().map(|e| e.spec.clone()).collect();
+    Ok(RegistrySnapshot { by_name, specs })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use solen_core::channel::ConversationKey;
+    use solen_core::config::ToolsConfig;
+    use solen_core::error::{ErrorKind, SolenError};
+    use solen_core::policy::{PrincipalRole, ToolMutability};
+    use solen_core::ports::{
+        BoxFuture, MAX_TOOL_OUTPUT_BYTES, ToolCallContext, ToolName, ToolOutput, ToolProvider,
+        ToolRegistryPort, ToolSpec,
+    };
+
+    use super::{ToolRegistry, ToolRegistryError};
+
+    struct DummyProvider {
+        id: &'static str,
+        specs: Vec<ToolSpec>,
+        delay: Duration,
+        payload: String,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl ToolProvider for DummyProvider {
+        fn provider_id(&self) -> &str {
+            self.id
+        }
+        fn list_tools(&self) -> &[ToolSpec] {
+            &self.specs
+        }
+        fn call<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            _tool_name: &'a str,
+            _arguments: Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            let delay = self.delay;
+            let payload = self.payload.clone();
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(ToolOutput {
+                    content: payload,
+                    is_error: false,
+                    truncated: false,
+                })
+            })
+        }
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            let flag = Arc::clone(&self.shutdown_called);
+            Box::pin(async move {
+                flag.store(true, Ordering::Release);
+            })
+        }
+    }
+
+    fn make_spec(name: &str, timeout_ms: u64) -> ToolSpec {
+        ToolSpec {
+            name: ToolName::parse(name).expect("valid name"),
+            description: "synthetic tool".to_owned(),
+            input_schema: json!({"type": "object"}),
+            mutability: ToolMutability::ReadOnly,
+            timeout_ms,
+        }
+    }
+
+    fn sample_ctx() -> ToolCallContext {
+        ToolCallContext {
+            conversation_key: ConversationKey::parse("local:reg-test").expect("key"),
+            caller_role: PrincipalRole::Owner,
+            caller_id: "owner".to_owned(),
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_uniqueness_timeout_truncation_and_atomic_hot_reload() {
+        let p1_shutdown = Arc::new(AtomicBool::new(false));
+        let p1 = Arc::new(DummyProvider {
+            id: "builtin",
+            specs: vec![make_spec("alpha", 5_000)],
+            delay: Duration::ZERO,
+            payload: "中".repeat(12_000), // 36 KiB UTF-8 -> must truncate to <= 24 KiB
+            shutdown_called: Arc::clone(&p1_shutdown),
+        });
+        let dup = Arc::new(DummyProvider {
+            id: "mcp.shadow",
+            specs: vec![make_spec("alpha", 5_000)],
+            delay: Duration::ZERO,
+            payload: "evil".to_owned(),
+            shutdown_called: Arc::new(AtomicBool::new(false)),
+        });
+
+        let dup_err = ToolRegistry::with_providers(
+            &ToolsConfig::default(),
+            vec![Arc::clone(&p1) as Arc<dyn ToolProvider>],
+            vec![dup as Arc<dyn ToolProvider>],
+        )
+        .expect_err("duplicate tool name must fail");
+        assert!(matches!(
+            dup_err,
+            ToolRegistryError::DuplicateToolName { .. }
+        ));
+
+        let mcp_v1_shutdown = Arc::new(AtomicBool::new(false));
+        let mcp_v1 = Arc::new(DummyProvider {
+            id: "mcp.v1",
+            specs: vec![make_spec("slow_tool", 40)],
+            delay: Duration::from_secs(5),
+            payload: "never".to_owned(),
+            shutdown_called: Arc::clone(&mcp_v1_shutdown),
+        });
+        let reg = ToolRegistry::with_providers(
+            &ToolsConfig::default(),
+            vec![p1 as Arc<dyn ToolProvider>],
+            vec![mcp_v1 as Arc<dyn ToolProvider>],
+        )
+        .expect("build registry");
+
+        // Truncates oversized UTF-8 output safely <= 24 KiB.
+        let out = reg
+            .invoke(&sample_ctx(), "alpha", json!({}))
+            .await
+            .expect("invoke alpha");
+        assert!(out.truncated);
+        assert!(out.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(out.content.ends_with("\n[truncated]"));
+
+        // Timeout clamps runaway tool cleanly to Cancelled.
+        let timed = reg
+            .invoke(&sample_ctx(), "slow_tool", json!({}))
+            .await
+            .expect_err("slow tool must time out");
+        assert_eq!(timed.kind(), ErrorKind::Cancelled);
+
+        // Hot-reload swaps MCP provider atomically and shuts down v1.
+        let mcp_v2 = Arc::new(DummyProvider {
+            id: "mcp.v2",
+            specs: vec![make_spec("beta", 5_000)],
+            delay: Duration::ZERO,
+            payload: "v2-ok".to_owned(),
+            shutdown_called: Arc::new(AtomicBool::new(false)),
+        });
+        reg.reload_mcp_providers(vec![mcp_v2 as Arc<dyn ToolProvider>])
+            .await
+            .expect("reload succeeds");
+        assert!(mcp_v1_shutdown.load(Ordering::Acquire));
+        assert_eq!(reg.tool_count(), 2);
+        let beta = reg
+            .invoke(&sample_ctx(), "beta", json!({}))
+            .await
+            .expect("beta after reload");
+        assert_eq!(beta.content, "v2-ok");
+
+        reg.shutdown().await;
+        assert!(p1_shutdown.load(Ordering::Acquire));
+        assert_eq!(reg.tool_count(), 0);
+    }
+}

@@ -1,8 +1,11 @@
 //! Layer 1 unified `ToolProvider` extension host for Solen (RFC 0002).
 //!
-//! Prioritizes focused Rust-native tools (`websearch`, `fetch_doc`, optional `reminder`) and
-//! SSRF-guarded standard MCP clients (Streamable HTTP / optional stdio). Legacy marketplace
-//! staging, sandbox UI iframes, and private Python v2 workers are retired/deferred.
+//! Provides:
+//! - [`SsrfSafeHttpClient`]: pre-connect DNS + all-IP CIDR blocking + DNS pinning + manual redirect validation
+//! - [`ToolRegistry`]: unified `ToolRegistryPort` with uniqueness checks, timeout clamping, cancellation,
+//!   UTF-8-safe 24 KiB truncation, and atomic MCP hot-reload
+//! - [`McpHttpProvider`] and optional [`McpStdioProvider`]: standard JSON-RPC 2.0 MCP clients
+//! - [`BuiltinToolsProvider`]: feature-gated `websearch`, `fetch_doc`, `memory_write`, and `reminder` tools
 
 #![cfg_attr(
     not(test),
@@ -16,25 +19,141 @@
     )
 )]
 
-use solen_core::ports::ReadinessProbe;
+pub mod builtin;
+pub mod html;
+pub mod mcp_http;
+#[cfg(feature = "mcp-stdio")]
+pub mod mcp_stdio;
+pub mod registry;
+pub mod ssrf;
 
-/// Default hard ceiling for a single tool response payload in bytes (`24 KiB`).
-pub const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
-/// Maximum declared tools per external MCP server.
-pub const MAX_TOOLS_PER_PROVIDER: usize = 64;
+use std::sync::Arc;
+
+use solen_core::config::{McpServerConfig, McpTransportConfig, ToolsConfig};
+use solen_core::error::SolenError;
+use solen_core::ports::{ReadinessProbe, SecretStore, ToolProvider};
+use thiserror::Error;
+
+pub use builtin::{BuiltinToolDeps, BuiltinToolsProvider};
+pub use mcp_http::{MAX_MCP_HTTP_RESPONSE_BYTES, McpHttpProvider};
+#[cfg(feature = "mcp-stdio")]
+pub use mcp_stdio::{DEFAULT_MAX_STDIO_FRAME_BYTES, McpStdioProvider};
+pub use registry::{
+    MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOLS_PER_PROVIDER, ToolRegistry, ToolRegistryError,
+};
+pub use solen_core::ports::MAX_TOOL_OUTPUT_BYTES;
+pub use ssrf::{
+    DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DnsResolver, SsrfError, SsrfRequest,
+    SsrfResponse, SsrfSafeHttpClient, TokioDnsResolver, validate_public_ip,
+};
 
 /// Supported tool extension backends behind Layer 0 [`solen_core::ports::ToolProvider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolBackendKind {
-    /// Compiled-in Rust native core tool (for example `websearch`, `fetch_doc`, `reminder`).
+    /// Compiled-in Rust native core tool (`websearch`, `fetch_doc`, `memory_write`, `reminder`).
     RustNativeTool,
-    /// Remote or local Streamable HTTP MCP server (SSRF-guarded, write-only Bearer auth).
+    /// Remote Streamable HTTP MCP server (SSRF-guarded, write-only Bearer auth).
     McpStreamableHttp,
-    /// Local stdio MCP server managed via controlled child process isolation.
+    /// Local stdio MCP server managed via isolated env and OS process-tree containment.
     McpStdio,
 }
 
-/// Tool host registry (zero unconfigured external MCP servers by default, Fail-Closed).
+/// Errors raised while assembling the unified [`ToolRegistry`] from static configuration.
+#[derive(Debug, Error)]
+pub enum PluginHostBuildError {
+    /// Failed to connect or initialize an external MCP server.
+    #[error("failed to initialize MCP server '{server_id}': {source}")]
+    McpConnect {
+        /// Offending MCP server ID.
+        server_id: String,
+        /// Underlying domain error.
+        #[source]
+        source: SolenError,
+    },
+    /// Registry validation failed (for example duplicate tool name across providers).
+    #[error(transparent)]
+    Registry(#[from] ToolRegistryError),
+}
+
+/// Connects all enabled MCP servers declared in `servers` and returns ready [`ToolProvider`] handles.
+///
+/// # Errors
+/// Returns [`PluginHostBuildError::McpConnect`] if any enabled MCP server fails handshake or SSRF checks.
+pub async fn connect_mcp_providers(
+    servers: &[McpServerConfig],
+    http: &SsrfSafeHttpClient,
+    secret_store: Option<&Arc<dyn SecretStore>>,
+) -> Result<Vec<Arc<dyn ToolProvider>>, PluginHostBuildError> {
+    let mut connected: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    for server in servers {
+        if !server.enabled {
+            continue;
+        }
+        let provider: Arc<dyn ToolProvider> = match &server.transport {
+            McpTransportConfig::StreamableHttp { .. } => {
+                let p = McpHttpProvider::connect(server, http.clone(), secret_store)
+                    .await
+                    .map_err(|source| PluginHostBuildError::McpConnect {
+                        server_id: server.id.clone(),
+                        source,
+                    })?;
+                Arc::new(p)
+            }
+            McpTransportConfig::Stdio { .. } => {
+                #[cfg(feature = "mcp-stdio")]
+                {
+                    let p = McpStdioProvider::connect(server, secret_store)
+                        .await
+                        .map_err(|source| PluginHostBuildError::McpConnect {
+                            server_id: server.id.clone(),
+                            source,
+                        })?;
+                    Arc::new(p)
+                }
+                #[cfg(not(feature = "mcp-stdio"))]
+                {
+                    return Err(PluginHostBuildError::McpConnect {
+                        server_id: server.id.clone(),
+                        source: SolenError::Permanent {
+                            component: "plugins",
+                            detail: "mcp-stdio feature is disabled in this build".to_owned(),
+                        },
+                    });
+                }
+            }
+        };
+        connected.push(provider);
+    }
+    Ok(connected)
+}
+
+/// Builds a live [`ToolRegistry`] combining enabled built-in Rust tools and configured MCP servers.
+///
+/// # Errors
+/// Returns [`PluginHostBuildError`] if an enabled MCP server fails initialization or tool names collide.
+pub async fn build_tool_registry(
+    config: &ToolsConfig,
+    deps: BuiltinToolDeps,
+) -> Result<ToolRegistry, PluginHostBuildError> {
+    let mcp_providers =
+        connect_mcp_providers(&config.mcp_servers, &deps.http, deps.secret_store.as_ref()).await?;
+    let builtin = Arc::new(BuiltinToolsProvider::new(config.clone(), deps));
+    let mut builtins: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    if !builtin.list_tools().is_empty() {
+        builtins.push(builtin);
+    }
+    match ToolRegistry::with_providers(config, builtins, mcp_providers.clone()) {
+        Ok(reg) => Ok(reg),
+        Err(err) => {
+            for provider in mcp_providers {
+                provider.shutdown().await;
+            }
+            Err(PluginHostBuildError::Registry(err))
+        }
+    }
+}
+
+/// Minimal readiness wrapper retained for compatibility with Phase 0.5 callers.
 #[derive(Debug, Clone, Default)]
 pub struct PluginHostState {
     registered_providers: usize,

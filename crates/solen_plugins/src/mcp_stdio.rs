@@ -1,0 +1,787 @@
+//! Optional stdio MCP client (`feature = "mcp-stdio"`) with environment isolation (`env_clear()`),
+//! bounded stdout JSON-RPC framing (OOM protection), isolated stderr draining, and OS process-tree
+//! containment (`ProcessGroup` on Unix, `JobObject` on Windows) ensuring zero orphan processes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use serde_json::{Value, json};
+use solen_core::config::{McpServerConfig, McpTransportConfig};
+use solen_core::error::SolenError;
+use solen_core::policy::ToolMutability;
+use solen_core::ports::{
+    BoxFuture, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, ToolCallContext, ToolName, ToolOutput,
+    ToolProvider, ToolSpec,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::mcp_http::{extract_jsonrpc_result, parse_mcp_tool_output, resolve_optional_secret};
+
+/// Default hard byte ceiling for a single newline-delimited JSON-RPC frame on stdout (`512 KiB`).
+pub const DEFAULT_MAX_STDIO_FRAME_BYTES: usize = 512 * 1024;
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+struct StdioSession {
+    child: Box<dyn ChildWrapper>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_task: JoinHandle<()>,
+}
+
+impl StdioSession {
+    async fn terminate_tree(mut self) {
+        drop(self.stdin);
+        if let Err(err) = Box::into_pin(self.child.kill()).await {
+            aster_forge_logging::debug!(
+                error = %err,
+                "stdio mcp child process tree kill returned non-fatal status"
+            );
+        }
+        let _reaped = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.stderr_task.abort();
+        let _joined = self.stderr_task.await;
+    }
+}
+
+/// Persistent stdio MCP [`ToolProvider`] with strict env isolation and process-tree containment.
+pub struct McpStdioProvider {
+    provider_id: String,
+    timeout: Duration,
+    max_frame_bytes: usize,
+    allowed_tools: BTreeSet<String>,
+    specs: Vec<ToolSpec>,
+    session: Mutex<Option<StdioSession>>,
+    next_id: AtomicU64,
+}
+
+impl std::fmt::Debug for McpStdioProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpStdioProvider")
+            .field("provider_id", &self.provider_id)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("exposed_tools", &self.specs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpStdioProvider {
+    /// Spawns the configured stdio MCP child inside an isolated environment and OS process-tree
+    /// container, completes `initialize` + `tools/list`, and filters strictly by `allowed_tools`.
+    ///
+    /// # Errors
+    /// Returns [`SolenError`] if spawning, secret resolution, framing, timeout, or handshake fails.
+    pub async fn connect(
+        config: &McpServerConfig,
+        secret_store: Option<&Arc<dyn SecretStore>>,
+    ) -> Result<Self, SolenError> {
+        let McpTransportConfig::Stdio {
+            command,
+            args,
+            env_allowlist,
+            env_secret_refs,
+            timeout_ms,
+            max_frame_bytes,
+        } = &config.transport
+        else {
+            return Err(SolenError::Permanent {
+                component: "mcp_stdio",
+                detail: format!("server '{}' is not configured for stdio", config.id),
+            });
+        };
+
+        let mut env_pairs: BTreeMap<String, String> = env_allowlist.clone();
+        for (env_key, secret_ref) in env_secret_refs {
+            let resolved = resolve_optional_secret(Some(secret_ref.as_str()), secret_store).await?;
+            let Some(secret) = resolved else {
+                return Err(SolenError::Permanent {
+                    component: "mcp_stdio",
+                    detail: format!(
+                        "mcp stdio server '{}' secret env '{env_key}' could not be resolved",
+                        config.id
+                    ),
+                });
+            };
+            env_pairs.insert(env_key.clone(), secret.expose().to_owned());
+        }
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS).max(1));
+        let frame_cap = max_frame_bytes
+            .unwrap_or(DEFAULT_MAX_STDIO_FRAME_BYTES)
+            .max(1024);
+        let allowed_tools: BTreeSet<String> = config
+            .allowed_tools
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        let read_only_tools: BTreeSet<String> = config
+            .read_only_tools
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+
+        let session = spawn_isolated_stdio(command, args, &env_pairs, &config.id)?;
+
+        let mut provider = Self {
+            provider_id: format!("mcp.{}", config.id),
+            timeout,
+            max_frame_bytes: frame_cap,
+            allowed_tools,
+            specs: Vec::new(),
+            session: Mutex::new(Some(session)),
+            next_id: AtomicU64::new(1),
+        };
+
+        let init_res = provider
+            .rpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "solen",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await;
+        if let Err(err) = init_res {
+            provider.kill_session().await;
+            return Err(err);
+        }
+
+        let _notify = provider
+            .rpc_notify("notifications/initialized", json!({}))
+            .await;
+
+        let list_result = match provider.rpc_call("tools/list", json!({})).await {
+            Ok(val) => val,
+            Err(err) => {
+                provider.kill_session().await;
+                return Err(err);
+            }
+        };
+
+        provider.specs = filter_stdio_tools(
+            &list_result,
+            &provider.allowed_tools,
+            &read_only_tools,
+            timeout,
+        );
+        Ok(provider)
+    }
+
+    async fn kill_session(&self) {
+        let taken = {
+            let mut guard = self.session.lock().await;
+            guard.take()
+        };
+        if let Some(session) = taken {
+            session.terminate_tree().await;
+        }
+    }
+
+    async fn rpc_notify(&self, method: &str, params: Value) -> Result<(), SolenError> {
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|_ser| SolenError::Internal {
+            component: "mcp_stdio",
+            detail: "failed to encode stdio MCP notification".to_owned(),
+        })?;
+        let mut guard = self.session.lock().await;
+        let Some(sess) = guard.as_mut() else {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP session closed".to_owned(),
+            });
+        };
+        let payload = format!("{line}\n");
+        let write_res = tokio::time::timeout(self.timeout, async {
+            sess.stdin.write_all(payload.as_bytes()).await?;
+            sess.stdin.flush().await
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                if let Some(dead) = guard.take() {
+                    dead.terminate_tree().await;
+                }
+                Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: format!("stdio write failed ({})", err.kind()),
+                })
+            }
+            Err(_elapsed) => {
+                if let Some(dead) = guard.take() {
+                    dead.terminate_tree().await;
+                }
+                Err(SolenError::Cancelled {
+                    component: "mcp_stdio",
+                })
+            }
+        }
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
+        let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|_ser| SolenError::Internal {
+            component: "mcp_stdio",
+            detail: "failed to encode stdio MCP request".to_owned(),
+        })?;
+        let payload = format!("{line}\n");
+
+        let mut guard = self.session.lock().await;
+        let Some(sess) = guard.as_mut() else {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP session is no longer running".to_owned(),
+            });
+        };
+
+        let max_bytes = self.max_frame_bytes;
+        let exchange = async {
+            sess.stdin
+                .write_all(payload.as_bytes())
+                .await
+                .map_err(|err| SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: format!("stdio write failed ({})", err.kind()),
+                })?;
+            sess.stdin
+                .flush()
+                .await
+                .map_err(|err| SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: format!("stdio flush failed ({})", err.kind()),
+                })?;
+
+            // Read newline-delimited frames, skipping asynchronous server notifications until matching id arrives.
+            for _ in 0..64 {
+                let raw_line = read_bounded_line(&mut sess.stdout, max_bytes).await?;
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val: Value =
+                    serde_json::from_str(trimmed).map_err(|_json_err| SolenError::Permanent {
+                        component: "mcp_stdio",
+                        detail: "stdio MCP emitted invalid JSON frame".to_owned(),
+                    })?;
+                if val.get("id").and_then(Value::as_u64) == Some(req_id) {
+                    return extract_jsonrpc_result(&val, &self.provider_id);
+                }
+            }
+            Err(SolenError::Permanent {
+                component: "mcp_stdio",
+                detail: "stdio MCP exceeded frame scan limit without matching response id"
+                    .to_owned(),
+            })
+        };
+
+        let result = tokio::time::timeout(self.timeout, exchange).await;
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => {
+                // Terminate child process tree on protocol/framing violation or broken pipe to guarantee zero orphans.
+                if let Some(dead) = guard.take() {
+                    dead.terminate_tree().await;
+                }
+                Err(err)
+            }
+            Err(_elapsed) => {
+                // Hard kill entire process tree on timeout!
+                if let Some(dead) = guard.take() {
+                    dead.terminate_tree().await;
+                }
+                Err(SolenError::Cancelled {
+                    component: "mcp_stdio",
+                })
+            }
+        }
+    }
+}
+
+impl ToolProvider for McpStdioProvider {
+    fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    fn list_tools(&self) -> &[ToolSpec] {
+        &self.specs
+    }
+
+    fn call<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        Box::pin(async move {
+            if !self.allowed_tools.contains(tool_name) {
+                return Err(SolenError::PolicyDenied {
+                    component: "mcp_stdio",
+                    reason: "mcp_tool_not_allowed",
+                });
+            }
+            let result = self
+                .rpc_call(
+                    "tools/call",
+                    json!({
+                        "name": tool_name,
+                        "arguments": arguments,
+                    }),
+                )
+                .await?;
+            Ok(parse_mcp_tool_output(&result, ctx.max_output_bytes))
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.kill_session().await;
+        })
+    }
+}
+
+fn spawn_isolated_stdio(
+    command: &str,
+    args: &[String],
+    env_pairs: &BTreeMap<String, String>,
+    server_id: &str,
+) -> Result<StdioSession, SolenError> {
+    let mut wrapped = CommandWrap::with_new(command, |cmd| {
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env_pairs.iter());
+    });
+    wrapped.wrap(KillOnDrop);
+    #[cfg(unix)]
+    {
+        wrapped.wrap(ProcessGroup::leader());
+    }
+    #[cfg(windows)]
+    {
+        wrapped.wrap(JobObject);
+    }
+
+    let mut child = wrapped.spawn().map_err(|err| SolenError::Permanent {
+        component: "mcp_stdio",
+        detail: format!("failed to spawn stdio MCP '{server_id}': {}", err.kind()),
+    })?;
+
+    let Some(stdin) = child.stdin().take() else {
+        drop(child.start_kill());
+        return Err(SolenError::Internal {
+            component: "mcp_stdio",
+            detail: "stdio MCP child missing stdin pipe".to_owned(),
+        });
+    };
+    let Some(stdout) = child.stdout().take() else {
+        drop(child.start_kill());
+        return Err(SolenError::Internal {
+            component: "mcp_stdio",
+            detail: "stdio MCP child missing stdout pipe".to_owned(),
+        });
+    };
+    let stderr = child.stderr().take();
+
+    let sid_label = server_id.to_owned();
+    let stderr_task = tokio::spawn(async move {
+        let Some(mut err_pipe) = stderr else {
+            return;
+        };
+        let mut buf = [0_u8; 4096];
+        let mut logged_once = false;
+        loop {
+            match err_pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !logged_once {
+                        logged_once = true;
+                        aster_forge_logging::debug!(
+                            mcp_server = %sid_label,
+                            stderr_bytes = n,
+                            "draining stdio MCP stderr (discarded to protect protocol stream)"
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(StdioSession {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        stderr_task,
+    })
+}
+
+fn filter_stdio_tools(
+    list_result: &Value,
+    allowed_tools: &BTreeSet<String>,
+    read_only_tools: &BTreeSet<String>,
+    timeout: Duration,
+) -> Vec<ToolSpec> {
+    let raw_tools = list_result
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_TOOL_TIMEOUT_MS);
+    let mut exposed = Vec::new();
+    for item in raw_tools {
+        let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !allowed_tools.contains(raw_name) {
+            continue;
+        }
+        let Ok(name) = ToolName::parse(raw_name) else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("External stdio MCP tool")
+            .chars()
+            .take(400)
+            .collect::<String>();
+        let input_schema = item
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"}));
+        let mutability = if read_only_tools.contains(raw_name) {
+            ToolMutability::ReadOnly
+        } else {
+            ToolMutability::Mutating
+        };
+        exposed.push(ToolSpec {
+            name,
+            description,
+            input_schema,
+            mutability,
+            timeout_ms,
+        });
+    }
+    exposed
+}
+
+/// Reads a single `\n`-terminated UTF-8 line from `reader` without ever allocating past `max_bytes`.
+async fn read_bounded_line(
+    reader: &mut BufReader<ChildStdout>,
+    max_bytes: usize,
+) -> Result<String, SolenError> {
+    let mut acc = Vec::with_capacity(max_bytes.min(4096));
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|err| SolenError::Transient {
+                component: "mcp_stdio",
+                detail: format!("stdio stdout read failed ({})", err.kind()),
+            })?;
+        if available.is_empty() {
+            return Err(SolenError::Transient {
+                component: "mcp_stdio",
+                detail: "stdio MCP child closed stdout unexpectedly".to_owned(),
+            });
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk_len = nl_pos.saturating_add(1);
+            let next_total = acc.len().saturating_add(chunk_len);
+            if next_total > max_bytes {
+                return Err(SolenError::Permanent {
+                    component: "mcp_stdio",
+                    detail: format!("stdio MCP stdout frame exceeded {max_bytes} byte limit"),
+                });
+            }
+            if let Some(chunk) = available.get(..chunk_len) {
+                acc.extend_from_slice(chunk);
+            }
+            reader.consume(chunk_len);
+            break;
+        }
+        let avail_len = available.len();
+        let next_total = acc.len().saturating_add(avail_len);
+        if next_total > max_bytes {
+            return Err(SolenError::Permanent {
+                component: "mcp_stdio",
+                detail: format!("stdio MCP stdout frame exceeded {max_bytes} byte limit"),
+            });
+        }
+        acc.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+
+    String::from_utf8(acc).map_err(|_utf8_err| SolenError::Permanent {
+        component: "mcp_stdio",
+        detail: "stdio MCP stdout frame was not valid UTF-8".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use solen_core::channel::ConversationKey;
+    use solen_core::config::{McpServerConfig, McpTransportConfig};
+    use solen_core::error::ErrorKind;
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::{MAX_TOOL_OUTPUT_BYTES, ToolCallContext, ToolName, ToolProvider};
+    use tempfile::TempDir;
+
+    use super::McpStdioProvider;
+
+    fn python_executable() -> String {
+        for candidate in ["python3", "python"] {
+            if let Ok(out) = std::process::Command::new(candidate)
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+                && out.status.success()
+            {
+                let resolved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !resolved.is_empty() {
+                    return resolved;
+                }
+            }
+        }
+        "python".to_owned()
+    }
+
+    fn base_env_for_python() -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for key in [
+            "PATH",
+            "Path",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env.insert(key.to_owned(), val);
+            }
+        }
+        env.insert(
+            "ALLOWED_SYNTHETIC_VAR".to_owned(),
+            "allowed-10001".to_owned(),
+        );
+        env
+    }
+
+    fn is_pid_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+        #[cfg(windows)]
+        {
+            // `tasklist /FI "PID eq <pid>" /NH` lists the PID iff the process still exists.
+            std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .is_ok_and(|out| {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    text.contains(&pid.to_string())
+                })
+        }
+    }
+
+    fn write_mock_mcp_script(dir: &Path) -> std::path::PathBuf {
+        let script = dir.join("mock_mcp.py");
+        let code = r#"import json, os, subprocess, sys, time
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method", "")
+    if rid is None:
+        continue
+    # Always emit noisy stderr to prove stderr draining does not pollute stdout protocol.
+    sys.stderr.write("noisy stderr line " * 16 + "\n")
+    sys.stderr.flush()
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26"}}
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "tools": [
+                    {"name": "env_check", "description": "Check env", "inputSchema": {"type": "object"}},
+                    {"name": "oversize", "description": "Big frame", "inputSchema": {"type": "object"}},
+                    {"name": "spawn_and_hang", "description": "Hang with grandchild", "inputSchema": {"type": "object"}},
+                ]
+            },
+        }
+    elif method == "tools/call":
+        name = req["params"]["name"]
+        args = req["params"].get("arguments", {})
+        if name == "env_check":
+            payload = {
+                "allowed": os.environ.get("ALLOWED_SYNTHETIC_VAR"),
+                "leaked_secret": os.environ.get("SOLEN_TEST_PARENT_SECRET"),
+            }
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+        elif name == "oversize":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "X" * 16384}]}}
+        elif name == "spawn_and_hang":
+            pid_file = args["pid_file"]
+            gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(gc.pid))
+            time.sleep(60)
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "done"}]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script, code).expect("write mock stdio mcp script");
+        script
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_isolates_env_rejects_oversized_frame_and_kills_grandchild_process_tree() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = write_mock_mcp_script(tmp.path());
+        let py = python_executable();
+        let ctx = ToolCallContext {
+            conversation_key: ConversationKey::parse("local:stdio-test").expect("key"),
+            caller_role: PrincipalRole::Owner,
+            caller_id: "owner".to_owned(),
+            max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+        };
+
+        // 1. Environment isolation + noisy stderr tolerance.
+        let cfg = McpServerConfig {
+            id: "stdio_env".to_owned(),
+            enabled: true,
+            transport: McpTransportConfig::Stdio {
+                command: py.clone(),
+                args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
+                env_allowlist: base_env_for_python(),
+                env_secret_refs: BTreeMap::new(),
+                timeout_ms: Some(5_000),
+                max_frame_bytes: Some(4_096),
+            },
+            allowed_tools: vec![
+                ToolName::parse("env_check").expect("name"),
+                ToolName::parse("oversize").expect("name"),
+            ],
+            read_only_tools: vec![ToolName::parse("env_check").expect("name")],
+        };
+        let provider = McpStdioProvider::connect(&cfg, None)
+            .await
+            .expect("connect stdio mcp");
+        assert_eq!(provider.list_tools().len(), 2);
+
+        let env_out = provider
+            .call(&ctx, "env_check", json!({}))
+            .await
+            .expect("env_check");
+        let parsed: serde_json::Value = serde_json::from_str(&env_out.content).expect("env JSON");
+        assert_eq!(
+            parsed.get("allowed").and_then(serde_json::Value::as_str),
+            Some("allowed-10001")
+        );
+        assert!(
+            parsed
+                .get("leaked_secret")
+                .is_none_or(serde_json::Value::is_null)
+        );
+
+        // 2. Oversized stdout frame (> 4096 bytes) rejected Fail-Closed without OOM.
+        let frame_err = provider
+            .call(&ctx, "oversize", json!({}))
+            .await
+            .expect_err("oversized frame must fail");
+        assert_eq!(frame_err.kind(), ErrorKind::Permanent);
+        provider.shutdown().await;
+
+        // 3. Timeout MUST kill the ENTIRE process tree including sleeping grandchild (zero orphans).
+        let pid_file = tmp.path().join("grandchild.pid");
+        let hang_cfg = McpServerConfig {
+            id: "stdio_hang".to_owned(),
+            enabled: true,
+            transport: McpTransportConfig::Stdio {
+                command: py,
+                args: vec!["-u".to_owned(), script.to_string_lossy().into_owned()],
+                env_allowlist: base_env_for_python(),
+                env_secret_refs: BTreeMap::new(),
+                timeout_ms: Some(1_200),
+                max_frame_bytes: Some(64 * 1024),
+            },
+            allowed_tools: vec![ToolName::parse("spawn_and_hang").expect("name")],
+            read_only_tools: Vec::new(),
+        };
+        let hang_provider = McpStdioProvider::connect(&hang_cfg, None)
+            .await
+            .expect("connect hang stdio mcp");
+        let timed_err = hang_provider
+            .call(
+                &ctx,
+                "spawn_and_hang",
+                json!({"pid_file": pid_file.to_string_lossy()}),
+            )
+            .await
+            .expect_err("hanging tool must time out");
+        assert_eq!(timed_err.kind(), ErrorKind::Cancelled);
+        hang_provider.shutdown().await;
+
+        let pid_raw = std::fs::read_to_string(&pid_file).expect("grandchild pid file written");
+        let gc_pid: u32 = pid_raw.trim().parse().expect("valid grandchild pid");
+        // Allow OS a brief moment to finalize process-group / JobObject teardown.
+        let mut alive = is_pid_alive(gc_pid);
+        for _ in 0..20 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            alive = is_pid_alive(gc_pid);
+        }
+        assert!(
+            !alive,
+            "grandchild process {gc_pid} survived timeout/shutdown (orphan leak!)"
+        );
+    }
+}

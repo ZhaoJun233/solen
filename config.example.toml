@@ -30,6 +30,62 @@ recent_window_messages = 20
 summary_trigger_messages = 16
 memory_recall_limit = 5
 shutdown_grace_secs = 10
+max_tool_rounds = 6
+turn_budget_secs = 60
+max_read_tool_concurrency = 4
+
+[tools]
+default_timeout_ms = 15000
+max_timeout_ms = 60000
+max_output_bytes = 24576
+
+[tools.builtin.websearch]
+enabled = true
+# Configure a public JSON search endpoint + optional API key via `${ENV_VAR}` or `solen secrets set`:
+# endpoint = "https://api.tavily.com/search"
+# api_key_ref = "${TAVILY_API_KEY}"
+max_results = 5
+
+[tools.builtin.fetch_doc]
+enabled = true
+max_response_bytes = 524288
+
+[tools.builtin.memory_write]
+enabled = true
+max_fact_bytes = 2048
+
+[tools.reminders]
+enabled = true
+poll_interval_secs = 15
+min_cron_interval_secs = 300
+max_jobs_per_conversation = 32
+
+# Example external MCP servers (FAIL-CLOSED by default: `allowed_tools` defaults to `[]`,
+# which exposes ZERO tools until you explicitly list permitted tool names).
+# Unlisted tools in `read_only_tools` default to `mutating` (restricted to Owner/Admin or allowlisted DM).
+#
+# [[tools.mcp_servers]]
+# id = "docs"
+# enabled = true
+# allowed_tools = ["docs.search"]
+# read_only_tools = ["docs.search"]
+# [tools.mcp_servers.transport]
+# kind = "streamable_http"
+# url = "https://mcp.example.com/rpc"
+# bearer_token_ref = "${MCP_DOCS_TOKEN}"
+# timeout_ms = 15000
+#
+# [[tools.mcp_servers]]
+# id = "local_helper"
+# enabled = false
+# allowed_tools = []
+# [tools.mcp_servers.transport]
+# kind = "stdio"
+# command = "/usr/local/bin/mcp-helper"
+# args = ["--stdio"]
+# max_frame_bytes = 524288
+# [tools.mcp_servers.transport.env_allowlist]
+# PATH = "/usr/local/bin:/usr/bin:/bin"
 
 # Example multi-provider configuration (uncomment and configure credentials via `${ENV_VAR}` or `solen secrets set`):
 # [[providers]]

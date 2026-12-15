@@ -399,13 +399,22 @@ pub struct ToolSpec {
     pub timeout_ms: u64,
 }
 
+/// Default hard ceiling for a single tool response payload in bytes (`24 KiB`).
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
+/// Default per-tool invocation timeout in milliseconds (`15s`).
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 15_000;
+/// Hard ceiling for a single tool invocation timeout in milliseconds (`60s`).
+pub const MAX_TOOL_TIMEOUT_MS: u64 = 60_000;
+
 /// Context supplied to a tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallContext {
-    /// Scoped conversation key (read-only metadata).
+    /// Scoped conversation key (read-only metadata; tools must never override cross-scope).
     pub conversation_key: ConversationKey,
     /// Caller's resolved role.
     pub caller_role: PrincipalRole,
+    /// Authenticated caller principal identifier (used for audit/ownership without trusting LLM args).
+    pub caller_id: String,
     /// Maximum response byte ceiling enforced by the host.
     pub max_output_bytes: usize,
 }
@@ -421,6 +430,70 @@ pub struct ToolOutput {
     pub truncated: bool,
 }
 
+/// Truncates `input` at a valid UTF-8 character boundary so the returned string is `<= max_bytes`.
+///
+/// When truncation occurs and `max_bytes` can fit a marker suffix, appends a concise marker while
+/// still keeping the total UTF-8 byte length strictly `<= max_bytes`.
+#[must_use]
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
+    const MARKER: &str = "\n[truncated]";
+    if input.len() <= max_bytes {
+        return (input.to_owned(), false);
+    }
+    let content_budget = if max_bytes >= MARKER.len() {
+        max_bytes.saturating_sub(MARKER.len())
+    } else {
+        max_bytes
+    };
+    let mut out = String::with_capacity(max_bytes);
+    for ch in input.chars() {
+        let next_len = out.len().saturating_add(ch.len_utf8());
+        if next_len > content_budget {
+            break;
+        }
+        out.push(ch);
+    }
+    if max_bytes >= MARKER.len() {
+        out.push_str(MARKER);
+    }
+    (out, true)
+}
+
+impl ToolOutput {
+    /// Constructs a successful [`ToolOutput`] enforcing UTF-8-safe byte truncation.
+    #[must_use]
+    pub fn ok_bounded(raw: &str, max_bytes: usize) -> Self {
+        let (content, truncated) = truncate_utf8_bytes(raw, max_bytes);
+        Self {
+            content,
+            is_error: false,
+            truncated,
+        }
+    }
+
+    /// Constructs a tool-error [`ToolOutput`] enforcing UTF-8-safe byte truncation.
+    #[must_use]
+    pub fn err_bounded(raw: &str, max_bytes: usize) -> Self {
+        let (content, truncated) = truncate_utf8_bytes(raw, max_bytes);
+        Self {
+            content,
+            is_error: true,
+            truncated,
+        }
+    }
+
+    /// Re-bounds an existing [`ToolOutput`] so its UTF-8 byte size never exceeds `max_bytes`.
+    #[must_use]
+    pub fn clamp_bytes(mut self, max_bytes: usize) -> Self {
+        if self.content.len() > max_bytes {
+            let (content, did_truncate) = truncate_utf8_bytes(&self.content, max_bytes);
+            self.content = content;
+            self.truncated = self.truncated || did_truncate;
+        }
+        self
+    }
+}
+
 /// Single extension abstraction unifying native Rust tools and MCP servers.
 pub trait ToolProvider: Send + Sync {
     /// Stable provider identifier (for example `builtin` or `mcp.docs`).
@@ -434,6 +507,10 @@ pub trait ToolProvider: Send + Sync {
         tool_name: &'a str,
         arguments: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, SolenError>>;
+    /// Releases transport sessions or child process trees during hot-reload or daemon shutdown.
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Host-level registry aggregating [`ToolProvider`] backends with policy filtering.
@@ -447,6 +524,27 @@ pub trait ToolRegistryPort: Send + Sync {
         tool_name: &'a str,
         arguments: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, SolenError>>;
+    /// Dispatches a tool invocation honoring an optional runtime-agnostic cancellation token.
+    fn invoke_with_cancel<'a>(
+        &'a self,
+        ctx: &'a ToolCallContext,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+        Box::pin(async move {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return Err(SolenError::Cancelled {
+                    component: "plugins",
+                });
+            }
+            self.invoke(ctx, tool_name, arguments).await
+        })
+    }
+    /// Returns the total number of registered tools across all active providers.
+    fn tool_count(&self) -> usize {
+        0
+    }
 }
 
 /// Single conversational message sent to an LLM provider.
@@ -691,58 +789,147 @@ pub trait WebhookIngressPort: Send + Sync {
     ) -> BoxFuture<'a, Result<String, SolenError>>;
 }
 
-/// Schedule specification for optional `reminder` jobs (`scheduled_jobs` table).
+/// Schedule kind for optional `reminders` jobs (`scheduled_jobs` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    /// Fires once at `next_run_at` and is disabled atomically upon claim.
+    Once,
+    /// Fires repeatedly according to a validated 5-field UTC cron expression.
+    Cron,
+}
+
+impl ScheduleKind {
+    /// Returns the canonical database identifier (`once` or `cron`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Cron => "cron",
+        }
+    }
+
+    /// Parses a stored schedule kind string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "once" => Some(Self::Once),
+            "cron" => Some(Self::Cron),
+            _ => None,
+        }
+    }
+}
+
+/// Input payload for creating a new persisted reminder job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReminderSchedule {
-    /// Fires once at a specific Unix timestamp (seconds).
-    Once {
-        /// Target Unix timestamp in seconds.
-        fire_at_unix: i64,
-    },
-    /// Fires repeatedly according to a 5-field cron expression.
-    Cron {
-        /// Standard 5-field cron expression.
-        expression: String,
-    },
+pub struct NewScheduledJob {
+    /// Unique job identifier.
+    pub id: String,
+    /// Owning conversation scope key (locked to the calling conversation).
+    pub conversation_key: ConversationKey,
+    /// Authenticated principal identifier who created the reminder.
+    pub created_by: String,
+    /// One-shot vs 5-field cron schedule.
+    pub schedule_kind: ScheduleKind,
+    /// Validated 5-field UTC cron expression when `schedule_kind == ScheduleKind::Cron`.
+    pub cron_expr: Option<String>,
+    /// Next scheduled execution Unix timestamp (seconds).
+    pub next_run_at: i64,
+    /// Reminder message payload delivered when due.
+    pub payload_text: String,
+    /// Creation timestamp (Unix seconds).
+    pub now_unix: i64,
 }
 
 /// Persisted reminder job decoupled from the main conversation turn pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReminderJob {
+pub struct ScheduledJob {
     /// Unique job identifier.
     pub id: String,
     /// Target conversation where the reminder will be pushed via [`ChannelOutboundPort`].
     pub conversation_key: ConversationKey,
     /// Principal who created the reminder.
-    pub creator_id: String,
-    /// Reminder text payload.
-    pub prompt: String,
-    /// Schedule definition.
-    pub schedule: ReminderSchedule,
+    pub created_by: String,
+    /// One-shot vs recurring 5-field cron.
+    pub schedule_kind: ScheduleKind,
+    /// Validated 5-field cron expression (`None` for one-shot reminders).
+    pub cron_expr: Option<String>,
     /// Next scheduled execution Unix timestamp (seconds).
-    pub next_fire_unix: i64,
+    pub next_run_at: i64,
+    /// Reminder text payload.
+    pub payload_text: String,
+    /// Whether this job is currently active (`false` once cancelled or one-shot fired).
+    pub enabled: bool,
+    /// Unix timestamp of the most recent firing, if any.
+    pub last_run_at: Option<i64>,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Last modification timestamp (Unix seconds).
+    pub updated_at: i64,
 }
 
-/// Persistence port for the optional `reminder` feature (`scheduled_jobs`).
+/// Persistence port for the optional `reminders` feature (`scheduled_jobs`).
 pub trait ReminderStorePort: Send + Sync {
-    /// Persists a newly created reminder job.
-    fn create_job<'a>(&'a self, job: &'a ReminderJob) -> BoxFuture<'a, Result<(), SolenError>>;
-    /// Lists jobs due at or before `now_unix`.
-    fn list_due_jobs(&self, now_unix: i64) -> BoxFuture<'_, Result<Vec<ReminderJob>, SolenError>>;
-    /// Marks a one-shot job completed or advances a recurring job's next fire timestamp.
-    fn advance_or_complete<'a>(
+    /// Persists a newly created reminder job and returns the stored record.
+    fn create_job<'a>(
         &'a self,
+        job: &'a NewScheduledJob,
+    ) -> BoxFuture<'a, Result<ScheduledJob, SolenError>>;
+
+    /// Lists enabled reminder jobs scoped strictly to `conversation_key`.
+    fn list_jobs_for_conversation<'a>(
+        &'a self,
+        conversation_key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<Vec<ScheduledJob>, SolenError>>;
+
+    /// Disables a reminder job only when it belongs to `conversation_key`; returns `true` if cancelled.
+    fn cancel_job_for_conversation<'a>(
+        &'a self,
+        conversation_key: &'a ConversationKey,
         job_id: &'a str,
-        next_fire_unix: Option<i64>,
-    ) -> BoxFuture<'a, Result<(), SolenError>>;
-    /// Deletes a reminder job by ID.
-    fn delete_job<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<(), SolenError>>;
+        now_unix: i64,
+    ) -> BoxFuture<'a, Result<bool, SolenError>>;
+
+    /// Atomically claims up to `limit` due jobs (`enabled = 1 AND next_run_at <= now_unix`),
+    /// disabling one-shot jobs or advancing recurring cron jobs in a single transaction to prevent
+    /// duplicate delivery across concurrent ticks or restarts.
+    fn claim_due_jobs(
+        &self,
+        now_unix: i64,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<ScheduledJob>, SolenError>>;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SecretValue, ToolName, ToolNameError};
+    use super::{
+        MAX_TOOL_OUTPUT_BYTES, SecretValue, ToolName, ToolNameError, ToolOutput,
+        truncate_utf8_bytes,
+    };
+
+    #[test]
+    fn truncate_utf8_bytes_preserves_multibyte_boundaries_and_cap() {
+        let short = "hello 世界";
+        let (unchanged, truncated) = truncate_utf8_bytes(short, 64);
+        assert_eq!(unchanged, short);
+        assert!(!truncated);
+
+        // Multi-byte CJK + emoji payload exceeding 24 KiB must truncate cleanly on UTF-8 boundary.
+        let large = "你好🚀".repeat(5_000);
+        assert!(large.len() > MAX_TOOL_OUTPUT_BYTES);
+        let out = ToolOutput::ok_bounded(&large, MAX_TOOL_OUTPUT_BYTES);
+        assert!(out.truncated);
+        assert!(!out.is_error);
+        assert!(out.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(out.content.ends_with("\n[truncated]"));
+        assert!(std::str::from_utf8(out.content.as_bytes()).is_ok());
+
+        // Very small cap below marker length still respects exact byte bound.
+        let (tiny, tiny_trunc) = truncate_utf8_bytes("你好世界", 5);
+        assert!(tiny_trunc);
+        assert!(tiny.len() <= 5);
+        assert_eq!(tiny, "你");
+    }
 
     #[test]
     fn secret_value_redacts_debug_output() {

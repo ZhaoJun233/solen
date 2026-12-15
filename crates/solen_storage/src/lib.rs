@@ -485,7 +485,7 @@ format = "text"
                 reopened,
                 Err(StorageError::SchemaVersionTooNew {
                     found: 99,
-                    supported: 1
+                    supported: crate::CURRENT_SCHEMA_VERSION
                 })
             ),
             "expected SchemaVersionTooNew, got: {reopened:?}"
@@ -951,5 +951,140 @@ format = "text"
             assert_eq!(mmap_size, 33_554_432);
         }
         storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[cfg(feature = "reminders")]
+    async fn seed_reminder_test_jobs(
+        storage: &SolenStorage,
+        conv_a: &ConversationKey,
+        conv_b: &ConversationKey,
+    ) {
+        use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind};
+
+        let jobs = [
+            NewScheduledJob {
+                id: "job-once-1".to_owned(),
+                conversation_key: conv_a.clone(),
+                created_by: "owner".to_owned(),
+                schedule_kind: ScheduleKind::Once,
+                cron_expr: None,
+                next_run_at: 1_000,
+                payload_text: "Take break".to_owned(),
+                now_unix: 900,
+            },
+            NewScheduledJob {
+                id: "job-cron-1".to_owned(),
+                conversation_key: conv_a.clone(),
+                created_by: "owner".to_owned(),
+                schedule_kind: ScheduleKind::Cron,
+                cron_expr: Some("*/15 * * * *".to_owned()),
+                next_run_at: 900,
+                payload_text: "Check status".to_owned(),
+                now_unix: 800,
+            },
+            NewScheduledJob {
+                id: "job-b-1".to_owned(),
+                conversation_key: conv_b.clone(),
+                created_by: "owner".to_owned(),
+                schedule_kind: ScheduleKind::Once,
+                cron_expr: None,
+                next_run_at: 2_000,
+                payload_text: "Other conversation reminder".to_owned(),
+                now_unix: 900,
+            },
+        ];
+        for job in &jobs {
+            storage.create_job(job).await.expect("create job");
+        }
+    }
+
+    #[cfg(feature = "reminders")]
+    #[tokio::test]
+    async fn scheduled_jobs_persist_across_restart_isolate_conversations_and_claim_atomically() {
+        use solen_core::ports::ReminderStorePort;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let opts = StorageOpenOptions {
+            master_key: MasterKeySource::Explicit(test_master_key()),
+            ..StorageOpenOptions::default()
+        };
+        let storage = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts.clone())
+            .await
+            .expect("open storage");
+
+        let conv_a = ConversationKey::parse("local:rem-a").expect("conv a");
+        let conv_b = ConversationKey::parse("local:rem-b").expect("conv b");
+        seed_reminder_test_jobs(&storage, &conv_a, &conv_b).await;
+
+        storage
+            .checkpoint_and_close()
+            .await
+            .expect("close before restart");
+        let reopened = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts)
+            .await
+            .expect("reopen storage");
+
+        assert_eq!(
+            reopened
+                .list_jobs_for_conversation(&conv_a)
+                .await
+                .expect("list conv_a")
+                .len(),
+            2
+        );
+        assert!(
+            !reopened
+                .cancel_job_for_conversation(&conv_a, "job-b-1", 950)
+                .await
+                .expect("cross-conv cancel")
+        );
+        assert!(
+            reopened
+                .cancel_job_for_conversation(&conv_b, "job-b-1", 950)
+                .await
+                .expect("owner conv cancel")
+        );
+        assert!(
+            reopened
+                .list_jobs_for_conversation(&conv_b)
+                .await
+                .expect("list conv_b")
+                .is_empty()
+        );
+
+        assert_eq!(
+            reopened
+                .claim_due_jobs(1_000, 10)
+                .await
+                .expect("claim due")
+                .len(),
+            2
+        );
+        assert!(
+            reopened
+                .claim_due_jobs(1_000, 10)
+                .await
+                .expect("no double fire")
+                .is_empty()
+        );
+
+        let remaining_a = reopened
+            .list_jobs_for_conversation(&conv_a)
+            .await
+            .expect("remaining conv_a");
+        assert_eq!(remaining_a.len(), 1);
+        assert_eq!(
+            remaining_a.first().map(|j| (j.id.as_str(), j.next_run_at)),
+            Some(("job-cron-1", 1_800))
+        );
+        let second_cron = reopened
+            .claim_due_jobs(1_800, 10)
+            .await
+            .expect("second cron");
+        assert_eq!(second_cron.first().map(|j| j.next_run_at), Some(2_700));
+        reopened.checkpoint_and_close().await.expect("final close");
     }
 }
