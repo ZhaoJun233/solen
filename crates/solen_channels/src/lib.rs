@@ -21,6 +21,8 @@ pub mod chunking;
 pub mod endpoint_policy;
 pub mod feishu;
 pub use feishu::{FeishuChannel, FeishuDeps};
+pub mod qq_official;
+pub use qq_official::{QqOfficialChannel, QqOfficialDeps};
 mod token_cache;
 
 use aster_forge_utils::time::TimeSource;
