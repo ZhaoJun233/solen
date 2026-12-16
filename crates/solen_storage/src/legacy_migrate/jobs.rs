@@ -8,14 +8,6 @@ use std::collections::BTreeSet;
 const KEY: &str = "scheduler:jobs:v1";
 
 fn destination(job: &Json, plan: &mut Plan) -> Option<super::LegacyScope> {
-    let mut names = BTreeSet::new();
-    if job
-        .as_object()?
-        .keys()
-        .any(|k| !names.insert(k.to_ascii_lowercase()))
-    {
-        return None;
-    }
     let mut scope = plan.scope(field(job, "scopeKey").as_str()?)?;
     if scope.key.is_official() {
         return None;
@@ -28,6 +20,11 @@ fn destination(job: &Json, plan: &mut Plan) -> Option<super::LegacyScope> {
         let other = plan.scope(v.as_str()?)?;
         if other.channel != scope.channel
             || scope
+                .instance
+                .as_ref()
+                .zip(other.instance.as_ref())
+                .is_some_and(|(a, b)| a != b)
+            || scope
                 .account
                 .as_ref()
                 .zip(other.account.as_ref())
@@ -38,28 +35,15 @@ fn destination(job: &Json, plan: &mut Plan) -> Option<super::LegacyScope> {
         if name == "deliveryTargetKey" {
             return Some(other);
         }
+        if scope.instance.is_none() {
+            scope.instance = other.instance;
+        }
         if scope.account.is_none() {
             scope.account = other.account;
         }
     }
     Some(scope)
 }
-fn shanghai_utc(expr: &CronExpr) -> Option<CronExpr> {
-    let mut parts = expr.as_str().split_ascii_whitespace();
-    let minute = parts.next()?;
-    let hour = parts.next()?;
-    let date = parts.collect::<Vec<_>>().join(" ");
-    if hour == "*" && date == "* * *" {
-        return Some(expr.clone());
-    }
-    let hour = hour.parse::<u8>().ok()?;
-    if hour < 8 && date != "* * *" {
-        return None;
-    }
-    let utc = hour.checked_add(16)?.rem_euclid(24);
-    CronExpr::parse(&format!("{minute} {utc} {date}")).ok()
-}
-
 pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
     if !meta.contains_key(KEY) {
         return Ok(());
@@ -106,8 +90,11 @@ pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
                     // Legacy default is Shanghai. Convert only schedules whose entire
                     // recurrence can be represented by a single UTC expression.
                     "" | "asia/shanghai" => {
-                        plan.count("cron_timezone_converted_notice");
-                        shanghai_utc(&expr)
+                        let utc = expr.to_utc_from_east_hours(8);
+                        if utc.is_some() {
+                            plan.count("cron_timezone_converted_notice");
+                        }
+                        utc
                     }
                     _ => None,
                 };
@@ -126,8 +113,7 @@ pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
         };
         let id = string(job, "jobId");
         let creator = string(job, "creatorUserId");
-        let payload: Json =
-            serde_json::from_str(string(job, "payloadJson")).map_err(|_err| json_error(KEY))?;
+        let payload = super::schema::checked_json(string(job, "payloadJson"), KEY)?;
         let body = string(&payload, "text");
         if id.trim().is_empty()
             || id.len() > 128

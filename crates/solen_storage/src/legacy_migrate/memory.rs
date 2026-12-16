@@ -6,20 +6,19 @@ use super::{
 use std::collections::BTreeSet;
 const KEY: &str = "unified_memory_snapshot";
 
-struct Identity {
-    scope: LegacyScope,
-    instance: Option<String>,
-}
 fn agree(current: &mut Option<String>, value: Option<&str>) -> Option<()> {
     if let Some(value) = value {
-        if value.contains(char::is_control) || current.as_ref().is_some_and(|s| s != value) {
+        if value.trim().is_empty()
+            || value.contains(char::is_control)
+            || current.as_ref().is_some_and(|s| s != value)
+        {
             return None;
         }
         *current = Some(value.to_owned());
     }
     Some(())
 }
-fn scope(value: &Json, person: &Json, plan: &mut Plan) -> Option<Identity> {
+pub(super) fn scope(value: &Json, person: &Json, plan: &mut Plan) -> Option<LegacyScope> {
     let conv = field(value, "conversation");
     let driver = field(value, "driver");
     if !driver.is_null() && !driver.is_object() {
@@ -52,16 +51,10 @@ fn scope(value: &Json, person: &Json, plan: &mut Plan) -> Option<Identity> {
         return None;
     };
     // A shorthand is corroborating evidence, never an override of structured identity.
-    let mut instance = None;
     for obj in [value, conv, driver, person] {
         if let Some(fields) = obj.as_object() {
-            let mut names = BTreeSet::new();
             for (name, v) in fields {
-                let lower = name.to_ascii_lowercase();
-                if !names.insert(lower.clone()) {
-                    return None;
-                }
-                match lower.as_str() {
+                match name.to_ascii_lowercase().as_str() {
                     "platformid"
                         if LegacyScope::structured(v.as_str()?, "group", "check", "")?.channel
                             != result.channel =>
@@ -69,23 +62,21 @@ fn scope(value: &Json, person: &Json, plan: &mut Plan) -> Option<Identity> {
                         return None;
                     }
                     "accountscope" | "accountid" => agree(&mut result.account, Some(v.as_str()?))?,
-                    "instanceid" => agree(&mut instance, Some(v.as_str()?))?,
+                    "instanceid" => agree(&mut result.instance, Some(v.as_str()?))?,
                     "conversationkey" => {
                         let other = plan.scope(v.as_str()?)?;
                         if other.key != result.key {
                             return None;
                         }
                         agree(&mut result.account, other.account.as_deref())?;
+                        agree(&mut result.instance, other.instance.as_deref())?;
                     }
                     _ => (),
                 }
             }
         }
     }
-    Some(Identity {
-        scope: result,
-        instance,
-    })
+    Some(result)
 }
 fn subject(value: &Json) -> Option<String> {
     let person = field(value, "subject");
@@ -119,29 +110,24 @@ fn fact(
         ],
     );
 }
-fn eligible_targets(
-    row: &Json,
-    src: &LegacyScope,
-    instance: Option<&String>,
-    plan: &mut Plan,
-) -> BTreeSet<String> {
+fn eligible_targets(row: &Json, src: &LegacyScope, plan: &mut Plan) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     if field(row, "allowSourceLocal").as_bool() == Some(true) {
         targets.insert(src.key.as_str().to_owned());
     }
     for candidate in field(row, "sharedTargets").as_array().into_iter().flatten() {
-        if let Some(Identity {
-            scope: target,
-            instance: other,
-        }) = scope(candidate, &Json::Null, plan)
-        {
+        if let Some(target) = scope(candidate, &Json::Null, plan) {
             if src.channel != target.channel
                 || src
                     .account
                     .as_ref()
                     .zip(target.account.as_ref())
                     .is_some_and(|(a, b)| a != b)
-                || instance.zip(other.as_ref()).is_some_and(|(a, b)| a != b)
+                || src
+                    .instance
+                    .as_ref()
+                    .zip(target.instance.as_ref())
+                    .is_some_and(|(a, b)| a != b)
             {
                 plan.count("cross_domain_memory_skipped");
                 continue;
@@ -190,9 +176,7 @@ fn unified(meta: &Meta, plan: &mut Plan) -> Result<()> {
             continue;
         }
         // Never ignore a suppression whose source cannot be reconstructed.
-        let src = scope(blocked, field(row, "subject"), plan)
-            .ok_or_else(|| json_error(KEY))?
-            .scope;
+        let src = scope(blocked, field(row, "subject"), plan).ok_or_else(|| json_error(KEY))?;
         denied.insert((person, src.key.as_str().to_owned()));
     }
     for row in entries {
@@ -203,11 +187,7 @@ fn unified(meta: &Meta, plan: &mut Plan) -> Result<()> {
             plan.skip("memory_facts", "unconfirmed_memory_skipped");
             continue;
         }
-        let Some(Identity {
-            scope: src,
-            instance,
-        }) = scope(field(row, "source"), field(row, "subject"), plan)
-        else {
+        let Some(src) = scope(field(row, "source"), field(row, "subject"), plan) else {
             plan.skip("memory_facts", "invalid_memory_source");
             continue;
         };
@@ -229,7 +209,7 @@ fn unified(meta: &Meta, plan: &mut Plan) -> Result<()> {
                 continue;
             }
         };
-        let targets = eligible_targets(row, &src, instance.as_ref(), plan);
+        let targets = eligible_targets(row, &src, plan);
         if targets.is_empty() {
             plan.skip("memory_facts", "no_eligible_memory_target");
         }

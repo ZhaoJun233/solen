@@ -37,15 +37,25 @@ fn review(item: &Json, plan: &mut Plan) {
 pub(super) fn convert(
     meta: &Meta,
     plan: &mut Plan,
-    exists: impl Fn(&str) -> bool,
+    exists: impl Fn(&super::LegacyScope) -> bool,
 ) -> Result<BTreeMap<String, String>> {
     let mut results = BTreeMap::new();
     for item in entries(meta, KEY, "entries")? {
-        let raw = string(field(item, "key"), "conversationKey");
-        let Some(scope) = plan.scope(raw).filter(|s| exists(s.key.as_str())) else {
-            plan.count("orphan_conversation_profile_skipped");
+        let key = field(item, "key");
+        let raw = string(key, "conversationKey");
+        let driver = field(key, "driver");
+        if raw.is_empty() || (!driver.is_null() && string(driver, "platformId").is_empty()) {
+            plan.count("invalid_conversation_profile_identity");
+            continue;
+        }
+        let Some(scope) = super::memory::scope(key, item, plan) else {
+            plan.count("invalid_conversation_profile_identity");
             continue;
         };
+        if !exists(&scope) {
+            plan.count("orphan_conversation_profile_skipped");
+            continue;
+        }
         review(item, plan);
         let obj = field(item, "pacing");
         if obj.is_null() {

@@ -15,23 +15,34 @@ BASH = (Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
 PREP = "prepare-solen-host.sh"
 CUT = "cutover-from-botagent.sh"
 BACK = "rollback-to-botagent.sh"
+OLD = f"{3:064d}"
+NEW = f"{1:064d}"
 
 DOCKER = r"""echo "$*" >> calls
 case $1 in
     image) exit 0 ;;
-    ps) if [[ -e active && ( $* != *label=* || ! -e drift ) ]]; then printf "%064d\n" 1; fi ;;
+    ps)
+        if [[ -e created || -e active ]]; then
+            if [[ $* == *name=* && -e renamed || $* == *label=* && -e drift ]]; then exit 0; fi
+            if [[ -e swapped ]]; then printf "%064d\n" 5; else printf "%064d\n" 1; fi
+            if [[ $* == *label=* && -e duplicate ]]; then printf "%064d\n" 6; fi
+        fi ;;
     inspect)
         image=sha256:$(printf "%064d" 2)
         status=running
         if [[ -e stopped ]]; then status=exited; fi
+        if [[ $6 == "$(printf "%064d" 1)" ]]; then
+            status=created
+            if [[ -e active ]]; then status=running; elif [[ -e exited ]]; then status=exited; fi
+        fi
         case $5 in
             "{{.Id}}") if [[ -e replaced ]]; then printf "%064d\n" 4; else printf "%064d\n" 3; fi ;;
             "{{.Image}}") echo "$image" ;;
-            "{{.State.Status}}") echo exited ;;
+            "{{.State.Status}}") echo "$status" ;;
             *Image*) echo "/legacy $image $status" ;;
             *) echo /legacy running ;;
         esac ;;
-    run)
+    run|create)
         if [[ $2 == --rm ]]; then
             [[ $* == *:/legacy:ro* && $* == *--apply* ]] || exit 3
             [[ ! -e fail-migration ]] || exit 4
@@ -41,19 +52,23 @@ case $1 in
             printf "[channels.onebot_v11]\nenabled = true\n" > "$release/config.toml"
         else
             [[ $* == *:/data* && $* == *:/etc/solen/config.toml:ro* ]] || exit 5
-            touch active
+            if [[ $1 == create ]]; then touch created; else touch active; fi
             printf "%064d\n" 1
         fi ;;
     exec) if [[ -e timeout && $* == *readyz* ]]; then exit 1; fi ;;
     top) echo "${RSS:-8200} solend" ;;
     stop)
-        if [[ $2 == legacy ]]; then
+        if [[ $2 == "$(printf "%064d" 3)" ]]; then
             touch stopped
             if [[ -e stop-error ]]; then exit 2; fi
         else
             rm -f active
+            touch exited
         fi ;;
-    start) rm -f stopped ;;
+    start)
+        if [[ $2 == "$(printf "%064d" 3)" ]]; then rm -f stopped
+        elif [[ $2 == "$(printf "%064d" 1)" && -e created ]]; then touch active
+        else exit 7; fi ;;
     rm) exit 0 ;;
     *) exit 6 ;;
 esac
@@ -165,13 +180,13 @@ class Deployment(unittest.TestCase):
     def test_cut_and_restore(self):
         self.invoke(PREP)
         self.cut()
-        self.assertIn("stop legacy", self.calls)
+        self.assertIn(f"stop {OLD}", self.calls)
         self.assertIn("--probe status", self.calls)
         original = self.state.read_bytes()
         self.cut(ok=False)
         self.assertEqual(original, self.state.read_bytes())
         self.invoke(BACK)
-        self.assertIn("start legacy", self.calls)
+        self.assertIn(f"start {OLD}", self.calls)
         self.assertIn("/healthz", self.calls)
         self.assertEqual(self.db.read_bytes(), b"synthetic")
         self.assertTrue(list(self.root.glob("work/staging/solen-data-*/data")))
@@ -181,25 +196,25 @@ class Deployment(unittest.TestCase):
         Path(str(self.db) + "-wal").write_bytes(b"uncommitted")
         self.cut(ok=False)
         self.assertNotIn("migrate-from-botagent", self.calls)
-        self.assertIn("start legacy", self.calls)
+        self.assertIn(f"start {OLD}", self.calls)
 
     def test_timeout(self):
         self.invoke(PREP)
         (self.root / "timeout").touch()
         self.cut(ok=False)
         self.assertIn("--probe readyz", self.calls)
-        self.assertIn("start legacy", self.calls)
+        self.assertIn(f"start {OLD}", self.calls)
 
     def test_migration_failure(self):
         self.invoke(PREP)
         (self.root / "fail-migration").touch()
         self.cut(ok=False)
-        self.assertIn("start legacy", self.calls)
+        self.assertIn(f"start {OLD}", self.calls)
 
     def test_rss_limit(self):
         self.invoke(PREP)
         self.cut(ok=False, RSS="51200")
-        self.assertIn("start legacy", self.calls)
+        self.assertIn(f"start {OLD}", self.calls)
 
     def test_publish_failure(self):
         self.invoke(PREP)
@@ -208,7 +223,7 @@ class Deployment(unittest.TestCase):
             """)
         self.cut(ok=False)
         self.assertIn("failed-publish", self.calls)
-        self.assertEqual(self.calls.count("start legacy"), 1)
+        self.assertEqual(self.calls.count(f"start {OLD}"), 1)
         self.assertIn("/healthz", self.calls)
         self.assertFalse(self.state.exists())
         self.assertTrue(Path(str(self.state) + ".pending").is_file())
@@ -217,29 +232,83 @@ class Deployment(unittest.TestCase):
         self.invoke(PREP)
         (self.root / "stop-error").touch()
         self.cut(ok=False)
-        self.assertEqual(self.calls.count("start legacy"), 1)
+        self.assertEqual(self.calls.count(f"start {OLD}"), 1)
         self.assertNotIn("migrate-from-botagent", self.calls)
 
     def test_release_identity_drift(self):
         self.invoke(PREP)
         self.cut()
         (self.root / "drift").touch()
+        before = self.calls
         self.invoke(BACK, ok=False)
-        self.assertNotIn("start legacy", self.calls)
-        self.assertNotIn("stop " + "0" * 63, self.calls)
+        recovery = self.calls.removeprefix(before).splitlines()
+        self.assertFalse(any(cmd.startswith(("start ", "stop ")) for cmd in recovery))
+        self.assertTrue((self.root / "active").exists())
+        self.assertTrue((self.root / "stopped").exists())
+
+    def test_renamed_destination_blocks_rollback(self):
+        self.invoke(PREP)
+        self.cut()
+        self.assertIn(f"SOLEN_CONTAINER_ID={NEW}\n", self.state.read_text(encoding="utf-8"))
+        for flag in ("renamed", "swapped", "duplicate"):
+            with self.subTest(flag=flag):
+                marker = self.root / flag
+                marker.touch()
+                self.invoke(BACK, ok=False)
+                self.assertNotIn(f"start {OLD}", self.calls)
+                self.assertNotIn(f"stop {NEW}", self.calls)
+                self.assertTrue((self.root / "stopped").exists())
+                self.assertTrue((self.root / "active").exists())
+                marker.unlink()
+        (self.root / "active").unlink()
+        (self.root / "created").unlink()
+        self.invoke(BACK, ok=False)
+        self.assertNotIn(f"start {OLD}", self.calls)
+
+    def test_migration_restarts_legacy(self):
+        self.check_migration_drift("rm -f stopped")
+
+    def test_migration_replaces_legacy(self):
+        self.check_migration_drift("rm -f stopped; touch replaced")
+
+    def check_migration_drift(self, action):
+        self.invoke(PREP)
+        self.shim("docker", DOCKER.replace("release=work/", action + "\n            release=work/"))
+        self.cut(ok=False)
+        self.assertIn("migrate-from-botagent", self.calls)
+        self.assertFalse(self.state.exists())
+        self.assertNotIn(f"start {NEW}", self.calls)
+        self.assertFalse((self.root / "active").exists())
+        self.assertFalse((self.root / "stopped").exists())
+
+    def test_drift_during_publication_prevents_start(self):
+        self.invoke(PREP)
+        self.shim("mv", r'if [[ $2 == *.pending ]]; then rm -f stopped; fi' + '\nexec /usr/bin/mv "$@"')
+        self.cut(ok=False)
+        self.assertTrue(self.state.exists())
+        self.assertNotIn(f"start {NEW}", self.calls)
+        self.assertFalse((self.root / "active").exists())
+
+    def test_drift_during_probes_stops_new_writer(self):
+        self.invoke(PREP)
+        self.shim("docker", DOCKER.replace("top) echo", "top) rm -f stopped; echo"))
+        self.cut(ok=False)
+        self.assertIn(f"stop {NEW}", self.calls)
+        self.assertNotIn(f"start {OLD}", self.calls)
+        self.assertFalse((self.root / "active").exists())
 
     def test_legacy_replaced(self):
         self.invoke(PREP)
         self.cut()
         (self.root / "replaced").touch()
         self.invoke(BACK, ok=False)
-        self.assertNotIn("start legacy", self.calls)
+        self.assertNotIn(f"start {OLD}", self.calls)
 
     def test_frozen_tamper_during_migration(self):
         self.invoke(PREP)
         self.shim("docker", DOCKER.replace("release=work/", "echo changed >> data/botagent.db\n            release=work/"))
         self.cut(ok=False)
-        self.assertNotIn("start legacy", self.calls)
+        self.assertNotIn(f"start {OLD}", self.calls)
         self.assertIn("migrate-from-botagent", self.calls)
 
     def test_changed_database(self):
@@ -247,7 +316,7 @@ class Deployment(unittest.TestCase):
         self.cut()
         self.db.write_bytes(b"changed")
         self.invoke(BACK, ok=False)
-        self.assertNotIn("start legacy", self.calls)
+        self.assertNotIn(f"start {OLD}", self.calls)
 
     def test_state_validation(self):
         self.invoke(PREP)

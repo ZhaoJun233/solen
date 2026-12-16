@@ -12,6 +12,8 @@ pub struct LegacyScope {
     pub threaded: bool,
     /// Original account boundary, checked before projecting a versioned key.
     pub account: Option<String>,
+    /// Original driver instance when supplied by a versioned key.
+    pub instance: Option<String>,
 }
 
 impl LegacyScope {
@@ -51,6 +53,7 @@ impl LegacyScope {
             channel,
             threaded: !thread.is_empty(),
             account: None,
+            instance: None,
         })
     }
 }
@@ -79,6 +82,13 @@ pub fn normalize_legacy_scope(raw: &str) -> Option<LegacyScope> {
             parts.get("thread").map_or("", String::as_str),
         )?;
         scope.account = parts.remove("account");
+        scope.instance = parts.remove("instance");
+        if let Some(id) = parts.remove("instanceid") {
+            if scope.instance.as_ref().is_some_and(|v| v != &id) {
+                return None;
+            }
+            scope.instance = Some(id);
+        }
         return Some(scope);
     }
     let (head, rest) = raw.split_once(':')?;

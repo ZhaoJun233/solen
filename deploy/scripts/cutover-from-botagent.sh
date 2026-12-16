@@ -67,7 +67,7 @@ cleanup() {
     elif [[ $phase == stopping ]]; then
         # The stop or either state rename can fail after taking effect. Use the
         # locked in-memory record, never depend on another rename for recovery.
-        restore_legacy "$app" "$old_id" "$old_image" "$db" "$frozen" "$health" "$release"
+        restore_legacy "$app" "$old_id" "$old_image" "$db" "$frozen" "$health" "$release" "$cid"
     fi
     exit "$rc"
 }
@@ -80,8 +80,9 @@ if [[ $stage == cutover ]]; then
     [[ $old_image =~ ^sha256:[a-f0-9]{64}$ && $(docker inspect --type container -f "{{.Name}} {{.State.Status}}" "$app") == "/$app running" ]] || fail "Expected running legacy container"
     frozen=
     phase=stopping
-    docker stop "$app" >/dev/null
-    [[ $(docker inspect --type container -f "{{.State.Status}}" "$app") == exited ]] || fail "Legacy writer not stopped"
+    require_legacy "$app" "$old_id" "$old_image" running
+    docker stop "$old_id" >/dev/null
+    require_legacy "$app" "$old_id" "$old_image" exited
 fi
 quiet_db "$db"
 frozen=$(hash_db "$db")
@@ -94,16 +95,15 @@ if [[ $stage == cutover ]]; then
     chmod 600 "$tmp"
     mv -nT "$tmp" "$pending"
     [[ ! -e $tmp ]] || fail "State already exists"
-    [[ $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy container replaced"
+    require_legacy "$app" "$old_id" "$old_image" exited
 fi
 docker run --rm "${base[@]}" --network none --tmpfs /tmp:noexec,nosuid "${mounts[@]}" \
     --entrypoint /usr/local/bin/solen "$image" migrate-from-botagent "${args[@]}" >/dev/null
 quiet_db "$db"
 [[ $(hash_db "$db") == "$frozen" ]] || fail "Source changed"
 if [[ $stage == cutover ]]; then
-    mv -nT "$pending" "$state"
-    [[ ! -e $pending ]] || fail "State already exists"
-    phase=published
+    require_legacy "$app" "$old_id" "$old_image" exited
+    require_destination "$release" ""
 fi
 config=$out/config.toml
 [[ -d $out/data && ! -L $out/data && -f $config && ! -L $config && ! -L $out ]] || fail "Invalid release"
@@ -118,9 +118,26 @@ else
     awk '/^\[/ {channel=($0=="[channels.onebot_v11]")} channel && /^enabled = true$/ {found=1} END {exit !found}' "$config" || fail "OneBot must be enabled by migration"
     options+=(--restart unless-stopped -p "127.0.0.1:$listen:$listen" -e ONEBOT_ACCESS_TOKEN -e BOTAGENT_API_KEY -e OPENAI_API_KEY)
 fi
-cid=$(docker run -d "${base[@]}" --memory 128m --tmpfs /tmp:size=16m,noexec,nosuid --name "$name" \
+launch=(run -d)
+if [[ $stage == cutover ]]; then launch=(create); fi
+cid=$(docker "${launch[@]}" "${base[@]}" --memory 128m --tmpfs /tmp:size=16m,noexec,nosuid --name "$name" \
     --label "solen.release=$release" --network "$network" -e SOLEN_CONTROL_TOKEN -e "SOLEN_PORT=$listen" \
     -v "$out/data:/data" -v "$config:/etc/solen/config.toml:ro" "${options[@]}" "$image")
+[[ $cid =~ ^[a-f0-9]{64}$ ]] || fail "Invalid destination ID"
+if [[ $stage == cutover ]]; then
+    [[ $cid != "$old_id" ]] || fail "Destination ID collision"
+    require_destination "$release" "$cid"
+    require_legacy "$app" "$old_id" "$old_image" exited
+    # A created container cannot serve before its immutable ID is published.
+    printf '%s\n' "SOLEN_CONTAINER_ID=$cid" >>"$pending"
+    mv -nT "$pending" "$state"
+    [[ ! -e $pending ]] || fail "State already exists"
+    phase=published
+    require_frozen "$db" "$frozen"
+    require_destination "$release" "$cid"
+    require_legacy "$app" "$old_id" "$old_image" exited
+    docker start "$cid" >/dev/null
+fi
 deadline=$((SECONDS+grace))
 for probe in healthz readyz status; do
     until docker exec "$cid" /usr/local/bin/solen status --probe "$probe" --timeout-ms 1000 >/dev/null 2>&1; do
@@ -130,5 +147,11 @@ for probe in healthz readyz status; do
 done
 rss=$(docker top "$cid" -eo rss,comm | awk '$2=="solend" {print $1}')
 [[ $rss =~ ^[1-9][0-9]*$ ]] && (( rss < 51200 )) || fail "RSS missing or excessive"
+if [[ $stage == cutover ]]; then
+    require_frozen "$db" "$frozen"
+    require_destination "$release" "$cid"
+    [[ $(docker inspect --type container -f "{{.State.Status}}" "$cid") == running ]] || fail "Destination no longer running"
+    require_legacy "$app" "$old_id" "$old_image" exited
+fi
 phase=done
 echo "$release healthy: $rss KiB RSS"

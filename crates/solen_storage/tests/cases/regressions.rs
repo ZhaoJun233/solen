@@ -13,7 +13,16 @@ async fn filtered_history_cannot_return_through_scoped_cache() {
     .await
     .expect("open synthetic source");
     sea_orm::sqlx::raw_sql(
-        "INSERT INTO own_messages_scoped VALUES ('dm:10001','3','removed',6),
+        "INSERT INTO messages VALUES
+         ('dm:10001',71,'peer','removed',1,NULL,NULL,71,1,NULL,0),
+         ('private:10001',71,'peer','removed',1,NULL,NULL,71,0,NULL,0),
+         ('dm:10001',72,'self','archive',2,NULL,NULL,72,0,NULL,1),
+         ('private:10001',72,'self','archive',2,NULL,NULL,72,0,NULL,0),
+         ('private:10001',73,'peer','removed',3,NULL,NULL,73,1,NULL,0),
+         ('dm:10001',73,'self','collision',4,NULL,NULL,73,0,NULL,0),
+         ('official:dm:10001',71,'peer','control',1,NULL,NULL,71,0,NULL,0);
+         INSERT INTO own_messages_scoped VALUES ('dm:10001','3','removed',6),
+         ('private:10001',' +071 ','removed',1),('dm:10001','072','archive',2),
          ('private:10001','4','archive',6),('group:10001','3','unrelated',6);",
     )
     .execute(&mut db)
@@ -22,8 +31,8 @@ async fn filtered_history_cannot_return_through_scoped_cache() {
     db.close().await.expect("close");
     spec.mode = MigrationMode::Apply;
     for (policy, blocked, archived) in [
-        (ArchivedPolicy::ExcludeArchived, 2, 0),
-        (ArchivedPolicy::IncludeArchived, 1, 1),
+        (ArchivedPolicy::ExcludeArchived, 4, 0),
+        (ArchivedPolicy::IncludeArchived, 2, 1),
     ] {
         spec.output_dir = root.path().join(format!("out-{blocked}"));
         let report = migrate_from_botagent(
@@ -39,6 +48,13 @@ async fn filtered_history_cannot_return_through_scoped_cache() {
         assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='dm:10001' AND platform_msg_id IN ('3','4')").await, archived);
         assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='dm:10001' AND platform_msg_id='4' AND is_self=1").await, archived);
         assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='group:10001' AND platform_msg_id='3'").await, 1);
+        assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='dm:10001' AND platform_msg_id IN ('71','72','73','072',' +071 ')").await,archived);
+        assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='dm:10001' AND platform_msg_id='72' AND is_self=1").await,archived);
+        assert_eq!(scalar(&store,"SELECT COUNT(*) FROM messages WHERE conversation_key='official:dm:10001' AND platform_msg_id='71' AND is_self=0").await,1);
+        assert_eq!(
+            report.counters.get("blocked_alias_messages"),
+            Some(&(if archived == 0 { 3 } else { 2 }))
+        );
         assert_eq!(
             report.counters.get("blocked_scoped_own_messages"),
             Some(&blocked)
@@ -111,6 +127,9 @@ async fn timezone_is_preserved_for_repeat_runs_or_disabled() {
       {"Enabled":true,"JobId":"default","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 9 * * *","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
       {"Enabled":true,"JobId":"utc","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 9 * * *","TimezoneIana":"UTC","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
       {"Enabled":true,"JobId":"dst","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 9 * * *","TimezoneIana":"Europe/London","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
+      {"Enabled":true,"JobId":"monday","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"30 1 * * 1","TimezoneIana":"Asia/Shanghai","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
+      {"Enabled":true,"JobId":"sunday","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 0 * * 7","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
+      {"Enabled":true,"JobId":"mixed","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 2,9 * * 1","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"},
       {"Enabled":true,"JobId":"boundary","CreatorUserId":"10001","Kind":"cron_text","CronExpr":"0 1 1 * *","TimezoneIana":"Asia/Shanghai","ScopeKey":"dm:10001","PayloadJson":"{\"text\":\"sample\"}"}
     ]}');"#).await;
     spec.mode = MigrationMode::Apply;
@@ -126,9 +145,22 @@ async fn timezone_is_preserved_for_repeat_runs_or_disabled() {
         .await,
         2
     );
+    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM scheduled_jobs WHERE enabled=1 AND id='monday' AND cron_expr='30 17 * * 0' AND strftime('%w %H:%M',next_run_at,'unixepoch')='0 17:30'").await,1);
+    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM scheduled_jobs WHERE enabled=1 AND id='sunday' AND cron_expr='0 16 * * 6'").await,1);
+    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM scheduled_jobs WHERE enabled=0 AND id='mixed' AND cron_expr='0 2,9 * * 1'").await,1);
     assert_eq!(
         report.counters.get("cron_timezone_review_disabled"),
-        Some(&2)
+        Some(&3)
+    );
+    assert_eq!(
+        report.counters.get("cron_timezone_converted_notice"),
+        Some(&4)
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.code == "cron_timezone_review_disabled" && w.detail == 3)
     );
     store.checkpoint_and_close().await.expect("close");
 }
@@ -213,4 +245,130 @@ async fn corrupt_library_opens_leave_no_snapshot_after_exit() {
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed")
     );
     assert_eq!(dir.path().read_dir().expect("temp").count(), 0);
+}
+
+#[tokio::test]
+async fn ambiguous_memory_entries_and_suppressions_reject_publication() {
+    for (bucket, fields) in [
+        (
+            "Entries",
+            r#""Source":"dm:10001","source":"official:dm:10001","Subject":"10001""#,
+        ),
+        (
+            "Entries",
+            r#""Source":"official:dm:10001","Source":"dm:10001","Subject":"10001""#,
+        ),
+        (
+            "Entries",
+            r#""Source":"dm:10001","Subject":{"PlatformId":"qq.private","NativeUserId":"10001"},"subject":{"PlatformId":"qq.official","NativeUserId":"10001"}"#,
+        ),
+        (
+            "Entries",
+            r#""Source":{"ConversationKey":"dm:10001","Driver":{"PlatformId":"qq.official","PlatformId":"qq.private"}},"Subject":"10001""#,
+        ),
+        (
+            "Suppressions",
+            r#""Subject":"10001","Source":"official:dm:10001","Source":"dm:10001""#,
+        ),
+    ] {
+        let other = if bucket == "Entries" {
+            "Suppressions"
+        } else {
+            "Entries"
+        };
+        let json = format!(
+            r#"{{"SchemaVersion":1,"Revision":1,"State":{{"Revision":1,"{other}":[],"{bucket}":[{{{fields},"Confirmed":true,"AllowSourceLocal":true,"Fact":{{"Category":5,"Value":"sample"}}}}]}}}}"#
+        );
+        let (_root, mut spec) =
+            fixture("PRAGMA user_version=20; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);")
+                .await;
+        let mut db = sea_orm::sqlx::SqliteConnection::connect_with(
+            &sea_orm::sqlx::sqlite::SqliteConnectOptions::new().filename(&spec.source_db),
+        )
+        .await
+        .expect("fixture");
+        sea_orm::sqlx::query("INSERT INTO meta VALUES (?,?)")
+            .bind("unified_memory_snapshot")
+            .bind(json)
+            .execute(&mut db)
+            .await
+            .expect("insert");
+        db.close().await.expect("close");
+        spec.mode = MigrationMode::Apply;
+        assert!(matches!(
+            run(&spec).await,
+            Err(Error::CorruptMetaPayload {
+                key: "unified_memory_snapshot"
+            })
+        ));
+        assert!(!spec.output_dir.exists());
+    }
+}
+
+#[cfg(feature = "reminders")]
+#[tokio::test]
+async fn duplicate_job_identity_is_not_last_key_wins() {
+    for key in ["ScopeKey", "scopeKey", r"\u0053copeKey"] {
+        let json = format!(
+            r#"{{"Jobs":[{{"Enabled":true,"JobId":"one","CreatorUserId":"10001","Kind":"once_reminder","NextFireUnix":4102444800,"ScopeKey":"official:dm:10001","{key}":"dm:10001","PayloadJson":"{{\"text\":\"sample\"}}"}}]}}"#
+        );
+        let (_root, mut spec) =
+            fixture("PRAGMA user_version=20; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);")
+                .await;
+        let mut db = sea_orm::sqlx::SqliteConnection::connect_with(
+            &sea_orm::sqlx::sqlite::SqliteConnectOptions::new().filename(&spec.source_db),
+        )
+        .await
+        .expect("fixture");
+        sea_orm::sqlx::query("INSERT INTO meta VALUES (?,?)")
+            .bind("scheduler:jobs:v1")
+            .bind(json)
+            .execute(&mut db)
+            .await
+            .expect("insert");
+        db.close().await.expect("close");
+        spec.mode = MigrationMode::Apply;
+        assert!(matches!(
+            run(&spec).await,
+            Err(Error::CorruptMetaPayload {
+                key: "scheduler:jobs:v1"
+            })
+        ));
+        assert!(!spec.output_dir.exists());
+    }
+}
+
+#[tokio::test]
+async fn pacing_requires_matching_driver_conversation_and_known_account_instance() {
+    let (_root,mut spec)=fixture(r#"PRAGMA user_version=20; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE conversations(id TEXT,source_key TEXT,name TEXT,last_time_unix INTEGER,updated_unix INTEGER);
+    INSERT INTO conversations VALUES ('a','private:10001','a',1,1),('b','official:private:10001','b',1,1),('c','v=1;platform=qq;kind=direct;target=10002;account=a;instance=x','c',1,1),('d','group:10001','d',1,1);
+    INSERT INTO meta VALUES('configuration_conversation_profiles','{"version":1,"entries":[
+    {"key":{"driver":{"platformId":"qq.official","accountScope":"a","instanceId":"x"},"conversationKey":"dm:10001"},"pacing":{"groupContinuationWaitSeconds":2,"proactiveEnabled":1}},
+    {"key":{"driver":{"platformId":"qq.private","accountScope":"a","instanceId":"x"},"conversationKey":"official:private:10001"},"pacing":{"groupContinuationWaitSeconds":3,"proactiveEnabled":1}},
+    {"key":{"driver":{"platformId":"qq.private","accountScope":"b"},"conversationKey":"dm:10002"},"pacing":{"groupContinuationWaitSeconds":3}},
+    {"key":{"driver":{"platformId":"qq.private","instanceId":"y"},"conversationKey":"dm:10002"},"pacing":{"groupContinuationWaitSeconds":3}},
+    {"key":{"driver":{"platformId":"qq.private","instanceId":"x"},"conversationKey":"group:10001"},"pacing":{"groupContinuationWaitSeconds":2}}
+    ]}');"#).await;
+    spec.mode = MigrationMode::Apply;
+    let report = run(&spec).await.expect("profiles");
+    let store = open(&spec).await;
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT COUNT(*) FROM conversations WHERE pacing_json IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM conversations WHERE conversation_key='group:10001' AND pacing_json LIKE '%2000%'").await,1);
+    assert_eq!(
+        report.counters.get("invalid_conversation_profile_identity"),
+        Some(&2)
+    );
+    assert_eq!(
+        report.counters.get("orphan_conversation_profile_skipped"),
+        Some(&2)
+    );
+    store.checkpoint_and_close().await.expect("close");
 }

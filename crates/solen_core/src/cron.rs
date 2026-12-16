@@ -140,6 +140,52 @@ impl CronExpr {
         &self.raw
     }
 
+    /// Converts a fixed east-of-UTC wall clock when a single expression can
+    /// preserve its recurrence. Mixed day offsets require an unrestricted date.
+    #[must_use]
+    pub fn to_utc_from_east_hours(&self, offset: u32) -> Option<Self> {
+        if offset >= 24 {
+            return None;
+        }
+        let mut parts = self.raw.split_ascii_whitespace();
+        let minute = parts.next()?;
+        let _hours = parts.next()?;
+        let dom = parts.next()?;
+        let month = parts.next()?;
+        let dow = parts.next()?;
+        let previous = (0..offset).any(|h| bit_u32(self.hours, h));
+        let same = (offset..24).any(|h| bit_u32(self.hours, h));
+        let hours = (0_u32..24)
+            .filter(|h| bit_u32(self.hours, h.saturating_add(offset).rem_euclid(24)))
+            .map(|h| h.to_string())
+            .collect::<Vec<_>>();
+        let hours = if hours.len() == 24 {
+            "*".to_owned()
+        } else {
+            hours.join(",")
+        };
+        let date = if !previous {
+            format!("{dom} {month} {dow}")
+        } else if self.dom_wildcard && self.months == 0x1ffe {
+            if self.days_of_week == 0x7f {
+                "* * *".to_owned()
+            } else if same {
+                return None;
+            } else {
+                let days = (0_u8..7)
+                    .filter(|d| bit_u8(self.days_of_week, d.saturating_add(1).rem_euclid(7)))
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>();
+                format!("* * {}", days.join(","))
+            }
+        } else if !same && self.dow_wildcard && dom == "1" && month == "1" {
+            "31 12 *".to_owned()
+        } else {
+            return None;
+        };
+        Self::parse(&format!("{minute} {hours} {date}")).ok()
+    }
+
     /// Computes the earliest UTC Unix timestamp strictly greater than `after_unix` matching this
     /// expression, aligned to the start of the matching minute (`second == 0`).
     #[must_use]
@@ -507,6 +553,42 @@ mod tests {
             let parsed = CronExpr::parse(impossible).expect("syntactically valid cron");
             assert_eq!(parsed.next_after(0), None);
             assert_eq!(parsed.min_interval_secs(0), None);
+        }
+    }
+
+    #[test]
+    fn shifted_weekdays_match_local_calendar_across_year_and_leap_boundaries() {
+        for raw in [
+            "30 1 * * 1",
+            "0 0 * * 7",
+            "59 0-7/2 * * 0,2-6/2",
+            "15 2,7 * * */2",
+            "0 0 1 1 *",
+            "*/15 2,9 * * *",
+        ] {
+            let local = CronExpr::parse(raw).expect("valid");
+            let utc = local.to_utc_from_east_hours(8).expect("exact shift");
+            for mut now in [0, 1_704_038_400, 1_709_078_400, 1_735_603_200] {
+                for _ in 0..12 {
+                    let expected = local.next_after(now + 28_800).expect("local run") - 28_800;
+                    assert_eq!(utc.next_after(now), Some(expected), "{raw}");
+                    now = expected;
+                }
+            }
+        }
+        for raw in [
+            "0 2,9 * * 1",
+            "0 1 29 2 *",
+            "0 1 1 * *",
+            "0 1 * 1 1",
+            "0 1 1 * 1",
+        ] {
+            assert!(
+                CronExpr::parse(raw)
+                    .expect("valid")
+                    .to_utc_from_east_hours(8)
+                    .is_none()
+            );
         }
     }
 

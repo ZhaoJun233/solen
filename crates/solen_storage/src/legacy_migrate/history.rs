@@ -13,6 +13,8 @@ struct Conversation {
     active: i64,
     title: String,
     channel: ChannelKind,
+    account: Option<String>,
+    instance: Option<String>,
 }
 struct Message {
     source: String,
@@ -110,6 +112,13 @@ impl History {
     fn resolve(&mut self, key: &str, plan: &mut Plan) {
         let mut conflicts = 0u64;
         for (id, mut group) in std::mem::take(&mut self.groups) {
+            // A tombstone applies to the canonical conversation, not just one spelling.
+            if self.excluded.contains(&id) {
+                for _ in group {
+                    plan.skip("messages", "blocked_alias_messages");
+                }
+                continue;
+            }
             group.sort_by(|a, b| a.order(key).cmp(&b.order(key)));
             let Some(first) = group.first() else { continue };
             let n = group.len().saturating_sub(1) as u64;
@@ -194,9 +203,25 @@ async fn conversations(
                 active,
                 title,
                 channel: scope.channel,
+                account: scope.account,
+                instance: scope.instance,
             });
     }
-    let mut pacing = profiles::convert(meta, plan, |k| groups.contains_key(k))?;
+    let mut pacing = profiles::convert(meta, plan, |scope| {
+        groups.get(scope.key.as_str()).is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row.account
+                    .as_ref()
+                    .zip(scope.account.as_ref())
+                    .is_none_or(|(a, b)| a == b)
+                    && row
+                        .instance
+                        .as_ref()
+                        .zip(scope.instance.as_ref())
+                        .is_none_or(|(a, b)| a == b)
+            })
+        })
+    })?;
     let mut histories = BTreeMap::new();
     for (key, mut group) in groups {
         group.sort_by_key(|row| {
@@ -254,15 +279,16 @@ async fn own(
             plan.count("skipped_orphan_own_messages");
             continue;
         };
-        if let Some(m) = history.selected.get_mut(&id) {
-            m.role = "assistant";
-        } else if history.excluded.contains(&id)
-            || id
-                .trim()
-                .parse::<i64>()
-                .is_ok_and(|v| history.excluded.contains(&v.to_string()))
-        {
+        let id = id
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n != 0)
+            .map_or(id, |n| n.to_string());
+        if history.excluded.contains(&id) {
             plan.count("blocked_scoped_own_messages");
+        } else if let Some(m) = history.selected.get_mut(&id) {
+            m.role = "assistant";
         } else {
             plan.count("inserted_scoped_own_messages");
             history.selected.insert(

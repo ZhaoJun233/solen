@@ -41,34 +41,47 @@ quiet_db() {
     done
     [[ ! -e $1-shm && ! -L $1-shm ]] || fail "Active shared memory"
 }
-# Call only while holding the deployment lock. A missing label match alone is
-# not evidence that the destination is idle.
+# Name and release are independent selectors: neither may hide a renamed writer.
+require_destination() {
+    local release=$1 expected=$2 named tagged
+    named=$(docker ps -aq --no-trunc --filter 'name=^/solen$')
+    tagged=$(docker ps -aq --no-trunc --filter "label=solen.release=$release")
+    [[ $named == "$expected" && $tagged == "$expected" ]] || fail "Destination identity changed; manual recovery required"
+}
+require_legacy() {
+    local app=$1 old_id=$2 image=$3 status=$4 current
+    current=$(docker inspect --type container -f "{{.Name}} {{.Image}} {{.State.Status}}" "$old_id")
+    [[ $current == "/$app $image $status" && $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy identity or state changed"
+}
+require_frozen() {
+    quiet_db "$1"
+    [[ $(hash_db "$1") == "$2" ]] || fail "Frozen database changed; manual recovery required"
+}
+# Stop only the pinned release, even if the old writer has already restarted.
 restore_legacy() {
-    local app=$1 old_id=$2 image=$3 db=$4 frozen=$5 health=$6 release=$7
-    local named tagged current
-    current=$(docker inspect --type container -f "{{.Name}} {{.Image}} {{.State.Status}}" "$app")
-    [[ $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy container replaced"
-    if [[ -z $frozen && $current == "/$app $image running" ]]; then
+    local app=$1 old_id=$2 image=$3 db=$4 frozen=$5 health=$6 release=$7 cid=$8 status
+    require_destination "$release" "$cid"
+    if [[ -n $cid ]]; then
+        [[ -n $frozen && $cid =~ ^[a-f0-9]{64}$ && $cid != "$old_id" ]] || fail "Unexpected destination"
+        status=$(docker inspect --type container -f "{{.State.Status}}" "$cid")
+        case $status in
+            created|exited) ;;
+            *) docker stop "$cid" >/dev/null ;;
+        esac
+    fi
+    if [[ -z $frozen && $(docker inspect --type container -f "{{.State.Status}}" "$old_id") == running ]]; then
+        require_legacy "$app" "$old_id" "$image" running
         wait_http "$health" healthz
         return
     fi
-    [[ $current == "/$app $image exited" ]] || fail "Legacy identity or state changed"
-    named=$(docker ps -aq --no-trunc --filter 'name=^/solen$')
-    tagged=$(docker ps -aq --no-trunc --filter 'name=^/solen$' --filter "label=solen.release=$release")
-    [[ $named == "$tagged" ]] || fail "Destination identity changed; manual recovery required"
-    if [[ -n $named ]]; then
-        [[ -n $frozen && $named =~ ^[a-f0-9]{64}$ ]] || fail "Unexpected destination"
-        docker stop "$named" >/dev/null
-        [[ $(docker inspect --type container -f "{{.State.Status}}" "$named") == exited ]] || fail "Destination not stopped"
+    if [[ -n $frozen ]]; then require_frozen "$db" "$frozen"; fi
+    require_legacy "$app" "$old_id" "$image" exited
+    require_destination "$release" "$cid"
+    if [[ -n $cid ]]; then
+        status=$(docker inspect --type container -f "{{.State.Status}}" "$cid")
+        [[ $status == exited || $status == created ]] || fail "Destination not stopped"
     fi
-    if [[ -n $frozen ]]; then
-        quiet_db "$db"
-        [[ $(hash_db "$db") == "$frozen" ]] || fail "Frozen database changed; manual recovery required"
-    fi
-    named=$(docker ps -q --no-trunc --filter 'name=^/solen$')
-    [[ -z $named ]] || fail "Destination still running"
-    [[ $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy container replaced"
-    docker start "$app" >/dev/null
+    docker start "$old_id" >/dev/null
     wait_http "$health" healthz
     echo "Legacy service healthy; Solen release retained"
 }

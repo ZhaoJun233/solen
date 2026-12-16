@@ -2,12 +2,64 @@ use super::{
     Error, Json, MigrationReport, MigrationWarning, Plan, Result, field, json_error, number, text,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use solen_core::migration::{
     CORE_TARGET_TABLES, LEGACY_AUX_TABLES, LEGACY_CORE_TABLES, LEGACY_JSON_KEYS,
     OPTIONAL_TARGET_TABLES, RETIRED_META_KEYS, RETIRED_META_PREFIXES, SKIPPED_LEGACY_TABLES,
     SourceTableDisposition, TableMigrationStats, TableStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+// A Value map drops identical keys before callers can check identity. Walk the
+// original JSON first, using the same ASCII folding as field lookups.
+struct Unambiguous;
+impl<'de> Deserialize<'de> for Unambiguous {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        decoder.deserialize_any(Self)
+    }
+}
+impl<'de> Visitor<'de> for Unambiguous {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unambiguous JSON metadata")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key.to_ascii_lowercase()) {
+                return Err(de::Error::custom("ambiguous metadata key"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+}
+pub(super) fn checked_json(raw: &str, key: &'static str) -> Result<Json> {
+    serde_json::from_str::<Unambiguous>(raw).map_err(|_err| json_error(key))?;
+    serde_json::from_str(raw).map_err(|_err| json_error(key))
+}
 
 pub(super) type Meta = BTreeMap<&'static str, Json>;
 pub(super) struct Source<'a> {
@@ -182,8 +234,13 @@ impl Source<'_> {
                     plan.report.meta_keys.feature_disabled_keys.push(name);
                     continue;
                 }
-                let value: Json =
-                    serde_json::from_str(&text(&row, "value")?).map_err(|_err| json_error(key))?;
+                let raw = text(&row, "value")?;
+                let value = match key {
+                    "unified_memory_snapshot"
+                    | "scheduler:jobs:v1"
+                    | "configuration_conversation_profiles" => checked_json(&raw, key)?,
+                    _ => serde_json::from_str(&raw).map_err(|_err| json_error(key))?,
+                };
                 if !value.is_object()
                     || (key.starts_with("configuration_")
                         && field(&value, "version").as_u64() != Some(1))

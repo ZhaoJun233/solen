@@ -42,5 +42,8 @@ health=$value
 port "$health"
 read_key SOLEN_RELEASE
 release=$value
-[[ $release =~ ^solen-data-[0-9]+-[0-9]+$ && $(stat -Lc %s /dev/fd/8) == "$bytes" ]] || fail "Invalid release or extra data"
-restore_legacy "$app" "$old_id" "$image" "$db" "$frozen" "$health" "$release"
+[[ $release =~ ^solen-data-[0-9]+-[0-9]+$ ]] || fail "Invalid release"
+read_key SOLEN_CONTAINER_ID
+cid=$value
+[[ $cid =~ ^[a-f0-9]{64}$ && $cid != "$old_id" && $(stat -Lc %s /dev/fd/8) == "$bytes" ]] || fail "Invalid release or extra data"
+restore_legacy "$app" "$old_id" "$image" "$db" "$frozen" "$health" "$release" "$cid"
