@@ -178,7 +178,7 @@ pub struct SolenStorage {
     layout: StorageLayout,
     handles: StorageHandles,
     clock: Clock,
-    cipher: SecretCipher,
+    pub(crate) cipher: SecretCipher,
     _instance_lock: Arc<InstanceLock>,
     ready: Arc<AtomicBool>,
 }
@@ -1895,7 +1895,7 @@ fn decode_access_rule(row: &sea_orm::QueryResult) -> Result<AccessRule, SolenErr
     })
 }
 
-fn driver_db_err(err: sea_orm::DbErr) -> DbError {
+pub(crate) fn driver_db_err(err: sea_orm::DbErr) -> DbError {
     DbError::Driver(aster_forge_db::DriverError::new(
         aster_forge_db::DriverStage::Operation,
         err,

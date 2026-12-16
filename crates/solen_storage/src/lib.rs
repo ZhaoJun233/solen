@@ -14,6 +14,7 @@
     )
 )]
 
+pub mod legacy_migrate;
 pub mod lock;
 pub mod migration;
 pub mod secrets;
@@ -26,6 +27,7 @@ use solen_core::migration::{LegacyMigrationSpec, MigrationSpecError};
 use solen_core::ports::{ReadinessProbe, StoragePort};
 use thiserror::Error;
 
+pub use legacy_migrate::{LegacyMigrationError, migrate_from_botagent};
 pub use lock::{INSTANCE_LOCK_FILENAME, InstanceLock, LockError, restrict_file_permissions_0600};
 pub use migration::{CURRENT_SCHEMA_VERSION, META_KEY_SCHEMA_VERSION, SolenMigrator};
 pub use secrets::{

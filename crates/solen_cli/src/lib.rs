@@ -32,7 +32,9 @@ use solen_channels::LocalChannel;
 use solen_core::channel::ChannelKind;
 use solen_core::config::{ConfigError, EnvOverrides, PortPolicy};
 use solen_core::error::SolenError;
-use solen_core::migration::{CORE_TARGET_TABLES, LegacyMigrationSpec, MigrationMode};
+use solen_core::migration::{
+    ArchivedPolicy, LegacyMigrationSpec, MigrationMode, UnreadableSecretPolicy,
+};
 use solen_core::ports::{
     AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort,
     LlmStreamEvent, LlmStreamSink, MemoryRepo, SecretStore, SecretValue,
@@ -42,8 +44,8 @@ use solen_engine::{
 };
 use solen_providers::{ProviderBuildError, ProviderRouter};
 use solen_storage::{
-    ConfigLoadError, MigrationPreflightError, SolenStorage, StorageError, StorageLayout,
-    StorageOpenOptions, load_config_file, preflight_legacy_migration,
+    ConfigLoadError, LegacyMigrationError, SolenStorage, StorageError, StorageLayout,
+    StorageOpenOptions, load_config_file, migrate_from_botagent,
 };
 use thiserror::Error;
 
@@ -101,7 +103,7 @@ pub enum Command {
     },
     /// Probe daemon health, readiness or authenticated runtime status.
     Status(StatusArgs),
-    /// Offline selective read-only migration from legacy `BotAgent` (`botagent.db` v20 + `.env`).
+    /// Offline selective read-only migration from legacy `BotAgent` (`botagent.db` v14–v20 + `.env`).
     MigrateFromBotagent {
         /// Path to legacy `botagent.db` (opened strictly read-only; never modified).
         #[arg(long)]
@@ -115,6 +117,18 @@ pub enum Command {
         /// Apply migration writes instead of running dry-run preflight only.
         #[arg(long)]
         apply: bool,
+        /// Explicit logical read-only preflight (default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Import archived history, still excluding recalls.
+        #[arg(long)]
+        include_archived: bool,
+        /// Skip unknown secret envelopes instead of aborting apply.
+        #[arg(long)]
+        skip_unreadable_secrets: bool,
+        /// Receipt output format.
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
     },
 }
 
@@ -179,14 +193,9 @@ pub enum CliError {
     /// Domain error from storage, provider, or engine ports.
     #[error(transparent)]
     Domain(#[from] SolenError),
-    /// Legacy migration preflight check failed.
+    /// Redacted offline migration failure.
     #[error(transparent)]
-    MigrationPreflight(#[from] MigrationPreflightError),
-    /// `--apply` write mode is explicitly refused until Phase 4 implements the selective converter.
-    #[error(
-        "migrate-from-botagent --apply is not yet implemented in Phase 1 (planned for Phase 4 selective core-table import); omit --apply for read-only preflight"
-    )]
-    MigrationApplyNotImplemented,
+    Migration(#[from] LegacyMigrationError),
     /// Invalid CLI input argument (for example blank secret value or invalid session key).
     #[error("invalid CLI input: {0}")]
     InvalidInput(String),
@@ -307,6 +316,10 @@ pub async fn execute_async(
             source_env,
             output_dir,
             apply,
+            dry_run: _,
+            include_archived,
+            skip_unreadable_secrets,
+            format,
         } => {
             let mode = if apply {
                 MigrationMode::Apply
@@ -319,20 +332,81 @@ pub async fn execute_async(
                 output_dir,
                 mode,
             };
-            preflight_legacy_migration(&spec)?;
-            match mode {
-                MigrationMode::DryRun => {
+            let archived = if include_archived {
+                ArchivedPolicy::IncludeArchived
+            } else {
+                ArchivedPolicy::ExcludeArchived
+            };
+            let unreadable = if skip_unreadable_secrets {
+                UnreadableSecretPolicy::SkipAndWarn
+            } else {
+                UnreadableSecretPolicy::FailClosed
+            };
+            let report = migrate_from_botagent(
+                &spec,
+                archived,
+                unreadable,
+                Arc::new(SystemClock),
+                storage_options,
+            )
+            .await?;
+            write_report(out, format, &report)
+        }
+    }
+}
+
+fn write_report(
+    out: &mut impl Write,
+    format: OutputFormat,
+    report: &solen_core::migration::MigrationReport,
+) -> Result<(), CliError> {
+    match format {
+        OutputFormat::Json => {
+            serde_json::to_writer(&mut *out, &report).map_err(io::Error::other)?;
+            writeln!(out)?;
+        }
+        OutputFormat::Text => {
+            writeln!(
+                out,
+                "{}: schema={} unchanged={} sha256={}",
+                report.dry_run_scope,
+                report.source_schema_version,
+                report.source_unchanged,
+                report.source_sha256_before
+            )?;
+            writeln!(
+                out,
+                "snapshot_sha256={} source_sha256_after={}",
+                report.snapshot_sha256, report.source_sha256_after
+            )?;
+            for (name, source) in &report.source_tables {
+                if source.status == "present" && source.bucket != "core" {
                     writeln!(
                         out,
-                        "migrate-from-botagent preflight ok (read-only contract verified; mode=DryRun; selective core_tables={}; converter lands in Phase 4)",
-                        CORE_TARGET_TABLES.len()
+                        "{name}: rows={} reason={}",
+                        source.row_count, source.reason
                     )?;
-                    Ok(())
                 }
-                MigrationMode::Apply => Err(CliError::MigrationApplyNotImplemented),
+            }
+            for (table, s) in &report.target_tables {
+                writeln!(
+                    out,
+                    "{table} {:?}: raw={} candidates={} migrated={} skipped={} duplicates={} conflicts={}",
+                    s.status,
+                    s.raw_source_rows,
+                    s.candidate_rows,
+                    s.migrated_rows,
+                    s.skipped_rows,
+                    s.deduplicated_rows,
+                    s.conflict_resolved_rows
+                )?;
+            }
+            for warning in &report.warnings {
+                writeln!(out, "warning: {} ({})", warning.code, warning.detail)?;
             }
         }
     }
+    Ok(())
 }
 
 #[expect(
@@ -663,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_command_enforces_readonly_preflight_and_fails_closed_on_apply() {
+    fn migrate_command_rejects_missing_and_non_sqlite_sources_in_both_modes() {
         let cli = Cli::try_parse_from([
             "solen",
             "migrate-from-botagent",
@@ -676,7 +750,7 @@ mod tests {
         let mut buf = Vec::new();
         assert!(matches!(
             execute(cli, &EnvOverrides::default(), &mut buf),
-            Err(CliError::MigrationPreflight(_))
+            Err(CliError::Migration(_))
         ));
 
         let existing_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -692,10 +766,8 @@ mod tests {
         .expect("parse valid migrate cli");
         let mut out_buf = Vec::new();
         let res = execute(cli_ok, &EnvOverrides::default(), &mut out_buf);
-        assert!(res.is_ok(), "dry-run preflight should succeed: {res:?}");
-        let text = String::from_utf8(out_buf).expect("utf-8");
-        assert!(text.contains("preflight ok"));
-        assert!(text.contains("core_tables=10"));
+        assert!(matches!(res, Err(CliError::Migration(_))));
+        assert!(out_buf.is_empty());
         assert!(!out_dir.exists());
 
         let cli_apply = Cli::try_parse_from([
@@ -711,8 +783,8 @@ mod tests {
         let mut apply_buf = Vec::new();
         let apply_res = execute(cli_apply, &EnvOverrides::default(), &mut apply_buf);
         assert!(
-            matches!(apply_res, Err(CliError::MigrationApplyNotImplemented)),
-            "--apply must fail closed in Phase 1, got: {apply_res:?}"
+            matches!(apply_res, Err(CliError::Migration(_))),
+            "--apply must reject invalid sources: {apply_res:?}"
         );
         assert!(apply_buf.is_empty());
         assert!(!out_dir.exists());
