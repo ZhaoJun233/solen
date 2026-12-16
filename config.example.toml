@@ -67,11 +67,58 @@ max_outbound_chars = 2000
 max_image_bytes = 5242880
 fetch_quote_context = true
 
+# Cutover: provision references via the environment or `solen secrets set`.
+# Enable one webhook, run `solen config check`, then start with no access rules
+# (review global wildcards). Verify /readyz and the signed platform challenge
+# before granting minimal member access. Disable and restart to roll back.
 [channels.feishu]
 enabled = false
+mode = "webhook"
+webhook_path = "/channels/feishu/webhook"
+api_base = "https://open.feishu.cn"
+allow_custom_endpoints = false
+# app_id = "cli_synthetic_10001"
+# app_secret_ref = "${FEISHU_APP_SECRET}"
+# encrypt_key_ref = "${FEISHU_ENCRYPT_KEY}"
+# verification_token_ref = "${FEISHU_VERIFICATION_TOKEN}"
+# bot_open_id = "ou_synthetic_bot"
+# Keep encryption enabled; plaintext mode requires a token and no encrypt_key_ref.
+allow_unencrypted_verification_token = false
+replay_window_secs = 300
+webhook_deadline_ms = 2500
+challenge_deadline_ms = 800
+max_webhook_body_bytes = 262144
+max_http_response_bytes = 1048576
+http_timeout_ms = 10000
+enrichment_timeout_ms = 3000
+max_outbound_chars = 3000
+max_image_bytes = 5242880
+max_images_per_message = 4
+fetch_quote_context = true
 
 [channels.qq_official]
 enabled = false
+mode = "webhook"
+webhook_path = "/channels/qq-official/webhook"
+# Legacy sandbox only. Always require signed callbacks, including Op 13.
+sandbox = false
+api_base = "https://api.bot.qq.com"
+token_url = "https://api.bot.qq.com/app/getAppAccessToken"
+allow_custom_endpoints = false
+# app_id = "100010001"
+# client_secret_ref = "${QQ_OFFICIAL_CLIENT_SECRET}"
+replay_window_secs = 300
+webhook_deadline_ms = 2500
+group_passive_window_secs = 3600
+max_webhook_body_bytes = 262144
+max_http_response_bytes = 1048576
+http_timeout_ms = 10000
+enrichment_timeout_ms = 3000
+max_outbound_chars = 1500
+max_image_bytes = 5242880
+max_images_per_message = 4
+strip_links = true
+enable_markdown = false
 
 [tools]
 default_timeout_ms = 15000

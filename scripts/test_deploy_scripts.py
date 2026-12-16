@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "deploy/scripts"
@@ -17,6 +18,26 @@ CUT = "cutover-from-botagent.sh"
 BACK = "rollback-to-botagent.sh"
 OLD = f"{3:064d}"
 NEW = f"{1:064d}"
+
+class WebhookTemplates(unittest.TestCase):
+    def test_disabled_channels_and_optional_references(self):
+        deploy = ROOT / "deploy"
+        configs = [p.read_text(encoding="utf-8") for p in
+                   (ROOT / "config.example.toml", deploy / "config.solen.example.toml")]
+        channels = [tomllib.loads(text)["channels"] for text in configs]
+        for name in ("feishu", "qq_official"):
+            self.assertEqual(channels[0][name], channels[1][name])
+            self.assertFalse(channels[0][name]["enabled"])
+            self.assertFalse(channels[0][name]["allow_custom_endpoints"])
+        env = (deploy / ".env.solen.example").read_text(encoding="utf-8").splitlines()
+        compose = (deploy / "docker-compose.solen.yml").read_text(encoding="utf-8").splitlines()
+        for key in ("FEISHU_APP_SECRET", "FEISHU_ENCRYPT_KEY",
+                    "FEISHU_VERIFICATION_TOKEN", "QQ_OFFICIAL_CLIENT_SECRET"):
+            self.assertIn(key + "=", env)
+            self.assertIn(f'      {key}: "${{{key}:-}}"', compose)
+            for text in configs:
+                self.assertIn("${" + key + "}", text)
+
 
 DOCKER = r"""echo "$*" >> calls
 case $1 in

@@ -25,6 +25,16 @@ use solen_core::{
 };
 use std::{sync::Arc, time::Duration};
 
+/// In-process integration transport. Cannot change the production endpoint policy.
+#[doc(hidden)]
+pub trait SyntheticApi: ImageFetchPort {
+    fn respond<'a>(
+        &'a self,
+        path: &'a str,
+        message: Option<&'a Value>,
+    ) -> BoxFuture<'a, (u16, Value)>;
+}
+
 /// Services shared with the actor and other adapters.
 pub struct QqOfficialDeps {
     /// Live credential lookup.
@@ -46,6 +56,7 @@ pub struct QqOfficialChannel {
     reference: String,
     auth: Endpoint,
     api: Endpoint,
+    synthetic: Option<Arc<dyn SyntheticApi>>,
     network: ImageFetcher,
     tokens: SingleflightTokenCache,
     tracker: PassiveSeqTracker,
@@ -104,10 +115,16 @@ impl QqOfficialChannel {
             reference,
             auth,
             api,
+            synthetic: None,
             network: ImageFetcher::new(),
             tokens,
             tracker: PassiveSeqTracker::default(),
         })
+    }
+    #[doc(hidden)]
+    pub fn use_synthetic_api(&mut self, api: Arc<dyn SyntheticApi>) {
+        self.deps.images = api.clone();
+        self.synthetic = Some(api);
     }
     fn now(&self) -> i64 {
         read_now_unix(self.deps.clock.as_ref())

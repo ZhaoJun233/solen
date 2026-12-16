@@ -298,6 +298,14 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
     ) -> Result<Response, Failure> {
+        if let Some(api) = &self.synthetic {
+            let (status, body) = api.respond(url.path(), token.map(|_| body)).await;
+            return Ok(Response {
+                status,
+                body,
+                delay: 1,
+            });
+        }
         let client = self
             .network
             .build_pinned_client(url)

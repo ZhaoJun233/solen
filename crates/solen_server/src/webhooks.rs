@@ -1,15 +1,14 @@
-//! Validated Feishu binding and supervised mention identity refresh.
+//! Webhook readiness, credential validation and supervised Feishu identity refresh.
 use super::{EngineSink, ServerError};
 use aster_forge_logging::warn;
 use aster_forge_utils::time::TimeSource;
 use solen_channels::{
-    ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, ReservedWebhookSlot,
-    feishu::SyntheticApi, media::GlobalMediaBudget,
+    ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, feishu::SyntheticApi,
+    media::GlobalMediaBudget,
 };
 use solen_core::{
     config::FeishuConfig,
-    error::SolenError,
-    ports::{AccessRuleRepo, ReadinessProbe, SecretStore},
+    ports::{AccessRuleRepo, ReadinessProbe},
 };
 use solen_storage::SolenStorage;
 use std::{
@@ -19,13 +18,13 @@ use std::{
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct Binding {
-    pub channel: Arc<FeishuChannel>,
+pub(super) struct Binding<C> {
+    pub channel: Arc<C>,
     sink: Arc<EngineSink>,
     shutdown: OnceLock<CancellationToken>,
     discover: bool,
 }
-impl ReadinessProbe for Binding {
+impl<C: ReadinessProbe> ReadinessProbe for Binding<C> {
     fn component_name(&self) -> &'static str {
         self.channel.component_name()
     }
@@ -38,16 +37,30 @@ impl ReadinessProbe for Binding {
     }
 }
 
+impl<C> Binding<C> {
+    pub fn new(channel: Arc<C>, sink: Arc<EngineSink>) -> Self {
+        Self {
+            channel,
+            sink,
+            shutdown: OnceLock::new(),
+            discover: false,
+        }
+    }
+    pub fn activate(&self, shutdown: &CancellationToken) {
+        self.shutdown.get_or_init(|| shutdown.clone());
+    }
+}
+
 pub(super) async fn assemble(
     config: &FeishuConfig,
     storage: &Arc<SolenStorage>,
     clock: Arc<dyn TimeSource>,
     sink: Arc<EngineSink>,
     router: &mut ChannelRouter,
+    budget: GlobalMediaBudget,
     synthetic: Option<Arc<dyn SyntheticApi>>,
-) -> Result<Option<Arc<Binding>>, ServerError> {
+) -> Result<Option<Arc<Binding<FeishuChannel>>>, ServerError> {
     if !config.enabled {
-        router.register_webhook(Arc::new(ReservedWebhookSlot::feishu()));
         return Ok(None);
     }
     for name in [
@@ -58,15 +71,7 @@ pub(super) async fn assemble(
     .into_iter()
     .flatten()
     {
-        if storage.resolve(name).await?.is_none_or(|s| {
-            s.expose().trim().is_empty() || s.expose().chars().any(char::is_control)
-        }) {
-            return Err(SolenError::PolicyDenied {
-                component: "feishu",
-                reason: "credential_unavailable",
-            }
-            .into());
-        }
+        super::require_credential(storage.as_ref(), name, "feishu").await?;
     }
     let count = storage
         .list_rules()
@@ -87,7 +92,7 @@ pub(super) async fn assemble(
             clock,
             ingress: sink.clone(),
             images: Arc::new(ImageFetcher::new()),
-            budget: GlobalMediaBudget::default(),
+            budget,
         },
     )?;
     if let Some(api) = synthetic {
@@ -97,17 +102,14 @@ pub(super) async fn assemble(
     // ControlPlaneState probes this binding directly; do not also probe it via the router.
     router.register_outbound("Feishu", channel.clone(), None);
     router.register_webhook(channel.clone());
-    Ok(Some(Arc::new(Binding {
-        channel,
-        sink,
-        shutdown: OnceLock::new(),
-        discover: config.bot_open_id.is_none(),
-    })))
+    let mut binding = Binding::new(channel, sink);
+    binding.discover = config.bot_open_id.is_none();
+    Ok(Some(Arc::new(binding)))
 }
 
-impl Binding {
+impl Binding<FeishuChannel> {
     pub async fn start(&self, shutdown: &CancellationToken) -> Option<Refresh> {
-        self.shutdown.get_or_init(|| shutdown.clone());
+        self.activate(shutdown);
         if !self.discover {
             return None;
         }

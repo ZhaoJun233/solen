@@ -1,6 +1,9 @@
 //! Channel references must be resolved after the credential allowlist and envelope checks.
 use super::{Json, Plan, env_map::Environment, field, string};
-use solen_core::config::{FeishuConfig, trusted_feishu_origin};
+use solen_core::config::{
+    FeishuConfig, QqOfficialConfig, trusted_feishu_origin, trusted_qq_api_origin,
+    trusted_qq_token_origin,
+};
 
 fn conflict(plan: &mut Plan, key: &str) {
     plan.warn("legacy_channel_setting_conflict", &format!("{key}:.env"), 1);
@@ -48,14 +51,75 @@ fn reference(env: &Environment, plan: &mut Plan, variable: &str, name: &str) -> 
     }
 }
 
-pub(super) fn resolve(settings: &Json, env: &Environment, plan: &mut Plan) {
-    let db = field(settings, "FeishuEnabled");
+fn flag(settings: &Json, env: &Environment, plan: &mut Plan, key: &str, name: &str) -> bool {
+    let db = field(settings, name);
     let db = db.as_bool().or_else(|| db.as_str().and_then(boolean));
-    let flag = env.get("BOTAGENT_FEISHU").and_then(boolean);
+    let flag = env.get(key).and_then(boolean);
     if flag.is_some() && db.is_some() && flag != db {
-        conflict(plan, "BOTAGENT_FEISHU");
+        conflict(plan, key);
     }
-    if flag.or(db) == Some(true) {
+    flag.or(db).unwrap_or(false)
+}
+
+fn qq_official(settings: &Json, env: &Environment, plan: &mut Plan) -> QqOfficialConfig {
+    if flag(settings, env, plan, "BOTAGENT_OFFICIAL", "OfficialEnabled") {
+        plan.count("qq_official_requires_webhook_cutover");
+    }
+    let sandbox = flag(
+        settings,
+        env,
+        plan,
+        "BOTAGENT_OFFICIAL_SANDBOX",
+        "OfficialSandbox",
+    );
+    if sandbox {
+        plan.count("qq_official_sandbox_legacy_compat");
+    }
+    let mut config = QqOfficialConfig {
+        enabled: false,
+        sandbox,
+        app_id: scalar(
+            settings,
+            env,
+            plan,
+            "BOTAGENT_OFFICIAL_APP_ID",
+            "OfficialAppId",
+        )
+        .map(str::to_owned),
+        // Only an environment presence marker can nominate a new runtime reference.
+        client_secret_ref: env
+            .get("BOTAGENT_OFFICIAL_APP_SECRET")
+            .map(|_| "${QQ_OFFICIAL_CLIENT_SECRET}".to_owned()),
+        ..QqOfficialConfig::default()
+    };
+    if let Some(url) = env.get("BOTAGENT_OFFICIAL_API_BASE") {
+        if trusted_qq_api_origin(url, &config) {
+            url.clone_into(&mut config.api_base);
+        } else {
+            plan.warn(
+                "untrusted_custom_endpoint_requires_explicit_opt_in",
+                "BOTAGENT_OFFICIAL_API_BASE",
+                1,
+            );
+        }
+    }
+    if let Some(url) = env.get("BOTAGENT_OFFICIAL_TOKEN_URL") {
+        if trusted_qq_token_origin(url) {
+            url.clone_into(&mut config.token_url);
+        } else {
+            plan.warn(
+                "untrusted_custom_endpoint_requires_explicit_opt_in",
+                "BOTAGENT_OFFICIAL_TOKEN_URL",
+                1,
+            );
+        }
+    }
+    config
+}
+
+pub(super) fn resolve(settings: &Json, env: &Environment, plan: &mut Plan) {
+    plan.config.channels.qq_official = qq_official(settings, env, plan);
+    if flag(settings, env, plan, "BOTAGENT_FEISHU", "FeishuEnabled") {
         plan.count("feishu_requires_webhook_cutover");
     }
     let mut config = FeishuConfig {

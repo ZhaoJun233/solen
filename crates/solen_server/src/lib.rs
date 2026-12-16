@@ -19,8 +19,8 @@
 )]
 
 mod control;
-mod feishu;
 mod reload;
+mod webhooks;
 use control::{AuthSnapshot, ControlFacade};
 use reload::ReloadGate;
 use solen_core::ports::MetricsAuthMode;
@@ -45,7 +45,8 @@ use aster_forge_runtime::{
 };
 use aster_forge_utils::time::{SystemClock, TimeSource};
 use solen_channels::{
-    ChannelRouter, LocalChannel, OneBotChannelDeps, OneBotV11Channel, ReservedWebhookSlot,
+    ChannelRouter, FeishuChannel, ImageFetcher, LocalChannel, OneBotChannelDeps, OneBotV11Channel,
+    QqOfficialChannel, QqOfficialDeps, media::GlobalMediaBudget,
 };
 use solen_control::{ControlPlaneState, ReadinessState, build_router};
 use solen_core::channel::ChannelKind;
@@ -171,7 +172,7 @@ pub struct PreparedServer {
     reminder_dispatcher: Option<Arc<ReminderDispatcher>>,
     #[cfg(feature = "reminders")]
     reminder_task: Option<(CancellationToken, JoinHandle<()>)>,
-    bot_refresh: Option<feishu::Refresh>,
+    bot_refresh: Option<webhooks::Refresh>,
     onebot_channel: Option<Arc<OneBotV11Channel>>,
     onebot_forward_task: Option<(CancellationToken, JoinHandle<()>)>,
     channel_router: ChannelRouter,
@@ -243,7 +244,7 @@ impl PreparedServer {
     /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, checkpoint, or metrics shutdown fails.
     pub async fn run(self) -> Result<(), ServerError> {
         let control_state = self.control_state;
-        let refresh = self.bot_refresh.map(feishu::Refresh::spawn);
+        let refresh = self.bot_refresh.map(webhooks::Refresh::spawn);
         let run_result = self.runtime.run().await;
         self.shutdown_token.cancel();
         control_state.mark_ready(ReadinessState::NotReady);
@@ -378,7 +379,14 @@ pub async fn prepare_server_with_config_path(
     storage_options: StorageOpenOptions,
     config_path: Option<&Path>,
 ) -> Result<PreparedServer, ServerError> {
-    prepare(config, time_source, storage_options, config_path, None).await
+    prepare(
+        config,
+        time_source,
+        storage_options,
+        config_path,
+        Synthetic::default(),
+    )
+    .await
 }
 
 /// Exercise the daemon with an in-process Feishu service and the normal security policy.
@@ -389,7 +397,44 @@ pub async fn prepare_server_with_synthetic_feishu(
     storage_options: StorageOpenOptions,
     api: Arc<dyn solen_channels::feishu::SyntheticApi>,
 ) -> Result<PreparedServer, ServerError> {
-    prepare(config, time_source, storage_options, None, Some(api)).await
+    prepare(
+        config,
+        time_source,
+        storage_options,
+        None,
+        Synthetic {
+            feishu: Some(api),
+            ..Synthetic::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct Synthetic {
+    feishu: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
+    qq: Option<Arc<dyn solen_channels::qq_official::SyntheticApi>>,
+}
+
+/// Exercise the real webhook and actor pipeline with an in-process QQ service.
+#[doc(hidden)]
+pub async fn prepare_server_with_synthetic_qq(
+    config: &SolenConfig,
+    time_source: Arc<dyn TimeSource>,
+    storage_options: StorageOpenOptions,
+    api: Arc<dyn solen_channels::qq_official::SyntheticApi>,
+) -> Result<PreparedServer, ServerError> {
+    prepare(
+        config,
+        time_source,
+        storage_options,
+        None,
+        Synthetic {
+            qq: Some(api),
+            ..Synthetic::default()
+        },
+    )
+    .await
 }
 
 async fn prepare(
@@ -397,7 +442,7 @@ async fn prepare(
     time_source: Arc<dyn TimeSource>,
     storage_options: StorageOpenOptions,
     config_path: Option<&Path>,
-    synthetic: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
+    synthetic: Synthetic,
 ) -> Result<PreparedServer, ServerError> {
     config.validate_with_policy(PortPolicy::AllowEphemeral)?;
     let storage =
@@ -415,7 +460,7 @@ async fn prepare(
         local_channel,
         channel_router,
         onebot_channel,
-        feishu,
+        hooks,
         sink,
     } = assemble_channels(config, &storage_arc, &time_source, synthetic).await?;
     let tool_registry = prepare_tools(config, &storage_arc, time_source.clone()).await?;
@@ -429,13 +474,7 @@ async fn prepare(
         outbound_map.clone(),
         Arc::clone(&time_source),
     ));
-    bind_channels(
-        &engine,
-        sink,
-        onebot_channel.as_ref(),
-        feishu.as_ref(),
-        config,
-    );
+    bind_channels(&engine, sink, onebot_channel.as_ref(), &hooks, config);
     let reload = Arc::new(ReloadGate::default());
     let facade = ControlFacade {
         storage: storage_arc.clone(),
@@ -458,7 +497,7 @@ async fn prepare(
         facade,
         &channel_router,
         onebot_channel.as_ref(),
-        feishu.as_ref(),
+        &hooks,
         time_source.clone(),
     )
     .await
@@ -473,7 +512,10 @@ async fn prepare(
         }
     };
 
-    let bot_refresh = if let Some(binding) = feishu {
+    if let Some(binding) = hooks.qq {
+        binding.activate(&shutdown_token);
+    }
+    let bot_refresh = if let Some(binding) = hooks.feishu {
         binding.start(&shutdown_token).await
     } else {
         None
@@ -506,39 +548,91 @@ async fn prepare(
     })
 }
 
+async fn require_credential(
+    store: &dyn SecretStore,
+    name: &str,
+    component: &'static str,
+) -> Result<(), ServerError> {
+    if name.is_empty()
+        || store.resolve(name).await?.is_none_or(|s| {
+            s.expose().trim().is_empty() || s.expose().chars().any(char::is_control)
+        })
+    {
+        return Err(SolenError::PolicyDenied {
+            component,
+            reason: "credential_unavailable",
+        }
+        .into());
+    }
+    Ok(())
+}
+struct Webhooks {
+    feishu: Option<Arc<webhooks::Binding<FeishuChannel>>>,
+    qq: Option<Arc<webhooks::Binding<QqOfficialChannel>>>,
+}
 struct Adapters {
     local_channel: LocalChannel,
     channel_router: ChannelRouter,
     onebot_channel: Option<Arc<OneBotV11Channel>>,
-    feishu: Option<Arc<feishu::Binding>>,
+    hooks: Webhooks,
     sink: Arc<EngineSink>,
 }
 async fn assemble_channels(
     config: &SolenConfig,
     storage_arc: &Arc<SolenStorage>,
     time_source: &Arc<dyn TimeSource>,
-    synthetic: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
+    synthetic: Synthetic,
 ) -> Result<Adapters, ServerError> {
     let local_channel = LocalChannel::new();
     let (mut channel_router, onebot_channel) =
         build_channel_router(config, &local_channel, storage_arc, time_source.clone())?;
     let sink = Arc::new(EngineSink(std::sync::OnceLock::new()));
-    let feishu = feishu::assemble(
+    let budget = GlobalMediaBudget::default();
+    let feishu = webhooks::assemble(
         &config.channels.feishu,
         storage_arc,
         time_source.clone(),
         sink.clone(),
         &mut channel_router,
-        synthetic,
+        budget.clone(),
+        synthetic.feishu,
     )
     .await?;
-    channel_router.register_webhook(Arc::new(ReservedWebhookSlot::qq_official()));
+    let q = &config.channels.qq_official;
+    let qq = if q.enabled {
+        require_credential(
+            storage_arc.as_ref(),
+            q.client_secret_ref.as_deref().unwrap_or_default(),
+            "qq_official",
+        )
+        .await?;
+        let mut channel = QqOfficialChannel::new(
+            q.clone(),
+            QqOfficialDeps {
+                secrets: storage_arc.clone(),
+                clock: time_source.clone(),
+                ingress: sink.clone(),
+                images: Arc::new(ImageFetcher::new()),
+                budget,
+            },
+        )?;
+        if let Some(api) = synthetic.qq {
+            channel.use_synthetic_api(api);
+        }
+        let channel = Arc::new(channel);
+        channel_router.register_outbound("QQ Official", channel.clone(), None);
+        channel_router.register_webhook(channel.clone());
+        Some(Arc::new(webhooks::Binding::new(channel, sink.clone())))
+    } else {
+        None
+    };
+    let hooks = Webhooks { feishu, qq };
 
     Ok(Adapters {
         local_channel,
         channel_router,
         onebot_channel,
-        feishu,
+        hooks,
         sink,
     })
 }
@@ -547,14 +641,20 @@ fn bind_channels(
     engine: &Arc<EngineRuntime>,
     sink: Arc<EngineSink>,
     onebot_channel: Option<&Arc<OneBotV11Channel>>,
-    feishu: Option<&Arc<feishu::Binding>>,
+    hooks: &Webhooks,
     config: &SolenConfig,
 ) {
     sink.0.get_or_init(|| Arc::downgrade(engine));
     if let Some(onebot) = onebot_channel {
         onebot.set_inbound_sink(sink);
     }
-    if let Some(adapter) = feishu {
+    if let Some(adapter) = &hooks.qq {
+        engine.register_enricher(
+            adapter.channel.clone(),
+            Duration::from_millis(config.channels.qq_official.enrichment_timeout_ms),
+        );
+    }
+    if let Some(adapter) = &hooks.feishu {
         engine.register_enricher(
             adapter.channel.clone(),
             Duration::from_millis(config.channels.feishu.enrichment_timeout_ms),
@@ -637,7 +737,7 @@ fn build_channel_router(
         router.register_outbound(
             "OneBot v11 Channel",
             Arc::clone(&adapter) as Arc<dyn ChannelOutboundPort>,
-            Some(Arc::clone(&adapter) as Arc<dyn ReadinessProbe>),
+            None,
         );
         Some(adapter)
     } else {
@@ -651,7 +751,7 @@ async fn setup_http_plane(
     facade: ControlFacade,
     channels: &ChannelRouter,
     onebot_channel: Option<&Arc<OneBotV11Channel>>,
-    feishu: Option<&Arc<feishu::Binding>>,
+    hooks: &Webhooks,
     time_source: Arc<dyn TimeSource>,
 ) -> Result<
     (
@@ -671,7 +771,10 @@ async fn setup_http_plane(
         &facade.engine,
         onebot_channel,
     );
-    if let Some(binding) = feishu {
+    if let Some(binding) = &hooks.qq {
+        probes.push(binding.clone());
+    }
+    if let Some(binding) = &hooks.feishu {
         probes.push(binding.clone());
     }
     let auth = AuthSnapshot::resolve(&config.server, facade.storage.as_ref()).await;
@@ -687,7 +790,10 @@ async fn setup_http_plane(
     {
         state = state.with_reverse_ws(port.clone() as Arc<dyn ReverseWsIngressPort>);
     }
-    if let Some(binding) = feishu {
+    if let Some(binding) = &hooks.qq {
+        state = state.with_webhook(binding.channel.clone())?;
+    }
+    if let Some(binding) = &hooks.feishu {
         state = state.with_webhook(binding.channel.clone())?;
     }
     let metrics = MetricsProvider::builder()

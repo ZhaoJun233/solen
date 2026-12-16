@@ -830,7 +830,7 @@ pub struct SolenConfig {
     pub engine: EngineSettings,
     /// Unified tool host, built-in tools, reminders, and MCP server definitions.
     pub tools: ToolsConfig,
-    /// IM channel adapters and reserved extension slots.
+    /// IM channel adapters.
     pub channels: ChannelsConfig,
 }
 
@@ -1392,13 +1392,7 @@ impl SolenConfig {
                 return Err(invalid_channel("duplicate channel mount"));
             }
         }
-        validate_webhooks(f, q, self.engine.inbound_dedup_ttl_secs)?;
-        if q.enabled {
-            return Err(invalid_channel(
-                "QQ Official webhook adapter is reserved and cannot be enabled",
-            ));
-        }
-        Ok(())
+        validate_webhooks(f, q, self.engine.inbound_dedup_ttl_secs)
     }
 
     fn validate_tools(&self) -> Result<(), ConfigError> {
@@ -1564,6 +1558,30 @@ pub fn trusted_feishu_origin(url: &str) -> bool {
     validate_origin(url, &["open.feishu.cn", "open.larksuite.com"]).is_ok()
 }
 
+/// Only the legacy sandbox may import the sandbox hostname.
+#[must_use]
+pub fn trusted_qq_api_origin(url: &str, config: &QqOfficialConfig) -> bool {
+    validate_origin(
+        url,
+        if config.sandbox {
+            &[
+                "api.bot.qq.com",
+                "api.sgroup.qq.com",
+                "sandbox.api.sgroup.qq.com",
+            ]
+        } else {
+            &["api.bot.qq.com", "api.sgroup.qq.com"]
+        },
+    )
+    .is_ok()
+}
+
+/// Credential exchange has a smaller trust set than message delivery.
+#[must_use]
+pub fn trusted_qq_token_origin(url: &str) -> bool {
+    validate_origin(url, &["api.bot.qq.com", "bots.qq.com"]).is_ok()
+}
+
 fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result<(), ConfigError> {
     if f.mode != "webhook"
         || !(30..=600).contains(&f.replay_window_secs)
@@ -1599,28 +1617,12 @@ fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result
     } else if !trusted_feishu_origin(&f.api_base) {
         return Err(invalid_channel("invalid or untrusted Feishu endpoint"));
     }
-    validate_origin(
-        &q.api_base,
-        if q.allow_custom_endpoints {
-            &[]
-        } else if q.sandbox {
-            &[
-                "api.bot.qq.com",
-                "api.sgroup.qq.com",
-                "sandbox.api.sgroup.qq.com",
-            ]
-        } else {
-            &["api.bot.qq.com", "api.sgroup.qq.com"]
-        },
-    )?;
-    validate_origin(
-        &q.token_url,
-        if q.allow_custom_endpoints {
-            &[]
-        } else {
-            &["api.bot.qq.com", "bots.qq.com"]
-        },
-    )?;
+    if q.allow_custom_endpoints {
+        validate_origin(&q.api_base, &[])?;
+        validate_origin(&q.token_url, &[])?;
+    } else if !trusted_qq_api_origin(&q.api_base, q) || !trusted_qq_token_origin(&q.token_url) {
+        return Err(invalid_channel("invalid or untrusted QQ endpoint"));
+    }
     for value in [
         &f.app_secret_ref,
         &f.encrypt_key_ref,
@@ -2133,13 +2135,16 @@ mod tests {
         assert!(cfg.validate_channels().is_ok());
         cfg.channels.feishu.enabled = false;
         cfg.channels.qq_official.enabled = true;
-        assert!(
-            cfg.validate_channels()
-                .expect_err("QQ still reserved")
-                .to_string()
-                .contains("reserved")
-        );
+        cfg.engine.inbound_dedup_ttl_secs = 7199;
+        assert!(cfg.validate_channels().is_err());
+        cfg.engine.inbound_dedup_ttl_secs = 7200;
+        cfg.validate_channels().expect("QQ retention floor");
+        let reference = cfg.channels.qq_official.client_secret_ref.take();
+        assert!(cfg.validate_channels().is_err());
+        cfg.channels.qq_official.client_secret_ref = reference;
+        cfg.engine.inbound_dedup_ttl_secs = 28_800;
         cfg.channels.feishu.enabled = true;
+        cfg.validate_channels().expect("distinct webhook mounts");
         cfg.channels.qq_official.webhook_path = "/hook-a".into();
         assert!(
             cfg.validate_channels()

@@ -3,6 +3,8 @@
 mod boundaries;
 #[path = "cases/feishu.rs"]
 mod feishu;
+#[path = "cases/qq_official.rs"]
+mod qq_official;
 #[path = "cases/regressions.rs"]
 mod regressions;
 use aster_forge_utils::time::SystemClock;
