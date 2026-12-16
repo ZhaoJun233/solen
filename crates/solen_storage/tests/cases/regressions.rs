@@ -64,6 +64,91 @@ async fn filtered_history_cannot_return_through_scoped_cache() {
 }
 
 #[tokio::test]
+async fn platform_wildcards_never_become_global_rules() {
+    for db in [true, false] {
+        let sql = if db {
+            r#"PRAGMA user_version=20;
+            CREATE TABLE settings(json TEXT,updated_unix INTEGER);
+            INSERT INTO settings VALUES('{"MessageWhitelist":"*,all,ALL,10001","WhitelistPrivates":"*,all,ALL,10002","OfficialWhitelistGroups":"*,all,ALL,group_a","OfficialWhitelistPrivates":"*,all,ALL,user_a","FeishuWhitelist":"*,all,ALL,chat_a","FeishuWhitelistPrivates":"*,all,ALL,peer_a"}',1);"#
+        } else {
+            "PRAGMA user_version=20;"
+        };
+        let (root, mut spec) = fixture(sql).await;
+        let env = root.path().join("rules.env");
+        std::fs::write(&env, if db { "BOTAGENT_WHITELIST_GROUPS=10003\nBOTAGENT_OFFICIAL_WHITELIST_PRIVATES=user_b\n" } else {
+            "BOTAGENT_WHITELIST=*,all,ALL,10001\nBOTAGENT_WHITELIST_PRIVATES=*,all,ALL,10002\nBOTAGENT_OFFICIAL_WHITELIST_GROUPS=*,all,ALL,group_a\nBOTAGENT_OFFICIAL_WHITELIST_PRIVATES=*,all,ALL,user_a\nBOTAGENT_FEISHU_WHITELIST_GROUPS=*,all,ALL,chat_a\nBOTAGENT_FEISHU_WHITELIST_PRIVATES=*,all,ALL,peer_a\n"
+        }).expect("environment");
+        spec.source_env = Some(env);
+        spec.mode = MigrationMode::Apply;
+        let report = run(&spec).await.expect("apply");
+        for code in [
+            "private_wildcard_whitelist_not_migrated",
+            "official_wildcard_whitelist_not_migrated",
+            "feishu_wildcard_whitelist_not_migrated",
+        ] {
+            assert_eq!(report.counters.get(code), Some(&6), "{code}");
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == code && w.detail == 6)
+            );
+        }
+        let store = open(&spec).await;
+        assert_eq!(scalar(&store, "SELECT count(*) FROM access_rules").await, 6);
+        assert_eq!(scalar(&store,"SELECT count(*) FROM access_rules WHERE scope_key IN ('group:10001','dm:10002','official:group:group_a','official:dm:user_a','feishu:group:chat_a','feishu:dm:peer_a') AND principal_id='*' AND role='member'").await,6);
+        store.checkpoint_and_close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn official_grants_require_unique_app_and_kind_and_drop_privileges() {
+    let (_root,mut spec) = fixture(r#"PRAGMA user_version=20;
+        CREATE TABLE settings(json TEXT,updated_unix INTEGER);
+        INSERT INTO settings VALUES('{"OfficialAppId":"10001","OfficialWhitelistGroups":"11,12,13,14,15,16,17","OfficialWhitelistPrivates":"17"}',1);
+        CREATE TABLE official_aliases(alias INTEGER,app_id TEXT,kind TEXT,openid TEXT);
+        INSERT INTO official_aliases VALUES(11,'10001','group','group_a'),(12,'10002','group','wrong_app'),(13,'10001','group','one'),(13,'10001','group','two'),(14,'10001','group','*'),(15,'10001','group','10001'),(17,'10001','dm','user_a');
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+        INSERT INTO meta VALUES('configuration_access_roles','{"version":1,"entries":[
+            {"key":{"platformId":"qq.official","scopeConversationKey":"OffiCIAL:group:11","nativeUserId":"member_a"},"role":4},
+            {"key":{"scopeConversationKey":"official:private:17","nativeUserId":"17"},"role":3},
+            {"key":{"scopeConversationKey":"official:group:11","nativeUserId":"17"},"role":4},
+            {"key":{"scopeConversationKey":"official:group:11","accountScope":"10002","nativeUserId":"other"},"role":4}
+        ]}');"#).await;
+    spec.mode = MigrationMode::Apply;
+    let report = run(&spec).await.expect("apply");
+    assert_eq!(
+        report.counters.get("official_alias_unmapped_skipped"),
+        Some(&8)
+    );
+    assert_eq!(
+        report.counters.get("official_role_demoted_to_member"),
+        Some(&2)
+    );
+    let store = open(&spec).await;
+    assert_eq!(scalar(&store, "SELECT count(*) FROM access_rules").await, 4);
+    assert_eq!(scalar(&store,"SELECT count(*) FROM access_rules WHERE role='member' AND ((scope_key='official:group:group_a' AND principal_id IN ('*','member_a')) OR (scope_key='official:dm:user_a' AND principal_id IN ('*','user_a')))").await,4);
+    store.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
+async fn official_aliases_without_a_verified_source_are_skipped() {
+    let (root, mut spec) = fixture("PRAGMA user_version=20;").await;
+    let env = root.path().join("aliases.env");
+    std::fs::write(&env,"BOTAGENT_OFFICIAL_APP_ID=10001\nBOTAGENT_OFFICIAL_WHITELIST_GROUPS=10001\nBOTAGENT_OFFICIAL_WHITELIST_PRIVATES=10002\n").expect("env");
+    spec.source_env = Some(env);
+    spec.mode = MigrationMode::Apply;
+    let report = run(&spec).await.expect("apply");
+    assert_eq!(
+        report.counters.get("official_alias_unmapped_skipped"),
+        Some(&2)
+    );
+    let store = open(&spec).await;
+    assert_eq!(scalar(&store, "SELECT count(*) FROM access_rules").await, 0);
+    store.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
 async fn all_memory_identity_representations_must_agree() {
     let (_root, mut spec) = fixture(r#"PRAGMA user_version=20;
     CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
@@ -80,8 +165,12 @@ async fn all_memory_identity_representations_must_agree() {
     spec.mode = MigrationMode::Apply;
     let report = run(&spec).await.expect("filtered");
     let store = open(&spec).await;
-    assert_eq!(scalar(&store, "SELECT COUNT(*) FROM memory_facts").await, 3);
-    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM memory_facts WHERE content='mixed' OR (content='official' AND scope_key NOT LIKE 'official:%')").await,0);
+    assert_eq!(scalar(&store, "SELECT COUNT(*) FROM memory_facts").await, 2);
+    assert_eq!(scalar(&store,"SELECT COUNT(*) FROM memory_facts WHERE content IN ('mixed','official') OR scope_key LIKE 'official:%'").await,0);
+    assert_eq!(
+        report.counters.get("official_memory_fact_skipped"),
+        Some(&1)
+    );
     assert_eq!(report.counters.get("invalid_memory_source"), Some(&6));
     store.checkpoint_and_close().await.expect("close");
 }

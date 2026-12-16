@@ -101,23 +101,7 @@ async fn first(db: &DatabaseConnection, sql: &str) -> Result<QueryResult> {
         .ok_or(Error::CorruptSourceDatabase)
 }
 
-pub(super) async fn inspect<'a>(
-    db: &'a DatabaseConnection,
-    report: &mut MigrationReport,
-) -> Result<Source<'a>> {
-    if text(
-        &first(db, "PRAGMA integrity_check(1)").await?,
-        "integrity_check",
-    )? != "ok"
-    {
-        return Err(Error::CorruptSourceDatabase);
-    }
-    let version = number(&first(db, "PRAGMA user_version").await?, "user_version")?;
-    if !(14..=20).contains(&version) {
-        return Err(Error::UnsupportedVersion);
-    }
-    report.source_schema_version =
-        u32::try_from(version).map_err(|_err| Error::UnsupportedVersion)?;
+fn initialize_dispositions(report: &mut MigrationReport) {
     for (bucket, tables) in [
         ("core", LEGACY_CORE_TABLES),
         ("auxiliary", LEGACY_AUX_TABLES),
@@ -144,6 +128,26 @@ pub(super) async fn inspect<'a>(
             );
         }
     }
+}
+
+pub(super) async fn inspect<'a>(
+    db: &'a DatabaseConnection,
+    report: &mut MigrationReport,
+) -> Result<Source<'a>> {
+    if text(
+        &first(db, "PRAGMA integrity_check(1)").await?,
+        "integrity_check",
+    )? != "ok"
+    {
+        return Err(Error::CorruptSourceDatabase);
+    }
+    let version = number(&first(db, "PRAGMA user_version").await?, "user_version")?;
+    if !(14..=20).contains(&version) {
+        return Err(Error::UnsupportedVersion);
+    }
+    report.source_schema_version =
+        u32::try_from(version).map_err(|_err| Error::UnsupportedVersion)?;
+    initialize_dispositions(report);
     let mut present = BTreeSet::new();
     let tables = query(db,
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
@@ -165,7 +169,24 @@ pub(super) async fn inspect<'a>(
             "n",
         )?
         .unsigned_abs();
-        if let Some(disposition) = report.source_tables.get_mut(&table) {
+        // Optional, typed export only. Never infer an identity from a sidecar or a bare alias.
+        if table == "official_aliases" {
+            report.source_tables.insert(
+                table.clone(),
+                SourceTableDisposition {
+                    bucket: "auxiliary",
+                    status: "present",
+                    row_count: count,
+                    reason: "official_identity_lookup",
+                },
+            );
+            if ["alias", "app_id", "kind", "openid"]
+                .iter()
+                .all(|name| columns.contains(*name))
+            {
+                present.insert(table);
+            }
+        } else if let Some(disposition) = report.source_tables.get_mut(&table) {
             disposition.row_count = count;
             disposition.status = "present";
             present.insert(table);
@@ -238,6 +259,7 @@ impl Source<'_> {
                 let value = match key {
                     "unified_memory_snapshot"
                     | "scheduler:jobs:v1"
+                    | "configuration_access_roles"
                     | "configuration_conversation_profiles" => checked_json(&raw, key)?,
                     _ => serde_json::from_str(&raw).map_err(|_err| json_error(key))?,
                 };
@@ -283,7 +305,7 @@ impl Source<'_> {
         let rows = self.rows("settings", "json,updated_unix").await?;
         match rows.as_slice() {
             [] => Ok(Json::Null),
-            [row] => serde_json::from_str::<Json>(&text(row, "json")?)
+            [row] => checked_json(&text(row, "json")?, "settings")
                 .ok()
                 .filter(Json::is_object)
                 .ok_or(Error::InvalidConfig),

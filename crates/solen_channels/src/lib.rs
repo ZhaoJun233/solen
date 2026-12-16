@@ -185,6 +185,12 @@ impl ChannelOutboundPort for LocalChannel {
         message: &'a OutboundMessage,
     ) -> BoxFuture<'a, Result<Option<String>, SolenError>> {
         Box::pin(async move {
+            if message.conversation_key.is_official() {
+                return Err(SolenError::PolicyDenied {
+                    component: "local",
+                    reason: "official_domain_forbidden",
+                });
+            }
             let id = self.seq.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut guard) = self.delivered.lock() {
                 guard.push(message.clone());
@@ -233,6 +239,15 @@ mod tests {
         let fut = ch.send(&outbound);
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
+        let forbidden = OutboundMessage {
+            conversation_key: solen_core::channel::ConversationKey::parse("OfFiCiAl:dm:10001")
+                .expect("key"),
+            ..outbound.clone()
+        };
+        assert!(matches!(
+            ch.send(&forbidden).as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(solen_core::error::SolenError::PolicyDenied { .. }))
+        ));
         let mut pinned = fut;
         match pinned.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(Ok(Some(msg_id))) => {

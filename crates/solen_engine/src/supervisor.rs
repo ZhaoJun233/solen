@@ -18,8 +18,8 @@ use solen_core::policy::{
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRecord, ConversationRepo,
     InboundMessage, LlmMessage, LlmProviderPort, LlmResponse, LlmStreamSink, LlmToolCall,
-    MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage, ToolCallContext,
-    ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
+    MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage, ToolAuthorizationContext,
+    ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
 };
 use solen_core::redaction::redact_text_shape;
 use tokio::sync::{Notify, Semaphore, oneshot};
@@ -1033,32 +1033,33 @@ fn visible_tools_for_turn(
     shared: &ActorSharedContext,
     head: &TurnWork,
     merged_inbound: &InboundMessage,
-) -> Vec<ToolSpec> {
+) -> (u64, Vec<ToolSpec>) {
     let direct_allowlist = if head.direct_allowlisted {
         DirectAllowlist::Allowlisted
     } else {
         DirectAllowlist::NotAllowlisted
     };
-    shared.ports.tools.as_ref().map_or_else(Vec::new, |reg| {
-        reg.list_for_scope(&merged_inbound.conversation_key, head.role)
-            .into_iter()
-            .filter(|spec| {
-                let grant = if head.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
-                    ToolGrant::ExplicitlyAllowed
-                } else {
-                    ToolGrant::NotGranted
-                };
-                evaluate_tool_access(&ToolAccessRequest {
-                    conversation_key: &merged_inbound.conversation_key,
-                    role: head.role,
-                    chat_visibility: merged_inbound.visibility,
-                    direct_allowlist,
-                    tool_mutability: spec.mutability,
-                    tool_grant: grant,
-                }) == ToolAccessDecision::Allow
-            })
-            .collect()
-    })
+    let Some(reg) = &shared.ports.tools else {
+        return (0, Vec::new());
+    };
+    let (version, mut specs) =
+        reg.list_for_scope_versioned(&merged_inbound.conversation_key, head.role);
+    specs.retain(|spec| {
+        let grant = if head.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
+            ToolGrant::ExplicitlyAllowed
+        } else {
+            ToolGrant::NotGranted
+        };
+        evaluate_tool_access(&ToolAccessRequest {
+            conversation_key: &merged_inbound.conversation_key,
+            role: head.role,
+            chat_visibility: merged_inbound.visibility,
+            direct_allowlist,
+            tool_mutability: spec.mutability,
+            tool_grant: grant,
+        }) == ToolAccessDecision::Allow
+    });
+    (version, specs)
 }
 
 async fn execute_batch_turn(
@@ -1136,7 +1137,7 @@ async fn execute_batch_turn(
         }
     };
 
-    let visible_tools = visible_tools_for_turn(shared, head, &merged_inbound);
+    let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, head, &merged_inbound);
     let assembled = assemble_context(
         &shared.settings,
         existing_conv,
@@ -1150,8 +1151,14 @@ async fn execute_batch_turn(
     if is_muted(shared, &merged_inbound.conversation_key).await? {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
     }
-    let llm_result =
-        run_llm_and_tool_loop(shared, head, assembled.request, head.sink.as_deref()).await;
+    let llm_result = run_llm_and_tool_loop(
+        shared,
+        head,
+        assembled.request,
+        snapshot_version,
+        head.sink.as_deref(),
+    )
+    .await;
     drop(permit);
 
     finalize_turn(
@@ -1220,7 +1227,7 @@ enum ClassifiedToolCall {
     Allowed {
         index: usize,
         call: LlmToolCall,
-        mutability: ToolMutability,
+        auth: ToolAuthorizationContext,
     },
 }
 
@@ -1228,6 +1235,7 @@ async fn run_llm_and_tool_loop(
     shared: &ActorSharedContext,
     work: &TurnWork,
     mut request: solen_core::ports::LlmRequest,
+    snapshot_version: u64,
     sink: Option<&dyn LlmStreamSink>,
 ) -> Result<LlmResponse, SolenError> {
     let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
@@ -1261,11 +1269,11 @@ async fn run_llm_and_tool_loop(
             let Some(registry) = shared.ports.tools.as_ref() else {
                 return Ok(response);
             };
-            let available = registry.list_for_scope(&work.inbound.conversation_key, work.role);
             let tool_outputs = execute_tool_round(
                 registry,
                 work,
-                &available,
+                &request.tools,
+                snapshot_version,
                 &response.tool_calls,
                 read_concurrency,
                 &budget_token,
@@ -1324,6 +1332,7 @@ async fn execute_tool_round(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
     available: &[ToolSpec],
+    snapshot_version: u64,
     calls: &[LlmToolCall],
     read_concurrency: usize,
     cancel_token: &CancellationToken,
@@ -1356,14 +1365,20 @@ async fn execute_tool_round(
             ToolAccessDecision::Allow => classified.push(ClassifiedToolCall::Allowed {
                 index,
                 call: call.clone(),
-                mutability,
+                auth: ToolAuthorizationContext {
+                    snapshot_version,
+                    chat_visibility: work.inbound.visibility,
+                    direct_allowlist,
+                    tool_grant: grant,
+                    expected_mutability: mutability,
+                },
             }),
             ToolAccessDecision::Deny(_) => classified.push(ClassifiedToolCall::Denied(index)),
         }
     }
 
     let mut ordered_results: Vec<Option<String>> = vec![None; calls.len()];
-    let mut pending_reads: Vec<(usize, LlmToolCall)> = Vec::new();
+    let mut pending_reads: Vec<(usize, LlmToolCall, ToolAuthorizationContext)> = Vec::new();
 
     for item in classified {
         match item {
@@ -1372,18 +1387,12 @@ async fn execute_tool_round(
                     *slot = Some("Tool invocation denied by access policy.".to_owned());
                 }
             }
-            ClassifiedToolCall::Allowed {
-                index,
-                call,
-                mutability: ToolMutability::ReadOnly,
-            } => {
-                pending_reads.push((index, call));
+            ClassifiedToolCall::Allowed { index, call, auth }
+                if auth.expected_mutability == ToolMutability::ReadOnly =>
+            {
+                pending_reads.push((index, call, auth));
             }
-            ClassifiedToolCall::Allowed {
-                index,
-                call,
-                mutability: ToolMutability::Mutating,
-            } => {
+            ClassifiedToolCall::Allowed { index, call, auth } => {
                 // Flush preceding read-only wave before executing any mutating tool serially.
                 flush_read_wave(
                     registry,
@@ -1394,7 +1403,7 @@ async fn execute_tool_round(
                     &mut ordered_results,
                 )
                 .await?;
-                let text = invoke_single_tool(registry, work, &call, cancel_token).await?;
+                let text = invoke_single_tool(registry, work, &call, auth, cancel_token).await?;
                 if let Some(slot) = ordered_results.get_mut(index) {
                     *slot = Some(text);
                 }
@@ -1421,7 +1430,7 @@ async fn execute_tool_round(
 async fn flush_read_wave(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
-    pending_reads: &mut Vec<(usize, LlmToolCall)>,
+    pending_reads: &mut Vec<(usize, LlmToolCall, ToolAuthorizationContext)>,
     read_concurrency: usize,
     cancel_token: &CancellationToken,
     ordered_results: &mut [Option<String>],
@@ -1431,8 +1440,8 @@ async fn flush_read_wave(
     }
     let batch = std::mem::take(pending_reads);
     if batch.len() == 1 {
-        if let Some((index, call)) = batch.into_iter().next() {
-            let text = invoke_single_tool(registry, work, &call, cancel_token).await?;
+        if let Some((index, call, auth)) = batch.into_iter().next() {
+            let text = invoke_single_tool(registry, work, &call, auth, cancel_token).await?;
             if let Some(slot) = ordered_results.get_mut(index) {
                 *slot = Some(text);
             }
@@ -1442,7 +1451,7 @@ async fn flush_read_wave(
 
     let limiter = Arc::new(Semaphore::new(read_concurrency.max(1)));
     let mut join_set: JoinSet<Result<(usize, String), SolenError>> = JoinSet::new();
-    for (index, call) in batch {
+    for (index, call, auth) in batch {
         let reg = Arc::clone(registry);
         let sem = Arc::clone(&limiter);
         let conv_key = work.inbound.conversation_key.clone();
@@ -1459,6 +1468,7 @@ async fn flush_read_wave(
                 },
             };
             let ctx = ToolCallContext {
+                authorization: Some(auth),
                 conversation_key: conv_key,
                 caller_role: role,
                 caller_id,
@@ -1498,9 +1508,11 @@ async fn invoke_single_tool(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
     call: &LlmToolCall,
+    auth: ToolAuthorizationContext,
     cancel_token: &CancellationToken,
 ) -> Result<String, SolenError> {
     let ctx = ToolCallContext {
+        authorization: Some(auth),
         conversation_key: work.inbound.conversation_key.clone(),
         caller_role: work.role,
         caller_id: work.inbound.sender_id.clone(),

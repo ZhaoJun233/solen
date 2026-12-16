@@ -894,6 +894,7 @@ mod tests {
         assert!(!format!("{empty_provider:?}").contains("sk-mcp-secret-10001"));
 
         let ctx = ToolCallContext {
+            authorization: None,
             conversation_key: ConversationKey::parse("local:mcp-test").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),
@@ -1059,6 +1060,7 @@ mod tests {
         .await
         .expect("connect keepalive sse mcp");
         let ctx = ToolCallContext {
+            authorization: None,
             conversation_key: ConversationKey::parse("local:sse-keepalive").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),

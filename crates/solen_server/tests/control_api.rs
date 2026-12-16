@@ -148,7 +148,7 @@ async fn seed(storage: &SolenStorage) {
     for (scope, text) in [
         ("local:a", "coffee first"),
         ("local:a", "coffee second"),
-        ("OFFICIAL:group:10001", "coffee isolated"),
+        ("local:b", "coffee isolated"),
     ] {
         storage
             .write_fact(&MemoryFact {
@@ -384,6 +384,8 @@ async fn access_rules_guard_global_and_mixed_case_official_writes() {
         ("*", true, "fetch_doc", 403),
         ("OffICIal:group:10001", true, "fetch_doc", 403),
         ("official:group:10001", false, "reminder", 403),
+        ("OffICIal:dm:10001", false, "unknown_tool", 403),
+        ("OffICIal:dm:10001", false, "fetch_doc", 200),
         ("OFFICIAL:group:10001", false, "memory_write", 403),
         ("local:a", false, "!", 400),
         ("local:a", true, "memory_write", 200),
@@ -391,6 +393,40 @@ async fn access_rules_guard_global_and_mixed_case_official_writes() {
     ] {
         let rule = json!({"scope_key":scope,"principal_id":"*","role":"member","direct_allowlisted":direct,"allowed_tools":[tool]});
         check(app.request("PUT", "/access-rules").json(&rule), expected).await;
+    }
+    for scope in [
+        "official:group:10001",
+        "OfFiCiAL:dm:10001",
+        "OFFICIAL:group:10001",
+        "local:role",
+    ] {
+        for role in ["owner", "admin", "member", "blocked"] {
+            let denied = scope != "local:role" && matches!(role, "owner" | "admin");
+            let rule = json!({"scope_key":scope,"principal_id":"*","role":role,"direct_allowlisted":false,"allowed_tools":[]});
+            let result = check(
+                app.request("PUT", "/access-rules").json(&rule),
+                if denied { 403 } else { 200 },
+            )
+            .await;
+            if denied {
+                assert_eq!(
+                    result.pointer("/error/code"),
+                    Some(&json!("official_domain_forbidden"))
+                );
+            }
+        }
+    }
+    for suffix in ["", "&q=coffee"] {
+        let error = app
+            .get(
+                &format!("/memory/facts?scope_key=OfFiCial:group:10001{suffix}"),
+                403,
+            )
+            .await;
+        assert_eq!(
+            error.pointer("/error/code"),
+            Some(&json!("official_memory_read_forbidden"))
+        );
     }
     let rules = app.get("/access-rules?scope_key=local:a", 200).await;
     assert_eq!(
@@ -561,6 +597,24 @@ async fn runtime_capabilities_and_reminder_scope_follow_both_feature_sets() {
         );
     }
     assert_eq!(status.pointer("/providers/0/id"), Some(&json!("test")));
+    for (method, path) in [
+        ("GET", "/reminders?conversation_key=OFFICIAL:dm:10001"),
+        (
+            "DELETE",
+            "/reminders?conversation_key=OfFicial:dm:10001&id=job",
+        ),
+    ] {
+        let enabled = cfg!(feature = "reminders");
+        let result = check(app.request(method, path), if enabled { 403 } else { 501 }).await;
+        assert_eq!(
+            result.pointer("/error/code"),
+            Some(&json!(if enabled {
+                "official_reminder_forbidden"
+            } else {
+                "feature_disabled"
+            }))
+        );
+    }
     let path = "/reminders?conversation_key=local:a";
     if cfg!(feature = "reminders") {
         assert_eq!(

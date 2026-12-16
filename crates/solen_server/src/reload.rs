@@ -135,7 +135,7 @@ async fn reload(
                 code: "invalid_request",
                 message: "Invalid tool descriptors".into(),
             },
-            ToolRegistryError::LockPoisoned => internal(),
+            ToolRegistryError::LockPoisoned | ToolRegistryError::GenerationExhausted => internal(),
         })?;
     Ok(ReloadResult {
         reloaded: true,

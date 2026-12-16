@@ -688,6 +688,12 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
+            if scope_key.is_official() {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "official_memory_read_forbidden",
+                });
+            }
             let rows=self.reader().query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
                 "SELECT id, scope_key, subject_id, category, content, updated_unix FROM memory_facts WHERE scope_key = ? ORDER BY updated_unix DESC, id DESC LIMIT ?",
                 [scope_key.as_str().into(),page_limit(limit)?.into()])).await.map_err(map_sea_err)?;
@@ -803,6 +809,12 @@ impl MemoryRepo for SolenStorage {
 
     fn write_fact<'a>(&'a self, fact: &'a MemoryFact) -> BoxFuture<'a, Result<i64, SolenError>> {
         Box::pin(async move {
+            if fact.scope_key.is_official() {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "official_memory_write_forbidden",
+                });
+            }
             let fact = fact.clone();
             with_transaction_retrying(
                 self.handles.writer(),
@@ -851,6 +863,12 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
+            if scope_key.is_official() {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "official_memory_read_forbidden",
+                });
+            }
             let limit_i64 = page_limit(limit)?;
             if query.len() > 256 {
                 return Err(SolenError::Permanent {
@@ -1393,6 +1411,12 @@ impl ReminderStorePort for SolenStorage {
         job: &'a NewScheduledJob,
     ) -> BoxFuture<'a, Result<ScheduledJob, SolenError>> {
         Box::pin(async move {
+            if job.conversation_key.is_official() {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "official_reminder_forbidden",
+                });
+            }
             if job.schedule_kind == ScheduleKind::Cron {
                 let expr = job
                     .cron_expr
@@ -1530,7 +1554,7 @@ impl ReminderStorePort for SolenStorage {
                 return Ok(Vec::new());
             }
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-            with_transaction_retrying(
+            let (claimed, disabled) = with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
                 |Attempt { txn, .. }| {
@@ -1551,76 +1575,49 @@ impl ReminderStorePort for SolenStorage {
                             .map_err(driver_db_err)?;
 
                         let mut claimed = Vec::with_capacity(rows.len());
+                        let mut disabled = 0usize;
                         for row in rows {
                             let mut job = decode_scheduled_job_db(&row)?;
-                            match job.schedule_kind {
-                                ScheduleKind::Once => {
-                                    txn.execute_raw(Statement::from_sql_and_values(
-                                        DatabaseBackend::Sqlite,
-                                        "UPDATE scheduled_jobs \
-                                         SET enabled = 0, last_run_at = ?, updated_at = ? \
-                                         WHERE id = ? AND enabled = 1",
-                                        vec![now_unix.into(), now_unix.into(), job.id.clone().into()],
-                                    ))
-                                    .await
-                                    .map_err(driver_db_err)?;
-                                    job.enabled = false;
-                                    job.last_run_at = Some(now_unix);
-                                    job.updated_at = now_unix;
-                                }
-                                ScheduleKind::Cron => {
-                                    let next_ts = job
-                                        .cron_expr
-                                        .as_deref()
-                                        .and_then(|raw| CronExpr::parse(raw).ok())
-                                        .and_then(|expr| expr.next_after(now_unix));
-                                    if let Some(next_run) = next_ts {
-                                        txn.execute_raw(Statement::from_sql_and_values(
-                                            DatabaseBackend::Sqlite,
-                                            "UPDATE scheduled_jobs \
-                                             SET next_run_at = ?, last_run_at = ?, updated_at = ? \
-                                             WHERE id = ? AND enabled = 1",
-                                            vec![
-                                                next_run.into(),
-                                                now_unix.into(),
-                                                now_unix.into(),
-                                                job.id.clone().into(),
-                                            ],
-                                        ))
-                                        .await
-                                        .map_err(driver_db_err)?;
-                                        job.next_run_at = next_run;
-                                        job.last_run_at = Some(now_unix);
-                                        job.updated_at = now_unix;
-                                    } else {
-                                        txn.execute_raw(Statement::from_sql_and_values(
-                                            DatabaseBackend::Sqlite,
-                                            "UPDATE scheduled_jobs \
-                                             SET enabled = 0, last_run_at = ?, updated_at = ? \
-                                             WHERE id = ? AND enabled = 1",
-                                            vec![
-                                                now_unix.into(),
-                                                now_unix.into(),
-                                                job.id.clone().into(),
-                                            ],
-                                        ))
-                                        .await
-                                        .map_err(driver_db_err)?;
-                                        job.enabled = false;
-                                        job.last_run_at = Some(now_unix);
-                                        job.updated_at = now_unix;
-                                    }
-                                }
+                            if job.conversation_key.is_official() {
+                                txn.execute_raw(Statement::from_sql_and_values(
+                                    DatabaseBackend::Sqlite,
+                                    "UPDATE scheduled_jobs SET enabled = 0, updated_at = ? WHERE id = ? AND enabled = 1",
+                                    [now_unix.into(), job.id.into()],
+                                )).await.map_err(driver_db_err)?;
+                                disabled = disabled.saturating_add(1);
+                                continue;
                             }
+                            let next = match job.schedule_kind {
+                                ScheduleKind::Once => None,
+                                ScheduleKind::Cron => job.cron_expr.as_deref()
+                                    .and_then(|raw| CronExpr::parse(raw).ok())
+                                    .and_then(|expr| expr.next_after(now_unix)),
+                            };
+                            job.enabled = next.is_some();
+                            job.next_run_at = next.unwrap_or(job.next_run_at);
+                            job.last_run_at = Some(now_unix);
+                            job.updated_at = now_unix;
+                            txn.execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "UPDATE scheduled_jobs SET enabled = ?, next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ? AND enabled = 1",
+                                [job.enabled.into(), job.next_run_at.into(), now_unix.into(), now_unix.into(), job.id.clone().into()],
+                            )).await.map_err(driver_db_err)?;
                             claimed.push(job);
                         }
-                        Ok::<Vec<ScheduledJob>, DbError>(claimed)
+                        Ok::<_, DbError>((claimed, disabled))
                     })
                 },
                 DbError::is_retryable,
             )
             .await
-            .map_err(|err| map_db_err(&err))
+            .map_err(|err| map_db_err(&err))?;
+            if disabled > 0 {
+                aster_forge_logging::warn!(
+                    disabled_legacy_official_jobs = disabled,
+                    "disabled legacy official reminders"
+                );
+            }
+            Ok(claimed)
         })
     }
 }

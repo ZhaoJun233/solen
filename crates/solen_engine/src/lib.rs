@@ -562,6 +562,10 @@ mod tests {
             query: &'a str,
             limit: usize,
         ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
+            assert!(
+                !scope_key.is_official(),
+                "official turns must skip memory recall"
+            );
             Box::pin(async move {
                 let guard = self.facts.lock().expect("lock");
                 Ok(guard
@@ -1412,6 +1416,13 @@ mod tests {
     }
 
     impl ToolRegistryPort for MockToolRegistry {
+        fn list_for_scope_versioned(
+            &self,
+            key: &ConversationKey,
+            role: PrincipalRole,
+        ) -> (u64, Vec<ToolSpec>) {
+            (17, self.list_for_scope(key, role))
+        }
         fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
             vec![
                 ToolSpec {
@@ -1438,6 +1449,20 @@ mod tests {
             _args_json: serde_json::Value,
         ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
             Box::pin(async move {
+                let auth = ctx.authorization.as_ref().expect("proof");
+                assert_eq!(auth.snapshot_version, 17);
+                assert_eq!(
+                    auth.tool_grant,
+                    solen_core::policy::ToolGrant::ExplicitlyAllowed
+                );
+                assert_eq!(
+                    auth.expected_mutability,
+                    if tool_name == "read_secret" {
+                        ToolMutability::ReadOnly
+                    } else {
+                        ToolMutability::Mutating
+                    }
+                );
                 self.callers
                     .lock()
                     .expect("lock")
@@ -2206,10 +2231,27 @@ mod tests {
             .await
             .expect("seed job");
 
+        store
+            .create_job(&NewScheduledJob {
+                id: "legacy".into(),
+                conversation_key: ConversationKey::parse("OFFICIAL:dm:10001").expect("key"),
+                created_by: "owner".into(),
+                schedule_kind: ScheduleKind::Once,
+                cron_expr: None,
+                next_run_at: 2000,
+                payload_text: "legacy".into(),
+                now_unix: 1000,
+            })
+            .await
+            .expect("seed legacy");
         let clock = Arc::new(VirtualClock::new(1_500));
         let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
         channels.insert(
             ChannelKind::Local,
+            Arc::clone(&repos) as Arc<dyn ChannelOutboundPort>,
+        );
+        channels.insert(
+            ChannelKind::QqOfficial,
             Arc::clone(&repos) as Arc<dyn ChannelOutboundPort>,
         );
         let dispatcher = Arc::new(crate::ReminderDispatcher::new(
@@ -2223,7 +2265,7 @@ mod tests {
         assert_eq!(dispatcher.tick_once().await.claimed, 0);
         clock.advance(600);
         let r1 = dispatcher.tick_once().await;
-        assert_eq!((r1.claimed, r1.delivered, r1.failed), (1, 1, 0));
+        assert_eq!((r1.claimed, r1.delivered, r1.failed), (2, 1, 1));
         assert_eq!(dispatcher.tick_once().await.claimed, 0);
         assert_eq!(repos.sent_outbound.lock().expect("lock").len(), 1);
 

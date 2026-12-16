@@ -156,7 +156,7 @@ fn request_schema(op: Operation) -> Value {
             }});
         }
         Operation::PutRule => (
-            json!({"scope_key":{"type":"string"},"principal_id":{"type":"string","maxLength":128},"role":{"enum":["owner","admin","member","blocked"]},"direct_allowlisted":{"type":"boolean"},"allowed_tools":{"type":"array","maxItems":64,"items":{"type":"string"}}}),
+            json!({"scope_key":{"type":"string"},"principal_id":{"type":"string","maxLength":128},"role":{"enum":["owner","admin","member","blocked"],"description":"For official: scopes (case-insensitive), only member or blocked is allowed and direct_allowlisted must be false."},"direct_allowlisted":{"type":"boolean"},"allowed_tools":{"type":"array","description":"For official: scopes every tool must be registered and read-only.","maxItems":64,"items":{"type":"string"}}}),
             json!([
                 "scope_key",
                 "principal_id",

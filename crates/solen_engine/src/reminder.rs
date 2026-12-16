@@ -93,6 +93,10 @@ impl ReminderDispatcher {
             failed: 0,
         };
         for job in claimed_jobs {
+            if job.conversation_key.is_official() {
+                report.failed = report.failed.saturating_add(1);
+                continue;
+            }
             let channel_kind = self.resolve_channel_kind(&job.conversation_key).await;
             let Some(outbound) = self.channels.get(&channel_kind) else {
                 aster_forge_logging::warn!(
@@ -161,9 +165,6 @@ impl ReminderDispatcher {
 }
 
 fn infer_channel_kind(key: &ConversationKey) -> ChannelKind {
-    if key.is_official() {
-        return ChannelKind::QqOfficial;
-    }
     let raw = key.as_str();
     if let Some((prefix, _)) = raw.split_once(':') {
         if prefix.eq_ignore_ascii_case("local") {

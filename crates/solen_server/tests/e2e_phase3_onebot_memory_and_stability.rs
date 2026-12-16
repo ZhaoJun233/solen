@@ -897,7 +897,7 @@ async fn seed_official_vs_private_fixtures(
             })
             .await
             .expect("upsert summary");
-        storage
+        let write = storage
             .write_fact(&MemoryFact {
                 id: 0,
                 scope_key: key.clone(),
@@ -906,8 +906,15 @@ async fn seed_official_vs_private_fixtures(
                 content: fact.to_owned(),
                 updated_unix: 1,
             })
-            .await
-            .expect("write fact");
+            .await;
+        if key.is_official() {
+            assert_eq!(
+                write.expect_err("official write").kind(),
+                ErrorKind::PolicyDenied
+            );
+        } else {
+            write.expect("write private fact");
+        }
     }
 }
 
@@ -919,17 +926,12 @@ async fn assert_fts5_and_dedup_isolation(
     let off_facts = storage
         .search_facts(off_key, "coffee", 10)
         .await
-        .expect("off facts");
+        .expect_err("official recall forbidden");
     let priv_facts = storage
         .search_facts(priv_key, "coffee", 10)
         .await
         .expect("priv facts");
-    assert_eq!(off_facts.len(), 1);
-    assert!(
-        off_facts
-            .first()
-            .is_some_and(|f| f.content.contains("OFFICIAL_ONLY_FACT"))
-    );
+    assert_eq!(off_facts.kind(), ErrorKind::PolicyDenied);
     assert_eq!(priv_facts.len(), 1);
     assert!(
         priv_facts

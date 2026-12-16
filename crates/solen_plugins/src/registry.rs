@@ -10,7 +10,9 @@ use serde_json::Value;
 use solen_core::channel::ConversationKey;
 use solen_core::config::ToolsConfig;
 use solen_core::error::SolenError;
-use solen_core::policy::PrincipalRole;
+use solen_core::policy::{
+    PrincipalRole, ToolAccessDecision, ToolAccessRequest, ToolMutability, evaluate_tool_access,
+};
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES,
     MAX_TOOL_TIMEOUT_MS, ReadinessProbe, ToolCallContext, ToolOutput, ToolProvider,
@@ -57,6 +59,9 @@ pub enum ToolRegistryError {
         /// Character ceiling.
         max: usize,
     },
+    /// Generation reuse would invalidate outstanding authorizations.
+    #[error("registry generation exhausted")]
+    GenerationExhausted,
     /// Internal registry lock was poisoned.
     #[error("tool registry lock poisoned")]
     LockPoisoned,
@@ -70,6 +75,7 @@ struct ToolEntry {
 
 #[derive(Default)]
 struct RegistrySnapshot {
+    version: u64,
     by_name: BTreeMap<String, ToolEntry>,
     specs: Vec<ToolSpec>,
 }
@@ -190,7 +196,12 @@ impl ToolRegistry {
             .write()
             .map_err(|_poison| ToolRegistryError::LockPoisoned)
             .and_then(|mut guard| {
-                let next_snapshot = build_snapshot(&guard.builtins, &candidates)?;
+                let mut next_snapshot = build_snapshot(&guard.builtins, &candidates)?;
+                next_snapshot.version = guard
+                    .snapshot
+                    .version
+                    .checked_add(1)
+                    .ok_or(ToolRegistryError::GenerationExhausted)?;
                 std::mem::swap(&mut guard.mcp, &mut candidates);
                 guard.snapshot = Arc::new(next_snapshot);
                 Ok(())
@@ -214,7 +225,10 @@ impl ToolRegistry {
             };
             let mut all = std::mem::take(&mut guard.mcp);
             all.extend(std::mem::take(&mut guard.builtins));
-            guard.snapshot = Arc::new(RegistrySnapshot::default());
+            guard.snapshot = Arc::new(RegistrySnapshot {
+                version: guard.snapshot.version.saturating_add(1),
+                ..Default::default()
+            });
             all
         };
         for provider in to_shutdown {
@@ -227,6 +241,45 @@ impl ToolRegistry {
             |_| Arc::new(RegistrySnapshot::default()),
             |g| Arc::clone(&g.snapshot),
         )
+    }
+
+    fn authorized_entry(
+        &self,
+        ctx: &ToolCallContext,
+        tool_name: &str,
+    ) -> Result<ToolEntry, SolenError> {
+        let denied = |reason| SolenError::PolicyDenied {
+            component: "plugins",
+            reason,
+        };
+        let auth = ctx
+            .authorization
+            .as_ref()
+            .ok_or_else(|| denied("missing_tool_authorization"))?;
+        let snapshot = self.current_snapshot();
+        if snapshot.version != auth.snapshot_version {
+            return Err(denied("tool_snapshot_stale"));
+        }
+        let entry = snapshot
+            .by_name
+            .get(tool_name)
+            .ok_or_else(|| denied("unknown_tool"))?;
+        if entry.spec.mutability != auth.expected_mutability {
+            return Err(denied("tool_mutability_changed"));
+        }
+        if evaluate_tool_access(&ToolAccessRequest {
+            conversation_key: &ctx.conversation_key,
+            role: ctx.caller_role,
+            chat_visibility: auth.chat_visibility,
+            direct_allowlist: auth.direct_allowlist,
+            tool_mutability: entry.spec.mutability,
+            tool_grant: auth.tool_grant,
+        }) != ToolAccessDecision::Allow
+        {
+            return Err(denied("tool_access_denied"));
+        }
+        // Pin this provider, never resolve the name again after authorization.
+        Ok(entry.clone())
     }
 
     fn effective_timeout(&self, spec_timeout_ms: u64) -> Duration {
@@ -266,11 +319,29 @@ impl CancelTokenPort for RegistryCancelAdapter {
 }
 
 impl ToolRegistryPort for ToolRegistry {
-    fn list_for_scope(&self, _key: &ConversationKey, role: PrincipalRole) -> Vec<ToolSpec> {
-        if role == PrincipalRole::Blocked {
-            return Vec::new();
-        }
-        self.current_snapshot().specs.clone()
+    fn list_for_scope(&self, key: &ConversationKey, role: PrincipalRole) -> Vec<ToolSpec> {
+        self.list_for_scope_versioned(key, role).1
+    }
+    fn list_for_scope_versioned(
+        &self,
+        _key: &ConversationKey,
+        role: PrincipalRole,
+    ) -> (u64, Vec<ToolSpec>) {
+        let snapshot = self.current_snapshot();
+        (
+            snapshot.version,
+            if role == PrincipalRole::Blocked {
+                Vec::new()
+            } else {
+                snapshot.specs.clone()
+            },
+        )
+    }
+    fn lookup_tool_mutability(&self, tool_name: &str) -> Option<ToolMutability> {
+        self.current_snapshot()
+            .by_name
+            .get(tool_name)
+            .map(|entry| entry.spec.mutability)
     }
 
     fn invoke<'a>(
@@ -295,21 +366,12 @@ impl ToolRegistryPort for ToolRegistry {
                     component: "plugins",
                 });
             }
-            let snapshot = self.current_snapshot();
-            let Some(entry) = snapshot.by_name.get(tool_name).cloned() else {
-                return Err(SolenError::PolicyDenied {
-                    component: "plugins",
-                    reason: "unknown_tool",
-                });
-            };
-            drop(snapshot);
+            let entry = self.authorized_entry(ctx, tool_name)?;
 
             let effective_max_bytes = ctx.max_output_bytes.min(self.max_output_bytes).max(1);
             let bounded_ctx = ToolCallContext {
-                conversation_key: ctx.conversation_key.clone(),
-                caller_role: ctx.caller_role,
-                caller_id: ctx.caller_id.clone(),
                 max_output_bytes: effective_max_bytes,
+                ..ctx.clone()
             };
             let timeout = self.effective_timeout(entry.spec.timeout_ms);
 
@@ -412,7 +474,11 @@ fn build_snapshot(
         }
     }
     let specs = by_name.values().map(|e| e.spec.clone()).collect();
-    Ok(RegistrySnapshot { by_name, specs })
+    Ok(RegistrySnapshot {
+        version: 0,
+        by_name,
+        specs,
+    })
 }
 
 #[cfg(test)]
@@ -454,6 +520,12 @@ mod tests {
             _tool_name: &'a str,
             _arguments: Value,
         ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            assert!(
+                self.specs
+                    .iter()
+                    .all(|spec| spec.mutability == ToolMutability::ReadOnly),
+                "unexpected MCP write dispatch"
+            );
             let delay = self.delay;
             let payload = self.payload.clone();
             Box::pin(async move {
@@ -487,11 +559,105 @@ mod tests {
 
     fn sample_ctx() -> ToolCallContext {
         ToolCallContext {
+            authorization: Some(solen_core::ports::ToolAuthorizationContext {
+                snapshot_version: 0,
+                chat_visibility: solen_core::policy::ChatVisibility::Group,
+                direct_allowlist: solen_core::policy::DirectAllowlist::NotAllowlisted,
+                tool_grant: solen_core::policy::ToolGrant::ExplicitlyAllowed,
+                expected_mutability: solen_core::policy::ToolMutability::ReadOnly,
+            }),
             conversation_key: ConversationKey::parse("local:reg-test").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),
             max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
         }
+    }
+
+    #[tokio::test]
+    async fn same_name_mcp_reload_denies_stale_or_forged_proofs_before_dispatch() {
+        use solen_core::policy::ToolGrant;
+        let provider = |mutability| {
+            let mut spec = make_spec("lookup", 1000);
+            spec.mutability = mutability;
+            Arc::new(DummyProvider {
+                id: "mcp.test",
+                specs: vec![spec],
+                delay: Duration::ZERO,
+                payload: "read".into(),
+                shutdown_called: Arc::default(),
+            }) as Arc<dyn ToolProvider>
+        };
+        let registry = ToolRegistry::with_providers(
+            &ToolsConfig::default(),
+            vec![],
+            vec![provider(ToolMutability::ReadOnly)],
+        )
+        .expect("registry");
+        let mut ctx = ToolCallContext {
+            conversation_key: ConversationKey::parse("OfFiCiAl:group:10001").expect("key"),
+            caller_role: PrincipalRole::Member,
+            ..sample_ctx()
+        };
+        let (version, tools) =
+            registry.list_for_scope_versioned(&ctx.conversation_key, ctx.caller_role);
+        let mut proof = ctx.authorization.take().expect("proof");
+        proof.snapshot_version = version;
+        proof.expected_mutability = tools.first().expect("tool").mutability;
+        let denied = |result: Result<ToolOutput, SolenError>, expected| {
+            assert!(
+                matches!(result,Err(SolenError::PolicyDenied{component:"plugins",reason}) if reason==expected)
+            );
+        };
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "missing_tool_authorization",
+        );
+        proof.tool_grant = ToolGrant::NotGranted;
+        ctx.authorization = Some(proof.clone());
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "tool_access_denied",
+        );
+        proof.tool_grant = ToolGrant::ExplicitlyAllowed;
+        ctx.authorization = Some(proof.clone());
+        ctx.caller_role = PrincipalRole::Blocked;
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "tool_access_denied",
+        );
+        ctx.caller_role = PrincipalRole::Member;
+        registry
+            .invoke(&ctx, "lookup", json!({}))
+            .await
+            .expect("authorized read");
+        let pending = registry.invoke(&ctx, "lookup", json!({}));
+        registry
+            .reload_mcp_providers(vec![provider(ToolMutability::Mutating)])
+            .await
+            .expect("swap");
+        denied(pending.await, "tool_snapshot_stale");
+        proof.snapshot_version = registry
+            .list_for_scope_versioned(&ctx.conversation_key, ctx.caller_role)
+            .0;
+        assert!(proof.snapshot_version > version);
+        ctx.authorization = Some(proof.clone());
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "tool_mutability_changed",
+        );
+        proof.expected_mutability = ToolMutability::Mutating;
+        ctx.authorization = Some(proof);
+        ctx.caller_role = PrincipalRole::Owner;
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "tool_access_denied",
+        );
+        ctx.conversation_key = ConversationKey::parse("group:10001").expect("private");
+        ctx.caller_role = PrincipalRole::Member;
+        denied(
+            registry.invoke(&ctx, "lookup", json!({})).await,
+            "tool_access_denied",
+        );
     }
 
     #[tokio::test]
@@ -607,8 +773,12 @@ mod tests {
             .expect("reload succeeds");
         assert!(mcp_v1_shutdown.load(Ordering::Acquire));
         assert_eq!(reg.tool_count(), 2);
+        let mut ctx = sample_ctx();
+        ctx.authorization.as_mut().expect("proof").snapshot_version = reg
+            .list_for_scope_versioned(&ctx.conversation_key, ctx.caller_role)
+            .0;
         let beta = reg
-            .invoke(&sample_ctx(), "beta", json!({}))
+            .invoke(&ctx, "beta", json!({}))
             .await
             .expect("beta after reload");
         assert_eq!(beta.content, "v2-ok");

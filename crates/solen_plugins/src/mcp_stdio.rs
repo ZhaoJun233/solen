@@ -915,6 +915,7 @@ while True:
         let script = write_mock_mcp_script(tmp.path());
         let py = python_executable();
         let ctx = ToolCallContext {
+            authorization: None,
             conversation_key: ConversationKey::parse("local:stdio-test").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),
@@ -1079,6 +1080,13 @@ while True:
         let tmp = TempDir::new().expect("tempdir");
         let script = write_mock_mcp_script(tmp.path());
         let ctx = ToolCallContext {
+            authorization: Some(solen_core::ports::ToolAuthorizationContext {
+                snapshot_version: 0,
+                chat_visibility: solen_core::policy::ChatVisibility::Group,
+                direct_allowlist: solen_core::policy::DirectAllowlist::NotAllowlisted,
+                tool_grant: solen_core::policy::ToolGrant::ExplicitlyAllowed,
+                expected_mutability: solen_core::policy::ToolMutability::Mutating,
+            }),
             conversation_key: ConversationKey::parse("local:stdio-cancel").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),
@@ -1130,6 +1138,11 @@ while True:
 
         // R3 regression (R2-B1): a single cancel must NOT permanently DoS the provider;
         // subsequent normal calls lazily respawn and re-handshake a fresh isolated child.
+        let mut ctx = ctx;
+        ctx.authorization
+            .as_mut()
+            .expect("proof")
+            .expected_mutability = solen_core::policy::ToolMutability::ReadOnly;
         let recovered = reg
             .invoke(&ctx, "env_check", json!({}))
             .await
@@ -1162,6 +1175,13 @@ while True:
         let tmp = TempDir::new().expect("tempdir");
         let script = write_mock_mcp_script(tmp.path());
         let ctx = ToolCallContext {
+            authorization: Some(solen_core::ports::ToolAuthorizationContext {
+                snapshot_version: 0,
+                chat_visibility: solen_core::policy::ChatVisibility::Group,
+                direct_allowlist: solen_core::policy::DirectAllowlist::NotAllowlisted,
+                tool_grant: solen_core::policy::ToolGrant::ExplicitlyAllowed,
+                expected_mutability: solen_core::policy::ToolMutability::Mutating,
+            }),
             conversation_key: ConversationKey::parse("local:stdio-clamp").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "owner".to_owned(),
@@ -1202,6 +1222,11 @@ while True:
         assert_pid_dead(gc_pid, "clamped grandchild").await;
 
         // R3 regression (R2-B1): follow-up normal call must recover automatically after clamped timeout.
+        let mut ctx = ctx;
+        ctx.authorization
+            .as_mut()
+            .expect("proof")
+            .expected_mutability = solen_core::policy::ToolMutability::ReadOnly;
         let recovered = reg
             .invoke(&ctx, "env_check", json!({}))
             .await

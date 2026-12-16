@@ -14,7 +14,7 @@ use crate::channel::{ChannelKind, ConversationKey};
 use crate::config::ProviderProtocol;
 use crate::content::ContentBlock;
 use crate::error::SolenError;
-use crate::policy::{ChatVisibility, PrincipalRole, ToolMutability};
+use crate::policy::{ChatVisibility, DirectAllowlist, PrincipalRole, ToolGrant, ToolMutability};
 
 /// Object-safe boxed future alias used across Layer 0 async port traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -489,9 +489,26 @@ pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 15_000;
 /// Hard ceiling for a single tool invocation timeout in milliseconds (`60s`).
 pub const MAX_TOOL_TIMEOUT_MS: u64 = 60_000;
 
+/// Policy inputs bound to the tool list exposed to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolAuthorizationContext {
+    /// Immutable catalog generation used for authorization.
+    pub snapshot_version: u64,
+    /// Visibility of the originating turn.
+    pub chat_visibility: ChatVisibility,
+    /// DM write permission of the caller.
+    pub direct_allowlist: DirectAllowlist,
+    /// Explicit grant for this tool name.
+    pub tool_grant: ToolGrant,
+    /// Classification observed at authorization time.
+    pub expected_mutability: ToolMutability,
+}
+
 /// Context supplied to a tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallContext {
+    /// Registries must reject invocations without authorization.
+    pub authorization: Option<ToolAuthorizationContext>,
     /// Scoped conversation key (read-only metadata; tools must never override cross-scope).
     pub conversation_key: ConversationKey,
     /// Caller's resolved role.
@@ -617,6 +634,18 @@ pub trait ToolProvider: Send + Sync {
 pub trait ToolRegistryPort: Send + Sync {
     /// Lists tools visible to a caller in the given conversation scope.
     fn list_for_scope(&self, key: &ConversationKey, role: PrincipalRole) -> Vec<ToolSpec>;
+    /// Lists one consistent generation. Static registries use generation zero.
+    fn list_for_scope_versioned(
+        &self,
+        key: &ConversationKey,
+        role: PrincipalRole,
+    ) -> (u64, Vec<ToolSpec>) {
+        (0, self.list_for_scope(key, role))
+    }
+    /// Unknown or unavailable tools cannot be granted to official scopes.
+    fn lookup_tool_mutability(&self, _tool_name: &str) -> Option<ToolMutability> {
+        None
+    }
     /// Dispatches a tool invocation after policy and timeout enforcement.
     fn invoke<'a>(
         &'a self,

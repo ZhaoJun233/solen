@@ -114,6 +114,35 @@ pub(super) fn describe(route: &super::Route) -> Value {
                 json!({"$ref":"#/components/responses/ControlError"}),
             );
         }
+        let forbidden = match route.operation {
+            Operation::PutRule => Some(
+                "official_domain_forbidden: official: requires member or blocked, no direct allowlist, and registered read-only tools",
+            ),
+            Operation::Facts => Some("official_memory_read_forbidden: no official: fact access"),
+            Operation::Reminders | Operation::Cancel => Some(
+                "official_reminder_forbidden: no official: reminders; disabled feature returns 501 first",
+            ),
+            Operation::Health
+            | Operation::Ready
+            | Operation::Document
+            | Operation::Status
+            | Operation::Conversations
+            | Operation::Conversation
+            | Operation::Patch
+            | Operation::Clear
+            | Operation::Rules
+            | Operation::DeleteRule
+            | Operation::Secrets
+            | Operation::PutSecret
+            | Operation::DeleteSecret
+            | Operation::Reload => None,
+        };
+        if let Some(description) = forbidden {
+            out.insert(
+                "403".into(),
+                json!({"$ref":"#/components/responses/ControlError","description":description}),
+            );
+        }
         if route.body_limit > 0 {
             out.insert(
                 "415".into(),

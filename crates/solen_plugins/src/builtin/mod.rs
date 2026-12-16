@@ -338,6 +338,12 @@ impl BuiltinToolsProvider {
         ctx: &ToolCallContext,
         arguments: &Value,
     ) -> Result<ToolOutput, SolenError> {
+        if ctx.conversation_key.is_official() {
+            return Err(SolenError::PolicyDenied {
+                component: "builtin",
+                reason: "official_memory_write_forbidden",
+            });
+        }
         // Security invariant: reject any LLM attempt to inject or override a foreign scope_key or conversation_key.
         for field in ["scope_key", "conversation_key"] {
             if let Some(requested_scope) = arguments.get(field).and_then(Value::as_str)
@@ -411,6 +417,12 @@ impl BuiltinToolsProvider {
         ctx: &ToolCallContext,
         arguments: &Value,
     ) -> Result<ToolOutput, SolenError> {
+        if ctx.conversation_key.is_official() {
+            return Err(SolenError::PolicyDenied {
+                component: "builtin",
+                reason: "official_reminder_forbidden",
+            });
+        }
         // Security invariant: reject any attempt to operate on a foreign conversation_key.
         if let Some(foreign) = arguments.get("conversation_key").and_then(Value::as_str)
             && foreign != ctx.conversation_key.as_str()
@@ -718,6 +730,7 @@ mod tests {
             },
         );
         let ctx = ToolCallContext {
+            authorization: None,
             conversation_key: ConversationKey::parse("local:minimal").expect("key"),
             caller_role: PrincipalRole::Owner,
             caller_id: "u1".to_owned(),
@@ -1009,12 +1022,24 @@ mod tests {
             assert_eq!(provider.list_tools().len(), 4);
 
             let ctx = ToolCallContext {
+                authorization: None,
                 conversation_key: ConversationKey::parse("group:10001").expect("key"),
                 caller_role: PrincipalRole::Owner,
                 caller_id: "u1".to_owned(),
                 max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
             };
 
+            let official = ToolCallContext {
+                conversation_key: ConversationKey::parse("OffIcial:dm:10001").expect("key"),
+                ..ctx.clone()
+            };
+            for name in ["memory_write", "reminder"] {
+                let err = provider
+                    .call(&official, name, json!({}))
+                    .await
+                    .expect_err("official write");
+                assert_eq!(err.kind(), ErrorKind::PolicyDenied);
+            }
             let ws = provider
                 .call(&ctx, "websearch", json!({"query": "solen"}))
                 .await

@@ -576,8 +576,32 @@ format = "text"
         storage.checkpoint_and_close().await.expect("close");
     }
 
+    async fn assert_hostile_queries(storage: &SolenStorage, private_scope: ConversationKey) {
+        // Adversarial NUL / control-byte queries must never fail with SQLite Error 1.
+        for hostile in [
+            "a\0b",
+            "abc\0def",
+            "\0\0\0",
+            "\"a\0b\"",
+            "coffee\0",
+            "foo\x01bar\x07baz",
+        ] {
+            let res = storage
+                .search_facts(&private_scope, hostile, 10)
+                .await
+                .expect("hostile NUL/control query must not trigger sqlite error");
+            assert!(res.iter().all(|f| f.scope_key == private_scope));
+        }
+        let nul_coffee = storage
+            .search_facts(&private_scope, "cof\0fee", 10)
+            .await
+            .expect("NUL-stripped coffee search");
+        assert_eq!(nul_coffee.len(), 1);
+    }
+
     #[tokio::test]
     async fn fts5_memory_is_strictly_isolated_by_scope_key() {
+        use solen_core::error::SolenError;
         let tmp = TempDir::new().expect("tempdir");
         let cfg = StorageConfig {
             data_dir: tmp.path().to_path_buf(),
@@ -619,7 +643,7 @@ format = "text"
             })
             .await
             .expect("write other group fact");
-        storage
+        let denied = storage
             .write_fact(&MemoryFact {
                 id: 0,
                 scope_key: official_scope.clone(),
@@ -629,7 +653,17 @@ format = "text"
                 updated_unix: 1_700_000_030,
             })
             .await
-            .expect("write official fact");
+            .expect_err("official write");
+        assert!(matches!(
+            denied,
+            SolenError::PolicyDenied {
+                reason: "official_memory_write_forbidden",
+                ..
+            }
+        ));
+        storage.writer().execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
+            "INSERT INTO memory_facts(scope_key,category,content,updated_unix) VALUES('official:group:10001','preference','historical coffee',1700000030)"
+        )).await.expect("legacy fact");
 
         // Search inside `group:10001` must return ONLY its own fact (zero cross-group or official: leak).
         let hits = storage
@@ -642,37 +676,20 @@ format = "text"
             Some("group:10001")
         );
 
-        let official_hits = storage
-            .search_facts(&official_scope, "coffee", 10)
-            .await
-            .expect("official search");
-        assert_eq!(official_hits.len(), 1);
-        assert_eq!(
-            official_hits.first().map(|f| f.scope_key.as_str()),
-            Some("official:group:10001")
-        );
-
-        // Adversarial NUL / control-byte queries must never fail with SQLite Error 1.
-        for hostile in [
-            "a\0b",
-            "abc\0def",
-            "\0\0\0",
-            "\"a\0b\"",
-            "coffee\0",
-            "foo\x01bar\x07baz",
+        for result in [
+            storage.search_facts(&official_scope, "coffee", 10).await,
+            storage.list_facts(&official_scope, 10).await,
         ] {
-            let res = storage
-                .search_facts(&private_scope, hostile, 10)
-                .await
-                .expect("hostile NUL/control query must not trigger sqlite error");
-            assert!(res.iter().all(|f| f.scope_key == private_scope));
+            assert!(matches!(
+                result,
+                Err(SolenError::PolicyDenied {
+                    reason: "official_memory_read_forbidden",
+                    ..
+                })
+            ));
         }
-        let nul_coffee = storage
-            .search_facts(&private_scope, "cof\0fee", 10)
-            .await
-            .expect("NUL-stripped coffee search");
-        assert_eq!(nul_coffee.len(), 1);
 
+        assert_hostile_queries(&storage, private_scope).await;
         storage.checkpoint_and_close().await.expect("close");
     }
 
@@ -1055,6 +1072,22 @@ format = "text"
         for job in &jobs {
             storage.create_job(job).await.expect("create job");
         }
+        let mut legacy = jobs
+            .into_iter()
+            .find(|j| j.schedule_kind == ScheduleKind::Cron)
+            .expect("cron");
+        legacy.id = "legacy".into();
+        legacy.conversation_key = ConversationKey::parse("OffICial:group:10001").expect("key");
+        assert!(matches!(
+            storage.create_job(&legacy).await,
+            Err(solen_core::error::SolenError::PolicyDenied {
+                reason: "official_reminder_forbidden",
+                ..
+            })
+        ));
+        storage.writer().execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
+            "INSERT INTO scheduled_jobs(id,conversation_key,created_by,schedule_kind,cron_expr,next_run_at,payload_text,enabled,created_at,updated_at) SELECT 'legacy','OffICial:group:10001',created_by,schedule_kind,cron_expr,next_run_at,payload_text,enabled,created_at,updated_at FROM scheduled_jobs WHERE id='job-cron-1'"
+        )).await.expect("seed legacy cron");
     }
 
     #[cfg(feature = "reminders")]
@@ -1139,6 +1172,9 @@ format = "text"
             remaining_a.first().map(|j| (j.id.as_str(), j.next_run_at)),
             Some(("job-cron-1", 1_800))
         );
+        assert!(reopened.reader().query_one_raw(Statement::from_string(DatabaseBackend::Sqlite,
+            "SELECT id FROM scheduled_jobs WHERE id='legacy' AND enabled=0 AND updated_at=1000 AND last_run_at IS NULL AND next_run_at=900"
+        )).await.expect("check disabled").is_some());
         let second_cron = reopened
             .claim_due_jobs(1_800, 10)
             .await

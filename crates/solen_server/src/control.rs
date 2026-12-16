@@ -3,12 +3,14 @@ use sha2::{Digest, Sha256};
 use solen_core::{
     channel::ConversationKey,
     config::{ServerConfig, valid_control_token},
+    policy::ToolMutability,
     ports::{
         AccessRule, AccessRuleRepo, BackpressureStatus, BotControlPort, ChannelStatus,
         ControlAdminPort, ControlAuthPort, ControlFuture, ControlPortError as Error,
         ControlRuntime, ControlStatus, ConversationDetail, ConversationListQuery, ConversationPage,
         ConversationPatch, ConversationRecord, ConversationRepo, MemoryFact, MemoryRepo,
         ProviderStatus, ReloadResult, ScheduledJob, SecretStore, SecretValue, SummaryWatermark,
+        ToolRegistryPort,
     },
 };
 use solen_engine::EngineRuntime;
@@ -179,7 +181,18 @@ impl ControlAdminPort for ControlFacade {
         })
     }
     fn put_rule(&self, rule: AccessRule) -> ControlFuture<'_, ()> {
-        Box::pin(async move { Ok(self.storage.upsert_rule(&rule).await?) })
+        Box::pin(async move {
+            if ConversationKey::parse(&rule.scope_key).is_ok_and(|k| k.is_official())
+                && (rule.role.is_elevated()
+                    || rule.direct_allowlisted
+                    || rule.allowed_tools.iter().any(|name| {
+                        self.tools.lookup_tool_mutability(name) != Some(ToolMutability::ReadOnly)
+                    }))
+            {
+                return Err(Error::Forbidden{code:"official_domain_forbidden",message:"Official scopes require member or blocked roles and registered read-only tools".into()});
+            }
+            Ok(self.storage.upsert_rule(&rule).await?)
+        })
     }
     fn delete_rule(&self, scope: String, principal: String) -> ControlFuture<'_, ()> {
         Box::pin(async move {

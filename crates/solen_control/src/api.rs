@@ -88,16 +88,7 @@ async fn handle(
         Operation::Conversation | Operation::Patch | Operation::Clear => {
             conversation(admin, route.operation, &mut parts, &bytes).await
         }
-        Operation::Facts => {
-            let f: input::Facts = input::query(&parts.uri)?;
-            if f.q.len() > 256 || f.scope_key.as_str() == "*" {
-                return Err(ApiError::invalid());
-            }
-            let items = admin
-                .facts(f.scope_key, f.q, input::limit(f.limit.unwrap_or(20))?)
-                .await?;
-            Ok(Json(json!({"items":items})).into_response())
-        }
+        Operation::Facts => facts(admin, input::query(&parts.uri)?).await,
         Operation::Rules => {
             let q: input::Rules = input::query(&parts.uri)?;
             if let Some(scope) = &q.scope_key {
@@ -146,6 +137,7 @@ async fn handle(
             }
             if route.operation == Operation::Cancel {
                 let q: input::Cancel = input::query(&parts.uri)?;
+                check_reminder_scope(&q.conversation_key)?;
                 if !(1..=128).contains(&q.id.chars().count()) {
                     return Err(ApiError::invalid());
                 }
@@ -155,11 +147,39 @@ async fn handle(
                 return Ok(Json(json!({"id":q.id,"cancelled":true})).into_response());
             }
             let q: input::Reminders = input::query(&parts.uri)?;
+            check_reminder_scope(&q.conversation_key)?;
             let items = admin.reminders(q.conversation_key.clone()).await?;
             Ok(Json(json!({"conversation_key":q.conversation_key,"items":items})).into_response())
         }
         Operation::Health | Operation::Ready | Operation::Document => Err(ApiError::invalid()),
     }
+}
+async fn facts(admin: &dyn ControlAdminPort, f: input::Facts) -> Result<Response, ApiError> {
+    if f.scope_key.is_official() {
+        return Err(ApiError::new(
+            Status::FORBIDDEN,
+            "official_memory_read_forbidden",
+            ErrorKind::PolicyDenied,
+        ));
+    }
+    if f.q.len() > 256 || f.scope_key.as_str() == "*" {
+        return Err(ApiError::invalid());
+    }
+    let items = admin
+        .facts(f.scope_key, f.q, input::limit(f.limit.unwrap_or(20))?)
+        .await?;
+    Ok(Json(json!({"items":items})).into_response())
+}
+
+fn check_reminder_scope(key: &ConversationKey) -> Result<(), ApiError> {
+    if key.is_official() {
+        return Err(ApiError::new(
+            Status::FORBIDDEN,
+            "official_reminder_forbidden",
+            ErrorKind::PolicyDenied,
+        ));
+    }
+    Ok(())
 }
 async fn status_response(
     state: &ControlPlaneState,

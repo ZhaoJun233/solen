@@ -126,11 +126,7 @@ impl Rule {
             return Err(ApiError::invalid());
         }
         let official = ConversationKey::parse(&self.scope_key).is_ok_and(|key| key.is_official());
-        let writes = self
-            .allowed_tools
-            .iter()
-            .any(|t| matches!(t.as_str(), "memory_write" | "reminder"));
-        if (official && (writes || self.direct_allowlisted))
+        if (official && (self.role.is_elevated() || self.direct_allowlisted))
             || (self.scope_key == "*" && self.direct_allowlisted)
         {
             return Err(ApiError::new(

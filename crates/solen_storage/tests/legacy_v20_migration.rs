@@ -234,7 +234,7 @@ fn check_report(dry: &MigrationReport, applied: &MigrationReport, before: &str) 
         "conversation_key_merged",
         "message_platform_id_conflict",
         "legacy_env_prefix_remapped",
-        "wildcard_whitelist_migrated_review_recommended",
+        "private_wildcard_whitelist_not_migrated",
     ] {
         assert!(
             applied.warnings.iter().any(|w| w.code == code),

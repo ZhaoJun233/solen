@@ -94,6 +94,10 @@ fn fact(
     mut content: String,
     at: i64,
 ) {
+    if solen_core::channel::ConversationKey::parse(key).is_ok_and(|k| k.is_official()) {
+        plan.skip("memory_facts", "official_memory_fact_skipped");
+        return;
+    }
     if content.trim().is_empty() {
         plan.skip("memory_facts", "empty_memory_fact_skipped");
         return;
