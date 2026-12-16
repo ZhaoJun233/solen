@@ -1,9 +1,10 @@
 //! Layer 1 messaging channel adapters (`Local`, `OneBot` v11 production adapter, SSRF-guarded
 //! on-demand image fetcher, Markdown-safe chunker, unified [`ChannelRouter`], and reserved
-//! `Feishu` / `QQ Official` extension slots).
+//! `QQ Official` slot and Feishu protocol core).
 //!
 //! Workbench channel (`workspace:owner`) is retired per RFC 0002.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
@@ -17,6 +18,29 @@
 )]
 
 pub mod chunking;
+pub mod endpoint_policy;
+pub mod feishu;
+pub use feishu::{FeishuChannel, FeishuDeps};
+mod token_cache;
+
+use aster_forge_utils::time::TimeSource;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Layer 1 reads its injected clock without a database dependency"
+)]
+fn read_now_unix(source: &dyn TimeSource) -> i64 {
+    source.now().timestamp()
+}
+
+async fn cancelled(cancel: Option<&dyn solen_core::ports::CancelTokenPort>) {
+    if let Some(token) = cancel {
+        token.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub mod media;
 pub mod onebot;
 pub mod router;

@@ -76,6 +76,7 @@ aster_forge_utils = { git = "https://github.com/AsterCommunity/AsterForge", rev 
 
 # Core async, persistence & HTTP stack
 aster-fs = "=0.1.0"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }

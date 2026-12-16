@@ -19,7 +19,84 @@ use solen_core::net_policy::{
     NetPolicyError, validate_http_scheme, validate_no_embedded_credentials, validate_public_ip,
     validate_redirect_transition,
 };
-use solen_core::ports::BoxFuture;
+use solen_core::ports::{BoxFuture, CancelTokenPort, SecretValue};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Shared across adapters, within the Actor's remaining turn allowance.
+#[derive(Clone)]
+pub struct GlobalMediaBudget {
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    turn: usize,
+}
+impl Default for GlobalMediaBudget {
+    fn default() -> Self {
+        Self::new(4, 16_777_216, 8_388_608)
+    }
+}
+impl GlobalMediaBudget {
+    /// Smaller deployments may tighten any ceiling, including disabling media entirely.
+    #[must_use]
+    pub fn new(concurrent: usize, inflight: usize, turn: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(concurrent.min(4))),
+            bytes: Arc::new(Semaphore::new(inflight.min(16_777_216))),
+            turn: turn.min(8_388_608),
+        }
+    }
+    /// Starts one enrichment batch within the Actor's reserved turn budget.
+    #[must_use]
+    pub fn begin_turn(&self, remaining: usize) -> MediaByteLease {
+        MediaByteLease {
+            budget: self.clone(),
+            remaining: remaining.min(self.turn),
+            held: Vec::new(),
+        }
+    }
+}
+/// Holds actual bytes until handoff to the Actor's enclosing turn lease.
+pub struct MediaByteLease {
+    budget: GlobalMediaBudget,
+    remaining: usize,
+    held: Vec<OwnedSemaphorePermit>,
+}
+pub(crate) struct Reservation<'a> {
+    owner: &'a mut MediaByteLease,
+    _slot: OwnedSemaphorePermit,
+    bytes: OwnedSemaphorePermit,
+}
+impl MediaByteLease {
+    pub(crate) fn reserve(&mut self, limit: usize) -> Option<Reservation<'_>> {
+        let cap = limit.min(self.remaining).min(MAX_INLINE_IMAGE_BYTES);
+        if cap == 0 {
+            return None;
+        }
+        let slot = self.budget.slots.clone().try_acquire_owned().ok()?;
+        let bytes = self
+            .budget
+            .bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(cap).ok()?)
+            .ok()?;
+        Some(Reservation {
+            owner: self,
+            _slot: slot,
+            bytes,
+        })
+    }
+}
+impl Reservation<'_> {
+    pub fn limit(&self) -> usize {
+        self.bytes.num_permits()
+    }
+    pub fn commit(mut self, actual: usize) -> Option<()> {
+        let held = self.bytes.split(actual)?;
+        self.owner.remaining = self.owner.remaining.checked_sub(actual)?;
+        self.owner.held.push(held);
+        Some(())
+    }
+}
+
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -33,6 +110,15 @@ pub const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Errors produced during SSRF-guarded image fetching.
 #[derive(Debug, Error)]
 pub enum ImageFetchError {
+    /// Unknown or contradictory media type.
+    #[error("invalid media type")]
+    UnsupportedMime,
+    /// A credential-free hop cannot invalidate platform credentials.
+    #[error("unauthorized after origin change")]
+    CrossOriginUnauthorized,
+    /// Caller cancelled the download.
+    #[error("cancelled")]
+    Cancelled,
     /// Pure Layer 0 network policy rejected URL syntax, scheme, credentials, downgrade, or IP.
     #[error(transparent)]
     Policy(#[from] NetPolicyError),
@@ -81,7 +167,9 @@ impl ImageFetchError {
         match self {
             Self::Policy(_) => "blocked_by_ssrf_policy",
             Self::TooLarge { .. } => "exceeds_5mib_limit",
-            Self::InvalidContent(_) => "unsupported_image_mime",
+            Self::InvalidContent(_) | Self::UnsupportedMime => "invalid_media_type",
+            Self::CrossOriginUnauthorized => "cross_origin_unauthorized",
+            Self::Cancelled => "cancelled",
             Self::DnsFailed { .. } | Self::EmptyDns => "dns_unavailable",
             Self::RedirectRejected { .. } => "redirect_rejected",
             Self::HttpStatus { .. } => "upstream_http_error",
@@ -123,6 +211,21 @@ impl ImageDnsResolver for TokioImageDnsResolver {
 
 /// Abstraction over SSRF-guarded bounded image fetching (supports synthetic test doubles in L3).
 pub trait ImageFetchPort: Send + Sync {
+    /// Only send a platform token to its expected HTTPS origin. Older implementations fail closed.
+    fn fetch_image_with_bearer<'a>(
+        &'a self,
+        _url: &'a str,
+        _expected_origin: &'a str,
+        _bearer_token: &'a SecretValue,
+        _max_bytes: usize,
+        _cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async {
+            Err(ImageFetchError::RedirectRejected {
+                detail: "authenticated_fetch_unsupported",
+            })
+        })
+    }
     /// Fetches an image from `url` strictly in memory up to `max_bytes` (`<= 5 MiB`).
     fn fetch_image<'a>(
         &'a self,
@@ -204,9 +307,37 @@ impl ImageFetcher {
         raw_url: &str,
         max_bytes: usize,
     ) -> Result<BoundedImage, ImageFetchError> {
-        let cap = max_bytes.clamp(1, MAX_INLINE_IMAGE_BYTES);
+        self.download(raw_url, max_bytes, None).await
+    }
+    async fn download(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        auth: Option<(&str, &SecretValue)>,
+    ) -> Result<BoundedImage, ImageFetchError> {
+        if max_bytes == 0 {
+            return Err(ImageFetchError::TooLarge { limit: 0 });
+        }
+        let cap = max_bytes.min(MAX_INLINE_IMAGE_BYTES);
         let mut current_url = parse_initial_url(raw_url)?;
         let mut headers = HeaderMap::new();
+        let mut stripped = false;
+        if let Some((origin, secret)) = auth {
+            if !same_origin(&current_url, &parse_initial_url(origin)?)
+                || (current_url.scheme() != "https" && self.loopback_mode == LoopbackMode::Deny)
+                || secret.expose().trim().is_empty()
+            {
+                return Err(ImageFetchError::RedirectRejected {
+                    detail: "untrusted_first_hop",
+                });
+            }
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+                .map_err(|_error| ImageFetchError::RedirectRejected {
+                    detail: "invalid_authorization",
+                })?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
 
         for hop in 0..=self.max_redirects {
             let client = self.build_pinned_client(&current_url).await?;
@@ -227,6 +358,7 @@ impl ImageFetcher {
                 }
                 let next_url = resolve_next_redirect(&current_url, response.headers())?;
                 if !same_origin(&current_url, &next_url) {
+                    stripped = true;
                     headers.remove(AUTHORIZATION);
                     headers.remove(COOKIE);
                     headers.remove(PROXY_AUTHORIZATION);
@@ -235,16 +367,24 @@ impl ImageFetcher {
                 continue;
             }
 
+            if stripped && auth.is_some() && status == StatusCode::UNAUTHORIZED {
+                return Err(ImageFetchError::CrossOriginUnauthorized);
+            }
             if !status.is_success() {
                 return Err(ImageFetchError::HttpStatus {
                     status: status.as_u16(),
                 });
             }
 
+            if response.headers().get_all(CONTENT_TYPE).iter().count() > 1 {
+                return Err(ImageFetchError::UnsupportedMime);
+            }
             let declared_mime = response
                 .headers()
                 .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
+                .map(http::HeaderValue::to_str)
+                .transpose()
+                .map_err(|_error| ImageFetchError::UnsupportedMime)?
                 .map(|raw| raw.split(';').next().unwrap_or(raw).trim().to_owned());
 
             let bytes =
@@ -257,7 +397,7 @@ impl ImageFetcher {
                         ResponseBodyError::Read(transport) => ImageFetchError::Transport(transport),
                     })?;
 
-            let mime = resolve_image_mime(declared_mime.as_deref(), &bytes);
+            let mime = resolve_image_mime(declared_mime.as_deref(), &bytes)?;
             return Ok(BoundedImage::new(mime, bytes)?);
         }
 
@@ -266,7 +406,11 @@ impl ImageFetcher {
         })
     }
 
-    async fn build_pinned_client(&self, url: &Url) -> Result<HttpClient, ImageFetchError> {
+    // AsterForge enforces redirect::Policy::none; each hop gets fresh DNS pins.
+    pub(crate) async fn build_pinned_client(
+        &self,
+        url: &Url,
+    ) -> Result<HttpClient, ImageFetchError> {
         let port = url.port_or_known_default().ok_or_else(|| {
             ImageFetchError::Policy(NetPolicyError::InvalidUrl {
                 detail: "unable to determine target port".to_owned(),
@@ -317,6 +461,18 @@ impl ImageFetcher {
 }
 
 impl ImageFetchPort for ImageFetcher {
+    fn fetch_image_with_bearer<'a>(
+        &'a self,
+        url: &'a str,
+        expected_origin: &'a str,
+        bearer_token: &'a SecretValue,
+        max_bytes: usize,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async move {
+            tokio::select! {biased; ()=crate::cancelled(cancel)=>Err(ImageFetchError::Cancelled),result=self.download(url,max_bytes,Some((expected_origin,bearer_token)))=>result}
+        })
+    }
     fn fetch_image<'a>(
         &'a self,
         url: &'a str,
@@ -381,23 +537,22 @@ fn same_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-fn resolve_image_mime(declared: Option<&str>, bytes: &[u8]) -> String {
-    if let Some(mime) = declared {
-        let lower = mime.trim().to_ascii_lowercase();
-        if lower.starts_with("image/") {
-            return lower;
-        }
-        // Only fall back to magic-byte sniffing when the server sent a generic binary type.
-        if !lower.is_empty()
-            && lower != "application/octet-stream"
-            && lower != "binary/octet-stream"
-        {
-            return lower;
-        }
+fn resolve_image_mime(
+    declared: Option<&str>,
+    bytes: &[u8],
+) -> Result<&'static str, ImageFetchError> {
+    let magic = sniff_image_magic(bytes).ok_or(ImageFetchError::UnsupportedMime)?;
+    match declared
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "application/octet-stream" | "binary/octet-stream" => Ok(magic),
+        "image/jpg" if magic == "image/jpeg" => Ok(magic),
+        value if value == magic => Ok(magic),
+        _ => Err(ImageFetchError::UnsupportedMime),
     }
-    sniff_image_magic(bytes)
-        .unwrap_or("application/octet-stream")
-        .to_owned()
 }
 
 fn sniff_image_magic(bytes: &[u8]) -> Option<&'static str> {
@@ -549,8 +704,8 @@ mod tests {
             )
             .await
             .expect_err("non-image MIME must be rejected");
-        assert!(matches!(bad_mime, ImageFetchError::InvalidContent(_)));
-        assert_eq!(bad_mime.safe_degrade_reason(), "unsupported_image_mime");
+        assert!(matches!(bad_mime, ImageFetchError::UnsupportedMime));
+        assert_eq!(bad_mime.safe_degrade_reason(), "invalid_media_type");
 
         let redir_imds = fetcher
             .fetch(
@@ -565,5 +720,121 @@ mod tests {
         ));
 
         server.abort();
+    }
+}
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use axum::{Router, response::Redirect, routing::get};
+    use tokio::net::TcpListener;
+    #[test]
+    fn limits_and_release() {
+        let b = GlobalMediaBudget::default();
+        let mut turns: Vec<_> = (0..5).map(|_| b.begin_turn(usize::MAX)).collect();
+        let slots: Vec<_> = turns
+            .iter_mut()
+            .filter_map(|t| t.reserve(4_194_304))
+            .collect();
+        assert_eq!(slots.len(), 4);
+        assert_eq!(b.slots.available_permits(), 0);
+        assert_eq!(b.bytes.available_permits(), 0);
+        drop(slots);
+        let mut turn = b.begin_turn(usize::MAX);
+        let one = turn.reserve(usize::MAX).unwrap();
+        assert_eq!(one.limit(), MAX_INLINE_IMAGE_BYTES);
+        one.commit(4_194_304).unwrap();
+        assert_eq!(b.bytes.available_permits(), 12_582_912);
+        let two = turn.reserve(usize::MAX).unwrap();
+        assert_eq!(two.limit(), 4_194_304);
+        two.commit(4_194_304).unwrap();
+        assert!(turn.reserve(1).is_none());
+        drop(turn);
+        assert_eq!(b.bytes.available_permits(), 16_777_216);
+    }
+    #[test]
+    fn magic_and_declaration() {
+        for (data, mime) in [
+            (b"GIF89a".as_slice(), "image/gif"),
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
+            (b"\xff\xd8\xff", "image/jpeg"),
+            (b"RIFF0000WEBP", "image/webp"),
+        ] {
+            for declaration in [
+                None,
+                Some("application/octet-stream"),
+                Some("binary/octet-stream"),
+                Some(mime),
+            ] {
+                assert_eq!(resolve_image_mime(declaration, data).unwrap(), mime);
+            }
+            assert!(resolve_image_mime(Some("image/svg+xml"), data).is_err());
+        }
+        assert!(resolve_image_mime(Some("image/png"), b"<html>").is_err());
+        assert!(resolve_image_mime(Some("image/png"), b"GIF89a").is_err());
+        assert_eq!(
+            resolve_image_mime(Some("IMAGE/JPG"), b"\xff\xd8\xff").unwrap(),
+            "image/jpeg"
+        );
+    }
+    #[tokio::test]
+    async fn bearer_never_returns_after_cross_origin() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let home = format!("http://{}", a.local_addr().unwrap());
+        let other = format!("http://{}", b.local_addr().unwrap());
+        let away = format!("{other}/away");
+        let back = format!("{home}/back");
+        let first = Router::new()
+            .route(
+                "/start",
+                get(|h: HeaderMap| async move {
+                    assert_eq!(h.get(AUTHORIZATION).unwrap(), "Bearer synthetic");
+                    Redirect::temporary("/same")
+                }),
+            )
+            .route(
+                "/same",
+                get(move |h: HeaderMap| async move {
+                    assert!(h.contains_key(AUTHORIZATION));
+                    Redirect::temporary(&away)
+                }),
+            )
+            .route(
+                "/back",
+                get(|h: HeaderMap| async move {
+                    assert!(!h.contains_key(AUTHORIZATION));
+                    StatusCode::UNAUTHORIZED
+                }),
+            );
+        let second = Router::new().route(
+            "/away",
+            get(move |h: HeaderMap| async move {
+                assert!(!h.contains_key(AUTHORIZATION));
+                Redirect::temporary(&back)
+            }),
+        );
+        let one = tokio::spawn(async move {
+            axum::serve(a, first).await.unwrap();
+        });
+        let two = tokio::spawn(async move {
+            axum::serve(b, second).await.unwrap();
+        });
+        let fetcher = ImageFetcher::new().with_allow_loopback_for_test();
+        let token = SecretValue::new("synthetic");
+        let url = format!("{home}/start");
+        assert!(matches!(
+            fetcher
+                .fetch_image_with_bearer(&url, &other, &token, 100, None)
+                .await,
+            Err(ImageFetchError::RedirectRejected { .. })
+        ));
+        assert!(matches!(
+            fetcher
+                .fetch_image_with_bearer(&url, &home, &token, 100, None)
+                .await,
+            Err(ImageFetchError::CrossOriginUnauthorized)
+        ));
+        one.abort();
+        two.abort();
     }
 }
