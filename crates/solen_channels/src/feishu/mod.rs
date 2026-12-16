@@ -36,6 +36,18 @@ use std::{
 };
 use url::Url;
 
+/// In-process transport for synthetic integration fixtures. No endpoint override is exposed.
+#[doc(hidden)]
+pub trait SyntheticApi: ImageFetchPort {
+    /// Simulate a Feishu API response for a validated relative path.
+    fn respond<'a>(
+        &'a self,
+        path: &'a str,
+        body: Option<&'a Value>,
+        token: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<(http::StatusCode, Value), SolenError>>;
+}
+
 /// Shared services provided by the composition root.
 pub struct FeishuDeps {
     /// Live secrets, never captured at configuration load time.
@@ -67,6 +79,7 @@ pub struct FeishuChannel {
     deps: FeishuDeps,
     endpoint: Endpoint,
     network: ImageFetcher,
+    synthetic: Option<Arc<dyn SyntheticApi>>,
     tokens: SingleflightTokenCache,
     nonces: NonceReplayCache,
     bindings: Bindings,
@@ -146,12 +159,19 @@ impl FeishuChannel {
             deps,
             endpoint,
             network: ImageFetcher::new(),
+            synthetic: None,
             tokens,
             nonces: NonceReplayCache::default(),
             bindings: Bindings::default(),
             bucket: Mutex::new((i64::MIN, 30)),
             bot: Mutex::default(),
         })
+    }
+    /// Substitute in-memory services only after all production configuration checks.
+    #[doc(hidden)]
+    pub fn use_synthetic_api(&mut self, api: Arc<dyn SyntheticApi>) {
+        self.deps.images = api.clone();
+        self.synthetic = Some(api);
     }
     fn now(&self) -> i64 {
         read_now_unix(self.deps.clock.as_ref())
@@ -347,6 +367,9 @@ impl FeishuChannel {
         body: Option<&Value>,
         token: Option<&SecretValue>,
     ) -> Result<(http::StatusCode, Value), SolenError> {
+        if let Some(api) = &self.synthetic {
+            return api.respond(path, body, token).await;
+        }
         let url =
             Url::parse(&format!("{}{path}", self.endpoint.base())).map_err(|_error| denied())?;
         let client = self

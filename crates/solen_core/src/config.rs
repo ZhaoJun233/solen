@@ -806,7 +806,7 @@ impl std::fmt::Debug for QqOfficialConfig {
 pub struct ChannelsConfig {
     /// Production `OneBot` v11 (`NapCat`) adapter settings.
     pub onebot_v11: OneBotV11Config,
-    /// Reserved extension slot for Feishu / Lark Open Platform.
+    /// Feishu / Lark Open Platform webhook adapter.
     pub feishu: FeishuConfig,
     /// Reserved extension slot for QQ Official Open Platform (`official:` trust domain).
     pub qq_official: QqOfficialConfig,
@@ -1393,9 +1393,9 @@ impl SolenConfig {
             }
         }
         validate_webhooks(f, q, self.engine.inbound_dedup_ttl_secs)?;
-        if f.enabled || q.enabled {
+        if q.enabled {
             return Err(invalid_channel(
-                "webhook adapter is reserved and cannot be enabled",
+                "QQ Official webhook adapter is reserved and cannot be enabled",
             ));
         }
         Ok(())
@@ -1558,6 +1558,12 @@ fn validate_origin(url: &str, trusted: &[&str]) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+/// Returns whether an API base is safe to import without custom endpoint opt-in.
+#[must_use]
+pub fn trusted_feishu_origin(url: &str) -> bool {
+    validate_origin(url, &["open.feishu.cn", "open.larksuite.com"]).is_ok()
+}
+
 fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result<(), ConfigError> {
     if f.mode != "webhook"
         || !(30..=600).contains(&f.replay_window_secs)
@@ -1588,14 +1594,11 @@ fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result
         return Err(invalid_channel("QqOfficialConfig invalid mode or limit"));
     }
 
-    validate_origin(
-        &f.api_base,
-        if f.allow_custom_endpoints {
-            &[]
-        } else {
-            &["open.feishu.cn", "open.larksuite.com"]
-        },
-    )?;
+    if f.allow_custom_endpoints {
+        validate_origin(&f.api_base, &[])?;
+    } else if !trusted_feishu_origin(&f.api_base) {
+        return Err(invalid_channel("invalid or untrusted Feishu endpoint"));
+    }
     validate_origin(
         &q.api_base,
         if q.allow_custom_endpoints {
@@ -2118,10 +2121,24 @@ mod tests {
         cfg.channels.qq_official.allow_custom_endpoints = true;
         assert!(cfg.validate_channels().is_ok());
         cfg.channels.feishu.enabled = true;
+        cfg.engine.inbound_dedup_ttl_secs = 28_799;
         assert!(cfg.validate_channels().is_err());
+        cfg.engine.inbound_dedup_ttl_secs = 28_800;
+        assert!(cfg.validate_channels().is_ok());
+        cfg.channels.feishu.allow_unencrypted_verification_token = true;
+        assert!(cfg.validate_channels().is_err());
+        cfg.channels.feishu.encrypt_key_ref = None;
+        assert!(cfg.validate_channels().is_err());
+        cfg.channels.feishu.verification_token_ref = Some("token".into());
+        assert!(cfg.validate_channels().is_ok());
         cfg.channels.feishu.enabled = false;
         cfg.channels.qq_official.enabled = true;
-        assert!(cfg.validate_channels().is_err());
+        assert!(
+            cfg.validate_channels()
+                .expect_err("QQ still reserved")
+                .to_string()
+                .contains("reserved")
+        );
         cfg.channels.feishu.enabled = true;
         cfg.channels.qq_official.webhook_path = "/hook-a".into();
         assert!(

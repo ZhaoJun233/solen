@@ -1,6 +1,8 @@
 //! Black-box tests against disposable synthetic databases only.
 #[path = "cases/boundaries.rs"]
 mod boundaries;
+#[path = "cases/feishu.rs"]
+mod feishu;
 #[path = "cases/regressions.rs"]
 mod regressions;
 use aster_forge_utils::time::SystemClock;

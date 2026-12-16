@@ -1,5 +1,6 @@
 //! Offline conversion: all policy decisions are shared between preflight and apply.
 mod access;
+mod channels;
 mod credentials;
 mod env_map;
 mod history;
@@ -258,6 +259,7 @@ impl Plan {
         let env = env_map::Environment::load(spec.source_env.as_deref(), self)?;
         env.configure(&settings, self)?;
         credentials::convert(&source, &env, &settings, unreadable, self).await?;
+        channels::resolve(&settings, &env, self);
         mcp::convert(&env, &meta, self)?;
         history::convert(&source, &meta, archived, self).await?;
         memory::convert(&source, &meta, self).await?;
