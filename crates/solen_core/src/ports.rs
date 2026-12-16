@@ -300,6 +300,29 @@ pub trait DedupRepo: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SolenError>>;
 }
 
+/// Durable monotonic revocation watermarks keyed by canonical conversation key.
+///
+/// Channel adapters use this to keep revoked conversations fenced across restarts: an event whose
+/// timestamp is `<=` the stored watermark can never reopen a passive trigger slot.
+pub trait RevocationStore: Send + Sync {
+    /// Loads all persisted `(conversation_key, revoked_until_unix)` watermarks.
+    ///
+    /// # Errors
+    /// Returns a storage error when persisted watermarks cannot be read or decoded; callers must
+    /// fail closed instead of accepting events under an unknown revocation state.
+    fn load_revocations(&self) -> BoxFuture<'_, Result<Vec<(String, i64)>, SolenError>>;
+
+    /// Atomically raises the watermark for `conversation_key`; an earlier timestamp never lowers it.
+    ///
+    /// # Errors
+    /// Returns a storage error when the watermark cannot be durably advanced.
+    fn advance_revocation<'a>(
+        &'a self,
+        conversation_key: &'a str,
+        event_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>>;
+}
+
 /// Runtime key/value setting override repository (`settings` table).
 pub trait ConfigRepo: Send + Sync {
     /// Reads a JSON setting under `(scope_key, key)`.

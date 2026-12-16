@@ -1044,6 +1044,12 @@ async fn is_muted(shared: &ActorSharedContext, key: &ConversationKey) -> Result<
         .await?
         .is_some_and(|record| record.muted))
 }
+async fn load_conversation(
+    shared: &ActorSharedContext,
+    key: &ConversationKey,
+) -> Result<Option<ConversationRecord>, SolenError> {
+    shared.ports.conversations.get(key).await
+}
 
 fn visible_tools_for_turn(
     shared: &ActorSharedContext,
@@ -1095,12 +1101,8 @@ async fn execute_batch_turn(
         return Ok(TurnOutcome::Cancelled);
     };
     let mut merged_inbound = build_merged_inbound(batch, head);
-    let latest = shared
-        .ports
-        .conversations
-        .get(&merged_inbound.conversation_key)
-        .await?;
-    let existing_conv = latest.as_ref();
+    let initial = load_conversation(shared, &merged_inbound.conversation_key).await?;
+    let existing_conv = initial.as_ref();
     let effective_pacing = resolve_effective_pacing(shared.pacing, existing_conv);
     let now_unix = read_now_unix(&*shared.ports.time_source);
 
@@ -1155,6 +1157,12 @@ async fn execute_batch_turn(
         }
     };
 
+    // Re-read after waiting: mute or model routing may have changed while this turn queued.
+    let latest = load_conversation(shared, &merged_inbound.conversation_key).await?;
+    let existing_conv = latest.as_ref();
+    if existing_conv.is_some_and(|c| c.muted) {
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
+    }
     let media =
         webhook::enrich_batch(shared, batch, head, existing_conv, &mut merged_inbound).await?;
     let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, head, &merged_inbound);

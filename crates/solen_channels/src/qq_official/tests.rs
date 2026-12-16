@@ -12,14 +12,14 @@ use solen_core::{
     channel::ConversationKey,
     ports::{
         ChannelOutboundPort, DeliveryStatus, InboundAdmissionOutcome as Admission, InboundMessage,
-        OutboundMessage, SecretValue, WebhookAdmissionRequest,
+        OutboundMessage, RevocationStore, SecretValue, WebhookAdmissionRequest,
     },
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Mutex,
-        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
     },
 };
 use tokio::{net::TcpListener, sync::Barrier};
@@ -75,6 +75,62 @@ struct Fixture {
     outcomes: Mutex<VecDeque<Admission>>,
     messages: Mutex<Vec<InboundMessage>>,
     images: Mutex<Vec<String>>,
+    revocations: Mutex<BTreeMap<String, i64>>,
+    revocation_load_fail: AtomicBool,
+    revocation_persist_fail: AtomicBool,
+}
+impl Fixture {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: AtomicI64::new(NOW),
+            secret: Mutex::new("abc".into()),
+            outcomes: Mutex::default(),
+            messages: Mutex::default(),
+            images: Mutex::default(),
+            revocations: Mutex::default(),
+            revocation_load_fail: AtomicBool::new(false),
+            revocation_persist_fail: AtomicBool::new(false),
+        })
+    }
+}
+fn storage_error() -> SolenError {
+    SolenError::Transient {
+        component: "channels",
+        detail: "revocation_store_unavailable".into(),
+    }
+}
+impl RevocationStore for Fixture {
+    fn load_revocations(&self) -> BoxFuture<'_, Result<Vec<(String, i64)>, SolenError>> {
+        Box::pin(async move {
+            if self.revocation_load_fail.load(SeqCst) {
+                return Err(storage_error());
+            }
+            Ok(self
+                .revocations
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(key, event)| (key.clone(), *event))
+                .collect())
+        })
+    }
+    fn advance_revocation<'a>(
+        &'a self,
+        conversation_key: &'a str,
+        event_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            if self.revocation_persist_fail.load(SeqCst) {
+                return Err(storage_error());
+            }
+            let mut watermarks = self.revocations.lock().unwrap();
+            let entry = watermarks
+                .entry(conversation_key.to_owned())
+                .or_insert(i64::MIN);
+            *entry = (*entry).max(event_unix);
+            Ok(())
+        })
+    }
 }
 impl TimeSource for Fixture {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
@@ -133,20 +189,14 @@ impl InboundDispatchPort for Fixture {
         })
     }
 }
-fn setup() -> (QqOfficialChannel, Arc<Fixture>) {
-    let f = Arc::new(Fixture {
-        now: AtomicI64::new(NOW),
-        secret: Mutex::new("abc".into()),
-        outcomes: Mutex::default(),
-        messages: Mutex::default(),
-        images: Mutex::default(),
-    });
+fn channel(f: &Arc<Fixture>) -> QqOfficialChannel {
     let deps = QqOfficialDeps {
         secrets: f.clone(),
         clock: f.clone(),
         ingress: f.clone(),
         images: Arc::new(ImageFetcher::new()),
         budget: GlobalMediaBudget::default(),
+        revocations: f.clone(),
     };
     let config = QqOfficialConfig {
         app_id: Some("app".into()),
@@ -154,7 +204,11 @@ fn setup() -> (QqOfficialChannel, Arc<Fixture>) {
         max_outbound_chars: 100,
         ..Default::default()
     };
-    (QqOfficialChannel::new(config, deps).unwrap(), f)
+    QqOfficialChannel::new(config, deps).unwrap()
+}
+fn setup() -> (QqOfficialChannel, Arc<Fixture>) {
+    let f = Fixture::new();
+    (channel(&f), f)
 }
 fn request<'a>(body: &'a [u8], signature: &'a str, timestamp: &'a str) -> WebhookRequest<'a> {
     WebhookRequest {
@@ -831,4 +885,136 @@ async fn partial_unknown_async_and_permanent_receipts() {
     ));
     server.abort();
     assert_eq!(w.requests.lock().unwrap().len(), 2);
+}
+#[test]
+fn http_status_semantics_survive_non_json_bodies() {
+    assert!(matches!(
+        protocol::decode_response(429, 1, b"retry later")
+            .unwrap()
+            .classify(),
+        Outcome::Backoff
+    ));
+    assert!(matches!(
+        protocol::decode_response(403, 1, b"<html>")
+            .unwrap()
+            .classify(),
+        Outcome::Rejected("message_rejected")
+    ));
+    assert!(matches!(
+        protocol::decode_response(500, 1, b"oops"),
+        Err(protocol::Failure::Unknown)
+    ));
+    assert!(matches!(
+        protocol::decode_response(429, 1, br#"{"code":40034128}"#)
+            .unwrap()
+            .classify(),
+        Outcome::Exhausted
+    ));
+    assert!(matches!(
+        protocol::decode_response(429, 1, br#"{"code":40034100}"#)
+            .unwrap()
+            .classify(),
+        Outcome::Rejected("proactive_rate_limit")
+    ));
+}
+#[tokio::test]
+async fn plain_text_429_retries_same_request_and_sequence() {
+    use axum::response::IntoResponse;
+    let (mut ch, _) = setup();
+    ack(&ch, &event(DM, "a", NOW), 0).await;
+    let attempts = Arc::new(AtomicUsize::default());
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let count = attempts.clone();
+    let seen = bodies.clone();
+    let app = Router::new()
+        .route(
+            "/",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"appId":"app","clientSecret":"abc"}));
+                Json(json!({"access_token":"synthetic","expires_in":"7200"}))
+            }),
+        )
+        .fallback(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let count = count.clone();
+            let seen = seen.clone();
+            async move {
+                assert_eq!(headers.get("authorization").unwrap(), "QQBot synthetic");
+                seen.lock().unwrap().push(body);
+                if count.fetch_add(1, SeqCst) == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "1")],
+                        "retry later",
+                    )
+                        .into_response()
+                } else {
+                    Json(json!({"id":"done"})).into_response()
+                }
+            }
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    ch.auth = Endpoint::local(addr);
+    ch.api = Endpoint::local(addr);
+    ch.network = ImageFetcher::new().with_allow_loopback_for_test();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let receipt = ch.send_with_receipt(&msg("a", "x"), None).await.unwrap();
+    server.abort();
+    assert_eq!(receipt.status, DeliveryStatus::Delivered);
+    assert_eq!(attempts.load(SeqCst), 2);
+    let seen = bodies.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.first(), seen.get(1));
+    assert_eq!(
+        seen.first().and_then(|body| body.get("msg_seq")),
+        Some(&json!(1))
+    );
+}
+#[tokio::test]
+async fn revocation_watermarks_survive_restart_for_group_and_friend() {
+    for group in [true, false] {
+        let f = Fixture::new();
+        let first = channel(&f);
+        let (key, kind, payload) = if group {
+            (
+                GROUP,
+                "GROUP_DEL_ROBOT",
+                json!({"group_openid":"g","timestamp":NOW}),
+            )
+        } else {
+            (DM, "FRIEND_DEL", json!({"openid":"u","timestamp":NOW}))
+        };
+        ack(&first, &json!({"op":0,"t":kind,"d":payload}), 0).await;
+        drop(first);
+        let restarted = channel(&f);
+        for (id, ts) in [("equal", NOW), ("earlier", NOW - 1), ("never", NOW - 30)] {
+            ack(&restarted, &event(key, id, ts), 0).await;
+        }
+        assert!(
+            f.messages.lock().unwrap().is_empty(),
+            "revoked event reopened after restart"
+        );
+        ack(&restarted, &event(key, "after", NOW + 1), 0).await;
+        assert_eq!(f.messages.lock().unwrap().len(), 1);
+    }
+}
+#[tokio::test]
+async fn revocation_restore_and_persist_failures_fail_closed() {
+    let f = Fixture::new();
+    f.revocation_load_fail.store(true, SeqCst);
+    let ch = channel(&f);
+    ack(&ch, &event(GROUP, "blocked", NOW), 1).await;
+    assert!(f.messages.lock().unwrap().is_empty());
+    f.revocation_load_fail.store(false, SeqCst);
+    f.revocation_persist_fail.store(true, SeqCst);
+    ack(
+        &ch,
+        &json!({"op":0,"t":"GROUP_DEL_ROBOT","d":{"group_openid":"g","timestamp":NOW}}),
+        1,
+    )
+    .await;
+    ack(&ch, &event(GROUP, "blocked", NOW), 0).await;
+    assert!(f.messages.lock().unwrap().is_empty());
 }

@@ -19,8 +19,9 @@ use solen_core::{
     error::SolenError,
     ports::{
         BoxFuture, CancelTokenPort, EnrichmentOutcome, EnrichmentRequest, InboundDispatchPort,
-        InboundEnrichmentPort, ReadinessProbe, SecretStore, VisionCapability, WebhookHeaderSpec,
-        WebhookHttpStatus as Status, WebhookIngressPort, WebhookRequest, WebhookResponse,
+        InboundEnrichmentPort, ReadinessProbe, RevocationStore, SecretStore, VisionCapability,
+        WebhookHeaderSpec, WebhookHttpStatus as Status, WebhookIngressPort, WebhookRequest,
+        WebhookResponse,
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -47,6 +48,8 @@ pub struct QqOfficialDeps {
     pub images: Arc<dyn ImageFetchPort>,
     /// Shared memory ceiling.
     pub budget: GlobalMediaBudget,
+    /// Durable monotonic conversation revocation watermarks.
+    pub revocations: Arc<dyn RevocationStore>,
 }
 /// A single application identity, token generation and authorization namespace.
 pub struct QqOfficialChannel {
@@ -60,6 +63,7 @@ pub struct QqOfficialChannel {
     network: ImageFetcher,
     tokens: SingleflightTokenCache,
     tracker: PassiveSeqTracker,
+    hydration: tokio::sync::Mutex<()>,
 }
 fn denied(reason: &'static str) -> SolenError {
     SolenError::PolicyDenied {
@@ -119,6 +123,7 @@ impl QqOfficialChannel {
             network: ImageFetcher::new(),
             tokens,
             tracker: PassiveSeqTracker::default(),
+            hydration: tokio::sync::Mutex::default(),
         })
     }
     #[doc(hidden)]
@@ -128,6 +133,18 @@ impl QqOfficialChannel {
     }
     fn now(&self) -> i64 {
         read_now_unix(self.deps.clock.as_ref())
+    }
+    async fn ensure_revocations_loaded(&self) -> Result<(), SolenError> {
+        if self.tracker.hydrated() {
+            return Ok(());
+        }
+        let _guard = self.hydration.lock().await;
+        if self.tracker.hydrated() {
+            return Ok(());
+        }
+        let rows = self.deps.revocations.load_revocations().await?;
+        self.tracker.merge_persisted(rows, self.now());
+        Ok(())
     }
     async fn receive(&self, r: WebhookRequest<'_>) -> Result<WebhookResponse, Status> {
         if r.body.len() > self.config.max_webhook_body_bytes {

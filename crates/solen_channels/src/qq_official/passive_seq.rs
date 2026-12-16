@@ -42,6 +42,7 @@ pub(super) struct TrackerTables {
     revoked: BTreeMap<String, i64>,
     // Overflow must not evict a live tombstone and reopen an older trigger.
     overflow: Option<i64>,
+    hydrated: bool,
 }
 #[derive(Default, Clone)]
 pub(super) struct PassiveSeqTracker(Arc<Mutex<TrackerTables>>);
@@ -131,6 +132,18 @@ impl TrackerTables {
     fn full(&self) -> bool {
         self.pending.saturating_add(self.slots.len()) >= MAX_TRACKED_TRIGGERS
     }
+    fn record_watermark(&mut self, conversation: &str, event: i64, now: i64) {
+        if self.revoked.len() >= MAX_TRACKED_TRIGGERS && !self.revoked.contains_key(conversation) {
+            self.revoked.retain(|_, ts| ts.saturating_add(3600) > now);
+        }
+        if let Some(ts) = self.revoked.get_mut(conversation) {
+            *ts = (*ts).max(event);
+        } else if self.revoked.len() < MAX_TRACKED_TRIGGERS {
+            self.revoked.insert(conversation.into(), event);
+        } else {
+            self.overflow = Some(event.max(self.overflow.unwrap_or(i64::MIN)));
+        }
+    }
 }
 pub(super) enum Reserve {
     Ready(Arc<dyn AdmissionCommitHook>),
@@ -186,15 +199,19 @@ impl PassiveSeqTracker {
                 s.revoked.store(true, Ordering::Release);
             }
         }
-        if t.revoked.len() >= MAX_TRACKED_TRIGGERS {
-            t.revoked.retain(|_, ts| ts.saturating_add(3600) > now);
+        t.record_watermark(conversation, event, now);
+    }
+    pub fn hydrated(&self) -> bool {
+        self.tables().hydrated
+    }
+    /// Merges persisted watermarks once; rows older than the passive window cannot authorize again.
+    pub fn merge_persisted(&self, rows: Vec<(String, i64)>, now: i64) {
+        let mut t = self.tables();
+        for (conversation, event) in rows {
+            if event.saturating_add(3600) > now {
+                t.record_watermark(&conversation, event, now);
+            }
         }
-        if let Some(ts) = t.revoked.get_mut(conversation) {
-            *ts = (*ts).max(event);
-        } else if t.revoked.len() < MAX_TRACKED_TRIGGERS {
-            t.revoked.insert(conversation.into(), event);
-        } else {
-            t.overflow = Some(event.max(t.overflow.unwrap_or(i64::MIN)));
-        }
+        t.hydrated = true;
     }
 }

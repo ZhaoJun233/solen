@@ -139,7 +139,7 @@ pub(super) fn inbound(
         .map(str::to_owned)
         .or_else(|| root.clone())
         .filter(|q| q != mid);
-    let (text, images) = parse_content(msg, cap.min(5));
+    let (text, images) = parse_content(msg, cap);
     let in_thread = msg
         .get("thread_id")
         .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))

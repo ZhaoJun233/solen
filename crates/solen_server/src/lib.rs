@@ -614,6 +614,7 @@ async fn assemble_channels(
                 ingress: sink.clone(),
                 images: Arc::new(ImageFetcher::new()),
                 budget,
+                revocations: storage_arc.clone(),
             },
         )?;
         if let Some(api) = synthetic.qq {

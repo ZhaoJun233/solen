@@ -28,7 +28,8 @@ use solen_core::policy::PrincipalRole;
 use solen_core::ports::{
     AccessRule, AccessRuleRepo, BoxFuture, ConfigRepo, ConversationRecord, ConversationRepo,
     ConversationSummary, DedupRepo, DedupStatus, MemoryFact, MemoryRepo, ModelProviderRecord,
-    ModelProviderRepo, ReadinessProbe, SecretStore, SecretValue, StoragePort, StoredMessage,
+    ModelProviderRepo, ReadinessProbe, RevocationStore, SecretStore, SecretValue, StoragePort,
+    StoredMessage,
 };
 #[cfg(feature = "reminders")]
 use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind, ScheduledJob};
@@ -1045,6 +1046,81 @@ impl DedupRepo for SolenStorage {
                             .await
                             .map_err(driver_db_err)?;
                         Ok::<u64, DbError>(res.rows_affected())
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+}
+
+/// Settings-table scope holding durable channel revocation watermarks (no extra table).
+pub(crate) const REVOCATION_SCOPE: &str = "channel_revocations";
+
+impl RevocationStore for SolenStorage {
+    fn load_revocations(&self) -> BoxFuture<'_, Result<Vec<(String, i64)>, SolenError>> {
+        Box::pin(async move {
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT key, value_json FROM settings WHERE scope_key = ? ORDER BY key",
+                    vec![REVOCATION_SCOPE.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let key: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+                let raw: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+                let value =
+                    serde_json::from_str::<i64>(&raw).map_err(|_err| SolenError::Internal {
+                        component: "storage",
+                        detail: "corrupt revocation watermark".to_owned(),
+                    })?;
+                out.push((key, value));
+            }
+            Ok(out)
+        })
+    }
+
+    fn advance_revocation<'a>(
+        &'a self,
+        conversation_key: &'a str,
+        event_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let conversation_key = conversation_key.to_owned();
+            let value_json = format!("{event_unix}");
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let conversation_key = conversation_key.clone();
+                    let value_json = value_json.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO settings (scope_key, key, value_json, updated_unix) \
+                             VALUES (?, ?, ?, ?) \
+                             ON CONFLICT(scope_key, key) DO UPDATE SET \
+                                value_json = CASE \
+                                  WHEN CAST(settings.value_json AS INTEGER) >= CAST(excluded.value_json AS INTEGER) \
+                                  THEN settings.value_json ELSE excluded.value_json END, \
+                                updated_unix = excluded.updated_unix",
+                            vec![
+                                REVOCATION_SCOPE.into(),
+                                conversation_key.into(),
+                                value_json.into(),
+                                event_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        Ok::<(), DbError>(())
                     })
                 },
                 DbError::is_retryable,

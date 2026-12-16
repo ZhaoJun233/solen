@@ -403,6 +403,7 @@ mod tests {
         rules: Mutex<Vec<AccessRule>>,
         sent_outbound: Mutex<Vec<OutboundMessage>>,
         next_msg_id: AtomicI64,
+        get_count: AtomicUsize,
     }
 
     impl ConversationRepo for InMemoryRepos {
@@ -410,7 +411,11 @@ mod tests {
             &'a self,
             key: &'a ConversationKey,
         ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
-            Box::pin(async move { Ok(self.convs.lock().expect("lock").get(key.as_str()).cloned()) })
+            Box::pin(async move {
+                let found = self.convs.lock().expect("lock").get(key.as_str()).cloned();
+                self.get_count.fetch_add(1, Ordering::AcqRel);
+                Ok(found)
+            })
         }
         fn upsert<'a>(
             &'a self,
@@ -2262,6 +2267,169 @@ mod tests {
             }
             Box::pin(async move { Ok(out) })
         }
+    }
+
+    #[cfg(feature = "reminders")]
+    struct PendingClaimStore(Notify);
+
+    #[cfg(feature = "reminders")]
+    impl solen_core::ports::ReminderStorePort for PendingClaimStore {
+        fn create_job<'a>(
+            &'a self,
+            _job: &'a solen_core::ports::NewScheduledJob,
+        ) -> BoxFuture<'a, Result<solen_core::ports::ScheduledJob, SolenError>> {
+            Box::pin(async {
+                Err(SolenError::Internal {
+                    component: "test",
+                    detail: "unused".into(),
+                })
+            })
+        }
+        fn list_jobs_for_conversation<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Vec<solen_core::ports::ScheduledJob>, SolenError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn cancel_job_for_conversation<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _id: &'a str,
+            _now: i64,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn claim_due_jobs(
+            &self,
+            _now: i64,
+            _limit: usize,
+        ) -> BoxFuture<'_, Result<Vec<solen_core::ports::ScheduledJob>, SolenError>> {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[cfg(feature = "reminders")]
+    struct HangingConversationRepo(Notify);
+
+    #[cfg(feature = "reminders")]
+    impl ConversationRepo for HangingConversationRepo {
+        fn get<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+        fn upsert<'a>(
+            &'a self,
+            _record: &'a ConversationRecord,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_muted<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _state: solen_core::ports::MuteState,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn touch<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _channel: ChannelKind,
+            _title: String,
+            _now: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn has_platform_message<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn append_message<'a>(
+            &'a self,
+            _message: &'a StoredMessage,
+        ) -> BoxFuture<'a, Result<i64, SolenError>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn messages_after<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _after_id: i64,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[cfg(feature = "reminders")]
+    #[tokio::test]
+    async fn reminder_claim_and_conversation_resolution_observe_cancellation() {
+        use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind};
+
+        let store = Arc::new(PendingClaimStore(Notify::new()));
+        let cancel = CancellationToken::new();
+        let dispatcher = Arc::new(crate::ReminderDispatcher::new(
+            store.clone(),
+            BTreeMap::new(),
+            None,
+            Arc::new(VirtualClock::new(123)),
+            Duration::from_millis(20),
+        ));
+        let handle = dispatcher.spawn(cancel.clone());
+        tokio::time::timeout(Duration::from_secs(1), store.0.notified())
+            .await
+            .expect("claim started");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("pending claim unblocks on cancel")
+            .expect("dispatcher joins cleanly");
+
+        let jobs = Arc::new(InMemoryReminderStore {
+            jobs: Mutex::new(Vec::new()),
+        });
+        jobs.create_job(&NewScheduledJob {
+            id: "rem-cancel-resolve".into(),
+            conversation_key: ConversationKey::parse("local:pending").expect("key"),
+            created_by: "owner".into(),
+            schedule_kind: ScheduleKind::Once,
+            cron_expr: None,
+            next_run_at: 100,
+            payload_text: "fixture".into(),
+            now_unix: 90,
+        })
+        .await
+        .expect("seed job");
+        let conversations = Arc::new(HangingConversationRepo(Notify::new()));
+        let cancel = CancellationToken::new();
+        let dispatcher = Arc::new(crate::ReminderDispatcher::new(
+            jobs,
+            BTreeMap::new(),
+            Some(conversations.clone()),
+            Arc::new(VirtualClock::new(123)),
+            Duration::from_millis(20),
+        ));
+        let handle = dispatcher.spawn(cancel.clone());
+        tokio::time::timeout(Duration::from_secs(1), conversations.0.notified())
+            .await
+            .expect("conversation resolution started");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("pending conversation resolution unblocks on cancel")
+            .expect("dispatcher joins cleanly");
     }
 
     #[cfg(feature = "reminders")]

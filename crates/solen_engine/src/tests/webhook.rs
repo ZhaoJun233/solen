@@ -6,9 +6,10 @@ use super::{
     local_msg,
 };
 use solen_core::ports::{
-    AdmissionCommitHook, DeferredEnrichment, DeliveryStatus, EnrichmentOutcome, EnrichmentRequest,
-    InboundAdmissionOutcome as Outcome, InboundDispatchPort, InboundEnrichmentPort,
-    OutboundDeliveryReceipt, VisionCapability, WebhookAdmissionRequest,
+    AdmissionCommitHook, ConversationRepo, DeferredEnrichment, DeliveryStatus, EnrichmentOutcome,
+    EnrichmentRequest, InboundAdmissionOutcome as Outcome, InboundDispatchPort,
+    InboundEnrichmentPort, LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink, MemoryRepo,
+    MuteState, OutboundDeliveryReceipt, VisionCapability, WebhookAdmissionRequest,
 };
 fn request(id: &str) -> WebhookAdmissionRequest {
     WebhookAdmissionRequest {
@@ -308,4 +309,169 @@ async fn webhook_ack_precedes_enrichment_and_only_confirmed_prefix_is_persisted(
     let last = messages.last().expect("assistant");
     assert_eq!(last.content, "confirmed");
     assert_eq!(last.platform_msg_id.as_deref(), Some("prefix"));
+}
+struct AliasVisionMock {
+    inner: Arc<MockLlm>,
+    supported_alias: &'static str,
+}
+impl LlmProviderPort for AliasVisionMock {
+    fn provider_id(&self) -> &'static str {
+        "vision_mock"
+    }
+    fn supports_vision_for_alias(&self, model_alias: &str) -> VisionCapability {
+        if model_alias == self.supported_alias {
+            VisionCapability::Supported
+        } else {
+            VisionCapability::Unsupported
+        }
+    }
+    fn complete<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+    ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        self.inner.complete(request)
+    }
+    fn complete_stream<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        sink: Option<&'a dyn LlmStreamSink>,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        self.inner.complete_stream(request, sink, cancel)
+    }
+}
+#[derive(Default)]
+struct EnrichCounter {
+    hits: AtomicUsize,
+}
+impl InboundEnrichmentPort for EnrichCounter {
+    fn channel_kind(&self) -> ChannelKind {
+        ChannelKind::Local
+    }
+    fn enrich<'a>(
+        &'a self,
+        request: EnrichmentRequest,
+        _cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>> {
+        Box::pin(async move {
+            self.hits
+                .fetch_add(request.spec.image_locators.len(), Ordering::AcqRel);
+            Ok(EnrichmentOutcome::default())
+        })
+    }
+}
+fn vision_engine(
+    repos: &Arc<InMemoryRepos>,
+    enricher: Arc<EnrichCounter>,
+    llm: Arc<MockLlm>,
+) -> (EngineRuntime, Arc<IngressGuard>) {
+    let guard = Arc::new(IngressGuard::new(
+        IngressGuardConfig {
+            max_inflight_turns: 1,
+            ..IngressGuardConfig::default()
+        },
+        repos.clone(),
+        repos.clone(),
+    ));
+    let conversations: Arc<dyn ConversationRepo> = repos.clone();
+    let memory: Arc<dyn MemoryRepo> = repos.clone();
+    let outbound: Arc<dyn ChannelOutboundPort> = repos.clone();
+    let engine = EngineRuntime::with_ports(
+        EngineSettings {
+            group_debounce_ms: 0,
+            ..EngineSettings::default()
+        },
+        ReplyPacingDefaults::default(),
+        guard.clone(),
+        Arc::new(EnginePorts {
+            conversations,
+            memory,
+            llm: Arc::new(AliasVisionMock {
+                inner: llm,
+                supported_alias: "default",
+            }),
+            channels: std::collections::BTreeMap::from([(ChannelKind::Local, outbound)]),
+            tools: None,
+            time_source: Arc::new(VirtualClock::new(100)),
+        }),
+    );
+    engine.register_enricher(enricher, Duration::from_secs(1));
+    (engine, guard)
+}
+async fn wait_queued_turn(repos: &InMemoryRepos) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while repos.get_count.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("actor reached queued turn");
+}
+#[tokio::test]
+async fn muted_while_waiting_for_turn_permit_skips_enrichment_and_model() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let llm = Arc::new(MockLlm {
+        mode: MockLlmMode::Echo,
+        calls: AtomicUsize::new(0),
+    });
+    let enricher = Arc::new(EnrichCounter::default());
+    let (engine, guard) = vision_engine(&repos, enricher.clone(), llm.clone());
+    let request = deferred("muted");
+    let key = request.message.conversation_key.clone();
+    repos
+        .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+        .await
+        .expect("touch");
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine.admit_webhook(request).await.expect("admit"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    repos.set_muted(&key, MuteState::Muted).await.expect("mute");
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 0);
+}
+#[tokio::test]
+async fn route_override_while_queued_uses_latest_conversation_model_alias() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let llm = Arc::new(MockLlm {
+        mode: MockLlmMode::Echo,
+        calls: AtomicUsize::new(0),
+    });
+    let enricher = Arc::new(EnrichCounter::default());
+    let (engine, guard) = vision_engine(&repos, enricher.clone(), llm.clone());
+    let request = deferred("route");
+    let key = request.message.conversation_key.clone();
+    repos
+        .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+        .await
+        .expect("touch");
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine.admit_webhook(request).await.expect("admit"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    let mut record = repos
+        .get(&key)
+        .await
+        .expect("get")
+        .expect("conversation record");
+    record.model_override = Some("text-only".into());
+    repos.upsert(&record).await.expect("upsert");
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 1);
 }

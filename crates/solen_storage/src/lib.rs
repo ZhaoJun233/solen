@@ -1237,4 +1237,61 @@ format = "text"
         assert_eq!(second_cron.first().map(|j| j.next_run_at), Some(2_700));
         reopened.checkpoint_and_close().await.expect("final close");
     }
+
+    #[tokio::test]
+    async fn revocation_watermarks_are_monotonic_and_persistent() {
+        use solen_core::ports::RevocationStore;
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let opts = StorageOpenOptions {
+            master_key: MasterKeySource::Explicit(test_master_key()),
+            ..StorageOpenOptions::default()
+        };
+        let storage = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts.clone())
+            .await
+            .expect("open");
+        storage
+            .advance_revocation("official:group:g", 500)
+            .await
+            .expect("advance");
+        storage
+            .advance_revocation("official:group:g", 300)
+            .await
+            .expect("lower watermark ignored");
+        storage
+            .advance_revocation("official:dm:u", 100)
+            .await
+            .expect("advance dm");
+        let expected = vec![
+            ("official:dm:u".to_owned(), 100),
+            ("official:group:g".to_owned(), 500),
+        ];
+        assert_eq!(storage.load_revocations().await.expect("load"), expected);
+        storage.checkpoint_and_close().await.expect("close");
+        let reopened = SolenStorage::open_with_options(&cfg, Arc::new(SystemClock), opts)
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.load_revocations().await.expect("reload"), expected);
+        reopened
+            .writer()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO settings(scope_key,key,value_json,updated_unix) VALUES(?,?,?,?)",
+                vec![
+                    crate::store::REVOCATION_SCOPE.into(),
+                    "official:group:bad".into(),
+                    "not-json".into(),
+                    1_i64.into(),
+                ],
+            ))
+            .await
+            .expect("corrupt watermark");
+        assert!(
+            reopened.load_revocations().await.is_err(),
+            "corrupt watermarks must fail closed"
+        );
+        reopened.checkpoint_and_close().await.expect("close");
+    }
 }

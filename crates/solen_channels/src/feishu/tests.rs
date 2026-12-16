@@ -622,3 +622,67 @@ async fn enrichment_requires_admission_vision_and_matching_resources() {
         Some(ContentBlock::Image { .. })
     ));
 }
+#[tokio::test]
+async fn late_waiter_rechecks_deleted_credential_and_hard_expiry() {
+    let (ch, f) = setup();
+    let go = tokio::sync::Notify::new();
+    let mut leader = Box::pin(ch.tokens.get(|_, _| async {
+        go.notified().await;
+        Ok((SecretValue::new("same"), 500))
+    }));
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    let mut waiter = Box::pin(issue(&ch, 60));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    go.notify_one();
+    let generation = leader.await.unwrap().generation;
+    assert!(generation > 0);
+    *f.secret.lock().unwrap() = None;
+    assert!(issue(&ch, 60).await.is_err());
+    assert!(
+        waiter.await.is_err(),
+        "deleted credential waiter returned stale token"
+    );
+
+    let (ch, f) = setup();
+    let go = tokio::sync::Notify::new();
+    let mut leader = Box::pin(ch.tokens.get(|_, _| async {
+        go.notified().await;
+        Ok((SecretValue::new("same"), 10))
+    }));
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    let mut waiter = Box::pin(issue(&ch, 60));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    go.notify_one();
+    let generation = leader.await.unwrap().generation;
+    f.now.fetch_add(11, SeqCst);
+    let late = waiter.await;
+    assert!(!matches!(late, Ok(ref token) if token.generation == generation));
+    assert!(late.is_ok(), "expired waiter re-elects a fresh token");
+}
+#[test]
+fn post_image_cap_honors_configured_limit_up_to_eight() {
+    let nodes: Vec<Value> = (0..8)
+        .map(|i| json!({"tag":"img","image_key":format!("img{i}")}))
+        .collect();
+    let event = json!({
+        "header":{"event_type":"im.message.receive_v1","event_id":"ev1"},
+        "event":{
+            "sender":{"sender_type":"user","sender_id":{"open_id":"ou1"}},
+            "message":{
+                "chat_type":"p2p",
+                "message_id":"om1",
+                "chat_id":"oc1",
+                "message_type":"post",
+                "content":json!({"zh_cn":{"content":[[],nodes]}}).to_string()
+            }
+        }
+    });
+    let (req8, _) = protocol::inbound(&event, None, 8).unwrap();
+    assert_eq!(
+        req8.enrichment.unwrap().image_locators.len(),
+        8,
+        "configured cap 8 must not be clamped to 5"
+    );
+    let (req5, _) = protocol::inbound(&event, None, 5).unwrap();
+    assert_eq!(req5.enrichment.unwrap().image_locators.len(), 5);
+}

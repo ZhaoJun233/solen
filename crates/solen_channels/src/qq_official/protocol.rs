@@ -121,6 +121,22 @@ fn ack(retry: Ack) -> WebhookResponse {
     }
 }
 impl QqOfficialChannel {
+    async fn revoke_watermark(
+        &self,
+        conversation_key: &ConversationKey,
+        event: i64,
+        now: i64,
+    ) -> WebhookResponse {
+        let persisted = self
+            .deps
+            .revocations
+            .advance_revocation(conversation_key.as_str(), event)
+            .await
+            .is_ok();
+        self.tracker
+            .revoke_conversation(conversation_key.as_str(), event, now);
+        ack(if persisted { Ack::Done } else { Ack::Retry })
+    }
     fn event_time(&self, d: &Value, kind: &str, now: i64) -> Result<i64, Status> {
         let bad = Status::BadRequest;
         let revoke = matches!(kind, "GROUP_DEL_ROBOT" | "FRIEND_DEL");
@@ -156,6 +172,9 @@ impl QqOfficialChannel {
             "FRIEND_DEL" => (false, true, "/openid"),
             _ => return Ok(ack(Ack::Done)),
         };
+        if self.ensure_revocations_loaded().await.is_err() {
+            return Ok(ack(Ack::Retry));
+        }
         let d = v.get("d").ok_or(bad)?;
         let field = |p: &str| d.pointer(p).and_then(Value::as_str).filter(|s| segment(s));
         let target = field(path)
@@ -175,9 +194,7 @@ impl QqOfficialChannel {
         let now = self.now();
         let event = self.event_time(d, kind, now)?;
         if revoke {
-            self.tracker
-                .revoke_conversation(conversation_key.as_str(), event, now);
-            return Ok(ack(Ack::Done));
+            return Ok(self.revoke_watermark(&conversation_key, event, now).await);
         }
         let sender = if group {
             field("/author/member_openid").ok_or(bad)?
@@ -251,6 +268,31 @@ pub(super) struct Response {
     pub body: Value,
     pub delay: u64,
 }
+/// Decodes a completed HTTP response; explicit 4xx status semantics survive non-JSON bodies.
+pub(super) fn decode_response(status: u16, delay: u64, bytes: &[u8]) -> Result<Response, Failure> {
+    if bytes.is_empty() || status == 401 {
+        return Ok(Response {
+            status,
+            body: Value::Null,
+            delay,
+        });
+    }
+    match serde_json::from_slice(bytes) {
+        Ok(body) => Ok(Response {
+            status,
+            body,
+            delay,
+        }),
+        // 4xx without JSON cannot carry an explicit permanent code; classify by HTTP status.
+        Err(_error) if (400..500).contains(&status) => Ok(Response {
+            status,
+            body: Value::Null,
+            delay,
+        }),
+        Err(_error) => Err(Failure::Unknown),
+    }
+}
+#[derive(Debug)]
 pub(super) enum Failure {
     Connect,
     Unknown,
@@ -335,16 +377,7 @@ impl QqOfficialChannel {
         )
         .await
         .map_err(|_error| Failure::Unknown)?;
-        let body = if bytes.is_empty() || status == 401 {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_error| Failure::Unknown)?
-        };
-        Ok(Response {
-            status,
-            body,
-            delay,
-        })
+        decode_response(status, delay, &bytes)
     }
     pub(super) async fn http(
         &self,

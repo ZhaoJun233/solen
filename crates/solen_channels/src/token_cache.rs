@@ -17,7 +17,14 @@ pub(crate) struct IssuedToken {
     pub generation: u64,
 }
 type Output = Result<IssuedToken, SolenError>;
-type Flight = watch::Sender<Option<Output>>;
+/// Result published to waiters bound to the credential fingerprint and hard expiry of the flight.
+#[derive(Clone)]
+struct FlightResult {
+    output: Output,
+    fingerprint: Option<[u8; 32]>,
+    hard_expires_at: Option<i64>,
+}
+type Flight = watch::Sender<Option<FlightResult>>;
 #[derive(Default)]
 enum State {
     #[default]
@@ -30,6 +37,7 @@ enum State {
 struct Inner {
     fingerprint: Option<[u8; 32]>,
     generation: u64,
+    invalidated_up_to: u64,
     state: State,
 }
 
@@ -87,6 +95,7 @@ impl SingleflightTokenCache {
     }
     pub fn invalidate_generation(&self, generation: u64) {
         let mut inner = self.lock();
+        inner.invalidated_up_to = inner.invalidated_up_to.max(generation);
         if matches!(&inner.state, State::Cached(token,_) if token.generation==generation) {
             inner.state = State::Empty;
         }
@@ -139,10 +148,14 @@ impl SingleflightTokenCache {
             drop(serial);
             match election {
                 Err(mut rx) => {
-                    if rx.changed().await.is_ok()
-                        && let Some(output) = rx.borrow_and_update().clone()
-                    {
-                        return output;
+                    if rx.changed().await.is_err() {
+                        continue;
+                    }
+                    let Some(published) = rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    if self.waiter_can_use(&published).await {
+                        return published.output;
                     }
                 }
                 Ok(leader) => {
@@ -155,6 +168,39 @@ impl SingleflightTokenCache {
             }
         }
     }
+    async fn credential_matches(&self, expected: Option<[u8; 32]>) -> bool {
+        let Some(expected) = expected else {
+            return false;
+        };
+        let value = self
+            .secrets
+            .resolve(&self.reference)
+            .await
+            .ok()
+            .flatten()
+            .filter(usable);
+        let Some(value) = value else {
+            return false;
+        };
+        let current: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
+        bool::from(current.as_slice().ct_eq(expected.as_slice()))
+    }
+    async fn waiter_can_use(&self, published: &FlightResult) -> bool {
+        let Ok(token) = &published.output else {
+            return false;
+        };
+        let Some(hard) = published.hard_expires_at else {
+            return false;
+        };
+        if read_now_unix(self.clock.as_ref()) >= hard {
+            return false;
+        }
+        let generation_valid = {
+            let inner = self.lock();
+            token.generation > inner.invalidated_up_to
+        };
+        generation_valid && self.credential_matches(published.fingerprint).await
+    }
     fn finish(
         &self,
         leader: &Leader<'_>,
@@ -166,29 +212,34 @@ impl SingleflightTokenCache {
             return Err(denied());
         }
         let now = read_now_unix(self.clock.as_ref());
+        let fingerprint = inner.fingerprint;
+        let mut hard_expires_at = None;
         let output = result.and_then(|(value, ttl)| {
             let ttl = i64::try_from(ttl.min(2_592_000)).map_err(|_error| denied())?;
             let hard = started.checked_add(ttl).ok_or_else(denied)?;
             if !usable(&value) || ttl == 0 || now >= hard {
                 return Err(denied());
             }
-            inner.generation = inner.generation.checked_add(1).ok_or_else(denied)?;
-            let token = IssuedToken {
-                value,
-                generation: inner.generation,
-            };
+            let generation = inner.generation.checked_add(1).ok_or_else(denied)?;
+            inner.generation = generation;
+            let token = IssuedToken { value, generation };
             let soft = hard.saturating_sub(ttl.checked_div(5).unwrap_or_default().clamp(5, 300));
             inner.state = if ttl > 15 && now < soft {
                 State::Cached(token.clone(), soft)
             } else {
                 State::Empty
             };
+            hard_expires_at = Some(hard);
             Ok(token)
         });
         if let Err(error) = &output {
             inner.state = State::Backoff(now.saturating_add(2), error.clone());
         }
-        leader.tx.send_replace(Some(output.clone()));
+        leader.tx.send_replace(Some(FlightResult {
+            output: output.clone(),
+            fingerprint,
+            hard_expires_at,
+        }));
         output
     }
 }

@@ -81,15 +81,22 @@ impl ReminderDispatcher {
         let cancel = crate::supervisor::EngineCancelAdapter {
             token: token.clone(),
         };
+        if token.is_cancelled() {
+            return ReminderTickReport::default();
+        }
         let now_unix = read_now_unix(&*self.time_source);
-        let claimed_jobs = match self.store.claim_due_jobs(now_unix, self.batch_limit).await {
-            Ok(jobs) => jobs,
-            Err(err) => {
-                aster_forge_logging::warn!(
-                    error_kind = err.kind().as_str(),
-                    "reminder dispatcher failed to claim due jobs"
-                );
-                return ReminderTickReport::default();
+        // Dropping this future on cancellation rolls back any uncommitted claim transaction.
+        let claimed_jobs = tokio::select! {biased;
+            ()=token.cancelled()=>return ReminderTickReport::default(),
+            result=self.store.claim_due_jobs(now_unix,self.batch_limit)=>match result {
+                Ok(jobs)=>jobs,
+                Err(err)=>{
+                    aster_forge_logging::warn!(
+                        error_kind=err.kind().as_str(),
+                        "reminder dispatcher failed to claim due jobs"
+                    );
+                    return ReminderTickReport::default();
+                }
             }
         };
 
@@ -99,11 +106,17 @@ impl ReminderDispatcher {
             failed: 0,
         };
         for job in claimed_jobs {
+            if token.is_cancelled() {
+                break;
+            }
             if job.conversation_key.is_official() {
                 report.failed = report.failed.saturating_add(1);
                 continue;
             }
-            let channel_kind = self.resolve_channel_kind(&job.conversation_key).await;
+            let channel_kind = tokio::select! {biased;
+                ()=token.cancelled()=>break,
+                kind=self.resolve_channel_kind(&job.conversation_key)=>kind,
+            };
             let Some(outbound) = self.channels.get(&channel_kind) else {
                 aster_forge_logging::warn!(
                     job_id = %job.id,
