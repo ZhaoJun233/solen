@@ -132,6 +132,8 @@ pub fn env_overrides_from_process() -> EnvOverrides {
         port: std::env::var("SOLEN_PORT").ok(),
         data_dir: std::env::var("SOLEN_DATA_DIR").ok(),
         log_level: std::env::var("SOLEN_LOG_LEVEL").ok(),
+        control_token_ref: std::env::var("SOLEN_CONTROL_TOKEN_REF").ok(),
+        control_token: std::env::var("SOLEN_CONTROL_TOKEN").ok(),
     }
 }
 

@@ -118,13 +118,14 @@ pub async fn assemble_context(
     }
 
     // 3. On-demand FTS5 memory recall strictly scoped to `inbound.conversation_key`.
-    let recall_query = extract_query_text(&inbound.blocks);
+    let mut recall_query = extract_query_text(&inbound.blocks);
+    recall_query.truncate(recall_query.floor_char_boundary(256));
     if !recall_query.is_empty() && settings.memory_recall_limit > 0 {
         let facts = memory_repo
             .search_facts(
                 &inbound.conversation_key,
                 &recall_query,
-                settings.memory_recall_limit,
+                settings.memory_recall_limit.min(100),
             )
             .await?;
         if !facts.is_empty() {

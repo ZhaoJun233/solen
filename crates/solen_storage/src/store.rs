@@ -1,5 +1,8 @@
 //! `SQLite` WAL dual-pool persistence kernel implementing all Layer 0 storage ports.
 
+mod admin;
+use admin::{decode_conversation, decode_facts, page_limit};
+use solen_core::ports::{ConversationListQuery, ConversationPage, ConversationPatch};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -412,6 +415,19 @@ impl ReadinessProbe for SolenStorage {
 }
 
 impl ConversationRepo for SolenStorage {
+    fn list_conversations<'a>(
+        &'a self,
+        query: &'a ConversationListQuery,
+    ) -> BoxFuture<'a, Result<ConversationPage, SolenError>> {
+        Box::pin(admin::page(self, query))
+    }
+    fn patch_conversation<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        patch: &'a ConversationPatch,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+        Box::pin(admin::patch(self, key, patch))
+    }
     fn get<'a>(
         &'a self,
         key: &'a ConversationKey,
@@ -429,34 +445,7 @@ impl ConversationRepo for SolenStorage {
                 ))
                 .await
                 .map_err(map_sea_err)?;
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            let raw_key: String = row.try_get_by_index(0).map_err(map_sea_err)?;
-            let raw_channel: String = row.try_get_by_index(1).map_err(map_sea_err)?;
-            let title_masked: String = row.try_get_by_index(2).map_err(map_sea_err)?;
-            let persona_id: Option<String> = row.try_get_by_index(3).map_err(map_sea_err)?;
-            let model_override: Option<String> = row.try_get_by_index(4).map_err(map_sea_err)?;
-            let pacing_json: Option<String> = row.try_get_by_index(5).map_err(map_sea_err)?;
-            let muted_int: i64 = row.try_get_by_index(6).map_err(map_sea_err)?;
-            let last_active_unix: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
-
-            let conversation_key =
-                ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
-                    component: "storage",
-                    detail: format!("corrupt conversation_key: {err}"),
-                })?;
-            let channel_kind = parse_channel_kind(&raw_channel)?;
-            Ok(Some(ConversationRecord {
-                conversation_key,
-                channel_kind,
-                title_masked,
-                persona_id,
-                model_override,
-                pacing_json,
-                muted: muted_int != 0,
-                last_active_unix,
-            }))
+            row.as_ref().map(decode_conversation).transpose()
         })
     }
 
@@ -705,6 +694,18 @@ impl ConversationRepo for SolenStorage {
 }
 
 impl MemoryRepo for SolenStorage {
+    fn list_facts<'a>(
+        &'a self,
+        scope_key: &'a ConversationKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
+        Box::pin(async move {
+            let rows=self.reader().query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                "SELECT id, scope_key, subject_id, category, content, updated_unix FROM memory_facts WHERE scope_key = ? ORDER BY updated_unix DESC, id DESC LIMIT ?",
+                [scope_key.as_str().into(),page_limit(limit)?.into()])).await.map_err(map_sea_err)?;
+            decode_facts(&rows)
+        })
+    }
     fn get_summary<'a>(
         &'a self,
         key: &'a ConversationKey,
@@ -862,11 +863,17 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
+            let limit_i64 = page_limit(limit)?;
+            if query.len() > 256 {
+                return Err(SolenError::Permanent {
+                    component: "storage",
+                    detail: "Search query exceeds 256 bytes".into(),
+                });
+            }
             let sanitized = sanitize_search_query(query);
-            if sanitized.is_empty() || limit == 0 {
+            if sanitized.is_empty() {
                 return Ok(Vec::new());
             }
-            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             // Trigram FTS5 indexes sequences >= 3 chars; shorter terms fall back to escaped LIKE
             // while preserving the exact same `mf.scope_key = ?` isolation boundary.
             let rows = if sanitized.chars().count() >= 3 {
@@ -907,29 +914,7 @@ impl MemoryRepo for SolenStorage {
                     .await
                     .map_err(map_sea_err)?
             };
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: i64 = row.try_get_by_index(0).map_err(map_sea_err)?;
-                let raw_scope: String = row.try_get_by_index(1).map_err(map_sea_err)?;
-                let subject_id: Option<String> = row.try_get_by_index(2).map_err(map_sea_err)?;
-                let category: String = row.try_get_by_index(3).map_err(map_sea_err)?;
-                let content: String = row.try_get_by_index(4).map_err(map_sea_err)?;
-                let updated_unix: i64 = row.try_get_by_index(5).map_err(map_sea_err)?;
-                let parsed_scope =
-                    ConversationKey::parse(raw_scope).map_err(|err| SolenError::Internal {
-                        component: "storage",
-                        detail: format!("corrupt memory scope_key: {err}"),
-                    })?;
-                out.push(MemoryFact {
-                    id,
-                    scope_key: parsed_scope,
-                    subject_id,
-                    category,
-                    content,
-                    updated_unix,
-                });
-            }
-            Ok(out)
+            decode_facts(&rows)
         })
     }
 }
@@ -1166,31 +1151,7 @@ impl SecretStore for SolenStorage {
     }
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
-        Box::pin(async move {
-            let valid_name = SecretCipher::validate_secret_name(name)
-                .map_err(map_secret_err)?
-                .to_owned();
-            with_transaction_retrying(
-                self.handles.writer(),
-                &RetryConfig::deadlock(),
-                |Attempt { txn, .. }| {
-                    let valid_name = valid_name.clone();
-                    Box::pin(async move {
-                        txn.execute_raw(Statement::from_sql_and_values(
-                            DatabaseBackend::Sqlite,
-                            "DELETE FROM secrets WHERE name = ?",
-                            vec![valid_name.into()],
-                        ))
-                        .await
-                        .map_err(driver_db_err)?;
-                        Ok::<(), DbError>(())
-                    })
-                },
-                DbError::is_retryable,
-            )
-            .await
-            .map_err(|err| map_db_err(&err))
-        })
+        Box::pin(async move { self.delete_secret_checked(name).await.map(|_| ()) })
     }
 
     fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
@@ -1214,6 +1175,24 @@ impl SecretStore for SolenStorage {
 }
 
 impl AccessRuleRepo for SolenStorage {
+    fn delete_rule<'a>(
+        &'a self,
+        scope_key: &'a str,
+        principal_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        Box::pin(async move {
+            let result = self
+                .writer()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "DELETE FROM access_rules WHERE scope_key = ? AND principal_id = ?",
+                    [scope_key.into(), principal_id.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            Ok(result.rows_affected() > 0)
+        })
+    }
     fn resolve_access<'a>(
         &'a self,
         key: &'a ConversationKey,

@@ -17,6 +17,8 @@
     )
 )]
 
+mod status;
+pub use status::{OutputFormat, StatusArgs, StatusProbeMode};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -97,12 +99,8 @@ pub enum Command {
         #[arg(long, env = "SOLEN_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Inspect runtime daemon status (expanded with `/api/v1/status` client in Phase 4).
-    Status {
-        /// Base URL of a running `solend` instance.
-        #[arg(long, default_value = "http://127.0.0.1:18245")]
-        url: String,
-    },
+    /// Probe daemon health, readiness or authenticated runtime status.
+    Status(StatusArgs),
     /// Offline selective read-only migration from legacy `BotAgent` (`botagent.db` v20 + `.env`).
     MigrateFromBotagent {
         /// Path to legacy `botagent.db` (opened strictly read-only; never modified).
@@ -192,6 +190,12 @@ pub enum CliError {
     /// Invalid CLI input argument (for example blank secret value or invalid session key).
     #[error("invalid CLI input: {0}")]
     InvalidInput(String),
+    /// Redacted daemon probe failure.
+    #[error("status probe failed: {0}")]
+    Status(&'static str),
+    /// Daemon returned an unsuccessful HTTP response.
+    #[error("status probe returned HTTP {0}")]
+    HttpStatus(u16),
     /// Input/output stream failure.
     #[error("CLI IO failure: {0}")]
     Io(#[from] io::Error),
@@ -293,11 +297,9 @@ pub async fn execute_async(
         Command::Backup { output, config } => {
             run_backup(config.as_deref(), &output, env, out, storage_options).await
         }
-        Command::Status { url } => {
-            writeln!(
-                out,
-                "solen status target={url} (query GET {url}/healthz or GET {url}/readyz; /api/v1/status CLI client lands in Phase 4)"
-            )?;
+        Command::Status(args) => {
+            let summary = args.request(env).await?;
+            writeln!(out, "{summary}")?;
             Ok(())
         }
         Command::MigrateFromBotagent {

@@ -63,6 +63,21 @@ impl McpHttpProvider {
         http: SsrfSafeHttpClient,
         secret_store: Option<&Arc<dyn SecretStore>>,
     ) -> Result<Self, SolenError> {
+        Self::connect_until_shutdown(
+            config,
+            http,
+            secret_store,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_until_shutdown(
+        config: &McpServerConfig,
+        http: SsrfSafeHttpClient,
+        secret_store: Option<&Arc<dyn SecretStore>>,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<Self, SolenError> {
         let McpTransportConfig::StreamableHttp {
             url,
             bearer_token_ref,
@@ -104,6 +119,24 @@ impl McpHttpProvider {
             next_id: AtomicU64::new(1),
         };
 
+        let handshake = shutdown
+            .run_until_cancelled(provider.initialize())
+            .await
+            .unwrap_or(Err(SolenError::Cancelled {
+                component: "mcp_http",
+            }));
+        let list_result = match handshake {
+            Ok(result) => result,
+            Err(err) => {
+                provider.shutdown().await;
+                return Err(err);
+            }
+        };
+        provider.specs = provider.exposed_tools(&list_result, &read_only_tools);
+        Ok(provider)
+    }
+
+    async fn initialize(&self) -> Result<Value, SolenError> {
         // 1. JSON-RPC 2.0 `initialize`
         let init_params = json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -113,15 +146,21 @@ impl McpHttpProvider {
                 "version": env!("CARGO_PKG_VERSION"),
             }
         });
-        let _init_result = provider.rpc_call("initialize", init_params).await?;
+        let _init_result = self.rpc_call("initialize", init_params).await?;
 
         // 2. Best-effort `notifications/initialized` notification (no id).
-        let _notify = provider
+        let _notify = self
             .rpc_notify("notifications/initialized", json!({}))
             .await;
 
         // 3. `tools/list` filtered strictly by `allowed_tools` (Fail-Closed when empty).
-        let list_result = provider.rpc_call("tools/list", json!({})).await?;
+        self.rpc_call("tools/list", json!({})).await
+    }
+    fn exposed_tools(
+        &self,
+        list_result: &Value,
+        read_only_tools: &BTreeSet<String>,
+    ) -> Vec<ToolSpec> {
         let raw_tools = list_result
             .get("tools")
             .and_then(Value::as_array)
@@ -133,7 +172,7 @@ impl McpHttpProvider {
             let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if !provider.allowed_tools.contains(raw_name) {
+            if !self.allowed_tools.contains(raw_name) {
                 continue;
             }
             let Ok(name) = ToolName::parse(raw_name) else {
@@ -144,7 +183,7 @@ impl McpHttpProvider {
                 .and_then(Value::as_str)
                 .unwrap_or("External MCP tool")
                 .chars()
-                .take(400)
+                .take(crate::MAX_TOOL_DESCRIPTION_CHARS.saturating_add(1))
                 .collect::<String>();
             let input_schema = item
                 .get("inputSchema")
@@ -160,11 +199,11 @@ impl McpHttpProvider {
                 description,
                 input_schema,
                 mutability,
-                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_TOOL_TIMEOUT_MS),
+                timeout_ms: u64::try_from(self.timeout.as_millis())
+                    .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS),
             });
         }
-        provider.specs = exposed;
-        Ok(provider)
+        exposed
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
@@ -369,7 +408,14 @@ impl ToolProvider for McpHttpProvider {
                 {
                     req.headers
                         .insert(HeaderName::from_static(HEADER_MCP_SESSION_ID), val);
-                    drop(self.http.send_buffered(req, 16 * 1024, None).await);
+                    if !self
+                        .http
+                        .send_buffered(req, 16 * 1024, None)
+                        .await
+                        .is_ok_and(|r| r.status.is_success())
+                    {
+                        aster_forge_logging::warn!("MCP HTTP session cleanup failed");
+                    }
                 }
             }
         })

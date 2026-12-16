@@ -1,5 +1,8 @@
 //! Layer 0 port traits decoupling pure Bot orchestration from concrete IO adapters.
 
+mod control;
+pub use control::*;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,6 +25,16 @@ pub trait ReadinessProbe: Send + Sync {
     fn component_name(&self) -> &'static str;
     /// Returns `true` when the component is ready to serve traffic.
     fn is_ready(&self) -> bool;
+}
+
+// Existing non-administrative adapters must never report successful changes by default.
+fn unsupported_admin_operation<'a, T: 'a>() -> BoxFuture<'a, Result<T, SolenError>> {
+    Box::pin(async {
+        Err(SolenError::PolicyDenied {
+            component: "storage",
+            reason: "admin_operation_unsupported",
+        })
+    })
 }
 
 /// Minimal storage diagnostic port implemented by Layer 1 storage adapters.
@@ -77,6 +90,22 @@ pub struct StoredMessage {
 
 /// Persistence port for conversations and sliding-window message history.
 pub trait ConversationRepo: Send + Sync {
+    /// Page metadata in descending activity and ascending key order.
+    fn list_conversations<'a>(
+        &'a self,
+        _query: &'a ConversationListQuery,
+    ) -> BoxFuture<'a, Result<ConversationPage, SolenError>> {
+        unsupported_admin_operation()
+    }
+    /// Atomically update existing metadata and return the committed row.
+    fn patch_conversation<'a>(
+        &'a self,
+        _key: &'a ConversationKey,
+        _patch: &'a ConversationPatch,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+        unsupported_admin_operation()
+    }
+
     /// Loads a conversation record if present.
     fn get<'a>(
         &'a self,
@@ -167,6 +196,15 @@ pub struct MemoryFact {
 
 /// Persistence port for rolling summaries and FTS5/BM25 long-term memory facts.
 pub trait MemoryRepo: Send + Sync {
+    /// List the most recently updated facts in one exact scope.
+    fn list_facts<'a>(
+        &'a self,
+        _scope_key: &'a ConversationKey,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
+        unsupported_admin_operation()
+    }
+
     /// Fetches the rolling summary for a conversation.
     fn get_summary<'a>(
         &'a self,
@@ -313,6 +351,15 @@ pub struct AccessRule {
 
 /// Persistence port for RBAC and allowlist rules (`access_rules` table).
 pub trait AccessRuleRepo: Send + Sync {
+    /// Delete an exact match, without wildcard fallback.
+    fn delete_rule<'a>(
+        &'a self,
+        _scope_key: &'a str,
+        _principal_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        unsupported_admin_operation()
+    }
+
     /// Resolves the most specific access rule for `(conversation_key, principal_id)`, if any.
     fn resolve_access<'a>(
         &'a self,

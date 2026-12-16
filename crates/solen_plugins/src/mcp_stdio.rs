@@ -697,7 +697,7 @@ fn filter_stdio_tools(
             .and_then(Value::as_str)
             .unwrap_or("External stdio MCP tool")
             .chars()
-            .take(400)
+            .take(crate::MAX_TOOL_DESCRIPTION_CHARS.saturating_add(1))
             .collect::<String>();
         let input_schema = item
             .get("inputSchema")

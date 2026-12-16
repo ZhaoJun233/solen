@@ -31,6 +31,7 @@ aster_forge_runtime.workspace = true
 aster_forge_utils.workspace = true
 axum.workspace = true
 clap.workspace = true
+sha2.workspace = true
 solen_channels.workspace = true
 solen_control.workspace = true
 solen_core.workspace = true

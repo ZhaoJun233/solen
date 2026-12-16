@@ -15,6 +15,13 @@
     )
 )]
 
+mod api;
+mod auth;
+mod error;
+mod input;
+pub mod openapi;
+pub use openapi::ROUTE_MANIFEST;
+use solen_core::ports::{ControlAdminPort, ControlAuthPort, MetricsAuthMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +54,10 @@ pub struct ControlPlaneState {
     time_source: Arc<dyn TimeSource>,
     ready: Arc<AtomicBool>,
     probes: Arc<Vec<Arc<dyn ReadinessProbe>>>,
+    admin: Option<Arc<dyn ControlAdminPort>>,
+    auth: Option<Arc<dyn ControlAuthPort>>,
+    metrics_auth_mode: MetricsAuthMode,
+    max_api_body_bytes: usize,
     reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
     sessions: tokio::sync::watch::Sender<()>,
     shutdown_token: CancellationToken,
@@ -71,10 +82,35 @@ impl ControlPlaneState {
             time_source,
             ready: Arc::new(AtomicBool::new(true)),
             probes: Arc::new(probes),
+            auth: None,
+            admin: None,
+            metrics_auth_mode: MetricsAuthMode::Public,
+            max_api_body_bytes: solen_core::config::DEFAULT_MAX_API_BODY_BYTES,
             reverse_ws: None,
             sessions: tokio::sync::watch::channel(()).0,
             shutdown_token: CancellationToken::new(),
         }
+    }
+
+    /// Attach the administrative facade independently of the credential snapshot.
+    #[must_use]
+    pub fn with_control_admin(mut self, admin: Arc<dyn ControlAdminPort>) -> Self {
+        self.admin = Some(admin);
+        self
+    }
+
+    /// Configure the immutable bearer verifier and independent metrics policy.
+    #[must_use]
+    pub fn with_control_auth(
+        mut self,
+        auth: Arc<dyn ControlAuthPort>,
+        mode: MetricsAuthMode,
+        max_api_body_bytes: usize,
+    ) -> Self {
+        self.auth = Some(auth);
+        self.metrics_auth_mode = mode;
+        self.max_api_body_bytes = max_api_body_bytes;
+        self
     }
 
     /// Attaches a token-authenticated reverse `WebSocket` ingress port (for example `OneBot` v11).
@@ -163,10 +199,23 @@ pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Route
     let metrics_router =
         aster_forge_observability::axum::prometheus_router("/metrics").layer(Extension(metrics));
 
-    let mut router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/web/assets/{*path}", get(missing_web_asset));
+    let metrics_router = match state.metrics_auth_mode {
+        MetricsAuthMode::Public => metrics_router,
+        MetricsAuthMode::RequireBearer => metrics_router.layer(
+            axum::middleware::from_fn_with_state(state.clone(), auth::require_control_bearer),
+        ),
+    };
+    let mut router = Router::new().route("/web/assets/{*path}", get(missing_web_asset));
+    for route in ROUTE_MANIFEST.iter().filter(|route| route.public()) {
+        router = router.route(
+            route.path,
+            if route.operation == openapi::Operation::Health {
+                get(healthz)
+            } else {
+                get(readyz)
+            },
+        );
+    }
 
     if let Some(ws_port) = state.reverse_ws.as_ref() {
         let mount_path = ws_port.mount_path().to_owned();
@@ -174,6 +223,8 @@ pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Route
     }
 
     router
+        .merge(api::router(&state))
+        .fallback(api::missing)
         .with_state(state)
         .merge(metrics_router)
         .layer(CompressionLayer::new())

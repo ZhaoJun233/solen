@@ -166,6 +166,12 @@ impl ToolRegistry {
         })
     }
 
+    /// Number of active external transports, excluding builtins.
+    #[must_use]
+    pub fn mcp_provider_count(&self) -> usize {
+        self.state.read().map_or(0, |guard| guard.mcp.len())
+    }
+
     /// Atomically replaces the active MCP provider set while preserving built-in providers, then
     /// cleanly shuts down and reaps all retired MCP sessions and child process trees.
     ///
@@ -178,21 +184,24 @@ impl ToolRegistry {
         &self,
         new_mcp: Vec<Arc<dyn ToolProvider>>,
     ) -> Result<(), ToolRegistryError> {
-        let retired = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_poison| ToolRegistryError::LockPoisoned)?;
-            let next_snapshot = build_snapshot(&guard.builtins, &new_mcp)?;
-            let old_mcp = std::mem::replace(&mut guard.mcp, new_mcp);
-            guard.snapshot = Arc::new(next_snapshot);
-            old_mcp
-        };
+        let mut candidates = new_mcp;
+        let result = self
+            .state
+            .write()
+            .map_err(|_poison| ToolRegistryError::LockPoisoned)
+            .and_then(|mut guard| {
+                let next_snapshot = build_snapshot(&guard.builtins, &candidates)?;
+                std::mem::swap(&mut guard.mcp, &mut candidates);
+                guard.snapshot = Arc::new(next_snapshot);
+                Ok(())
+            });
+        // On rejection these are the uncommitted connections. Never await while holding the lock.
+        let retired = candidates;
 
         for provider in retired {
             provider.shutdown().await;
         }
-        Ok(())
+        result
     }
 
     /// Marks the registry not-ready, clears all active providers, and shuts down every provider
@@ -483,6 +492,46 @@ mod tests {
             caller_id: "owner".to_owned(),
             max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_candidates_close_without_retiring_the_current_snapshot() {
+        let provider = |specs| {
+            Arc::new(DummyProvider {
+                id: "mcp.test",
+                specs,
+                delay: Duration::ZERO,
+                payload: "active".into(),
+                shutdown_called: Arc::default(),
+            })
+        };
+        let current = provider(vec![make_spec("test", 1000)]);
+        let registry =
+            ToolRegistry::with_providers(&ToolsConfig::default(), vec![], vec![current.clone()])
+                .expect("registry");
+        let mut long = make_spec("long", 1000);
+        long.description = "x".repeat(401);
+        for specs in [
+            vec![make_spec("a", 1000), make_spec("a", 1000)],
+            vec![long],
+            vec![make_spec("a", 1000); 65],
+        ] {
+            let candidate = provider(specs);
+            assert!(
+                registry
+                    .reload_mcp_providers(vec![candidate.clone()])
+                    .await
+                    .is_err()
+            );
+            assert!(candidate.shutdown_called.load(Ordering::Acquire));
+            assert!(!current.shutdown_called.load(Ordering::Acquire));
+            let out = registry
+                .invoke(&sample_ctx(), "test", json!({}))
+                .await
+                .expect("old snapshot");
+            assert_eq!(out.content, "active");
+        }
+        registry.shutdown().await;
     }
 
     #[tokio::test]

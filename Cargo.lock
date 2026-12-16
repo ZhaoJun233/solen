@@ -3381,9 +3381,11 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "aster_forge_crypto",
  "aster_forge_db",
+ "aster_forge_http",
  "aster_forge_utils",
  "axum",
  "clap",
+ "reqwest",
  "serde_json",
  "solen_channels",
  "solen_core",
@@ -3393,6 +3395,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3407,7 +3410,9 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "sha2",
  "solen_core",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -3499,6 +3504,7 @@ dependencies = [
  "http",
  "reqwest",
  "serde_json",
+ "sha2",
  "solen_channels",
  "solen_control",
  "solen_core",

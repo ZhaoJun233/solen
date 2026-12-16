@@ -18,6 +18,11 @@
     )
 )]
 
+mod control;
+mod reload;
+use control::{AuthSnapshot, ControlFacade};
+use reload::ReloadGate;
+use solen_core::ports::MetricsAuthMode;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -137,6 +142,7 @@ pub struct PreparedServer {
     shutdown_token: CancellationToken,
     metrics: MetricsProvider,
     control_state: ControlPlaneState,
+    reload: Arc<ReloadGate>,
     storage: SolenStorage,
     engine: Arc<EngineRuntime>,
     tool_registry: Arc<ToolRegistry>,
@@ -218,6 +224,7 @@ impl PreparedServer {
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
         control_state.drain_reverse_ws().await;
+        self.reload.drain().await;
 
         // Shutdown order:
         // 1) HTTP/Reverse WS (runtime.run) -> 2) OneBot Forward WS -> 3) ReminderDispatcher
@@ -331,6 +338,20 @@ pub async fn prepare_server_with_storage_options(
     time_source: Arc<dyn TimeSource>,
     storage_options: StorageOpenOptions,
 ) -> Result<PreparedServer, ServerError> {
+    prepare_server_with_config_path(config, time_source, storage_options, None).await
+}
+
+/// Bind the daemon to its startup file for subsequent MCP-only reloads.
+///
+/// # Errors
+/// Returns a configuration, storage, adapter, or startup failure.
+pub async fn prepare_server_with_config_path(
+    config: &SolenConfig,
+    time_source: Arc<dyn TimeSource>,
+    storage_options: StorageOpenOptions,
+    config_path: Option<&Path>,
+) -> Result<PreparedServer, ServerError> {
+    config.validate_with_policy(PortPolicy::AllowEphemeral)?;
     let storage =
         SolenStorage::open_with_options(&config.storage, Arc::clone(&time_source), storage_options)
             .await?;
@@ -351,22 +372,8 @@ pub async fn prepare_server_with_storage_options(
     )?;
     channel_router.register_webhook(Arc::new(ReservedWebhookSlot::feishu()));
     channel_router.register_webhook(Arc::new(ReservedWebhookSlot::qq_official()));
-    let router_probe = Arc::new(channel_router.clone());
 
-    let tool_registry = Arc::new(
-        build_tool_registry(
-            &config.tools,
-            BuiltinToolDeps {
-                http: SsrfSafeHttpClient::new(),
-                secret_store: Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
-                memory_repo: Some(Arc::clone(&storage_arc) as Arc<dyn MemoryRepo>),
-                #[cfg(feature = "reminders")]
-                reminder_store: Some(Arc::clone(&storage_arc) as Arc<dyn ReminderStorePort>),
-                time_source: Arc::clone(&time_source),
-            },
-        )
-        .await?,
-    );
+    let tool_registry = prepare_tools(config, &storage_arc, time_source.clone()).await?;
 
     let outbound_map = channel_router.channel_map();
     let engine = Arc::new(build_engine_runtime(
@@ -381,31 +388,41 @@ pub async fn prepare_server_with_storage_options(
         onebot.set_inbound_sink(Arc::new(EngineSink(Arc::downgrade(&engine))));
     }
 
-    let probes = build_readiness_probes(
-        &storage_arc,
-        &providers,
-        router_probe,
-        &tool_registry,
-        &engine,
+    let reload = Arc::new(ReloadGate::default());
+    let facade = ControlFacade {
+        storage: storage_arc.clone(),
+        engine: engine.clone(),
+        tools: tool_registry.clone(),
+        providers,
+        channels: channel_router.descriptors(),
+        control_key: config
+            .server
+            .control_token_ref
+            .clone()
+            .filter(|name| !name.starts_with("${")),
+        reminders_enabled: cfg!(feature = "reminders") && config.tools.reminders.enabled,
+        config_path: config_path.map(Path::to_owned),
+        reload: reload.clone(),
+        shutdown: CancellationToken::new(),
+    };
+    let (local_addr, runtime, shutdown_token, metrics, control_state) = match setup_http_plane(
+        config,
+        facade,
+        &channel_router,
         onebot_channel.as_ref(),
-    );
-
-    let reverse_ws_port = onebot_channel.as_ref().and_then(|onebot| {
-        (config.channels.onebot_v11.mode == OneBotConnectionMode::ReverseWs)
-            .then(|| Arc::clone(onebot) as Arc<dyn ReverseWsIngressPort>)
-    });
-
-    let (local_addr, runtime, shutdown_token, metrics, control_state) =
-        match setup_http_plane(config, Arc::clone(&time_source), probes, reverse_ws_port) {
-            Ok(parts) => parts,
-            Err(err) => {
-                // Guarantee stdio MCP child process trees and engine background tasks are torn
-                // down cleanly if HTTP metrics or TCP bind fails during startup.
-                tool_registry.shutdown().await;
-                engine.shutdown(Duration::from_secs(1)).await;
-                return Err(err);
-            }
-        };
+        time_source.clone(),
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(err) => {
+            // Guarantee stdio MCP child process trees and engine background tasks are torn
+            // down cleanly if HTTP metrics or TCP bind fails during startup.
+            tool_registry.shutdown().await;
+            engine.shutdown(Duration::from_secs(1)).await;
+            return Err(err);
+        }
+    };
 
     let onebot_forward_task =
         spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref(), &shutdown_token);
@@ -425,6 +442,7 @@ pub async fn prepare_server_with_storage_options(
         shutdown_token,
         metrics,
         control_state,
+        reload,
         storage,
         engine,
         tool_registry,
@@ -438,6 +456,22 @@ pub async fn prepare_server_with_storage_options(
         local_channel,
         shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
     })
+}
+
+async fn prepare_tools(
+    config: &SolenConfig,
+    storage: &Arc<SolenStorage>,
+    time_source: Arc<dyn TimeSource>,
+) -> Result<Arc<ToolRegistry>, ServerError> {
+    let deps = BuiltinToolDeps {
+        http: SsrfSafeHttpClient::new(),
+        secret_store: Some(storage.clone()),
+        memory_repo: Some(storage.clone()),
+        #[cfg(feature = "reminders")]
+        reminder_store: Some(storage.clone()),
+        time_source,
+    };
+    Ok(Arc::new(build_tool_registry(&config.tools, deps).await?))
 }
 
 fn build_readiness_probes(
@@ -509,11 +543,12 @@ fn build_channel_router(
     Ok((router, onebot))
 }
 
-fn setup_http_plane(
+async fn setup_http_plane(
     config: &SolenConfig,
+    facade: ControlFacade,
+    channels: &ChannelRouter,
+    onebot_channel: Option<&Arc<OneBotV11Channel>>,
     time_source: Arc<dyn TimeSource>,
-    probes: Vec<Arc<dyn ReadinessProbe>>,
-    reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
 ) -> Result<
     (
         SocketAddr,
@@ -524,6 +559,27 @@ fn setup_http_plane(
     ),
     ServerError,
 > {
+    let probes = build_readiness_probes(
+        &facade.storage,
+        &facade.providers,
+        Arc::new(channels.clone()),
+        &facade.tools,
+        &facade.engine,
+        onebot_channel,
+    );
+    let auth = AuthSnapshot::resolve(&config.server, facade.storage.as_ref()).await;
+    let mode = if config.server.metrics_require_auth {
+        MetricsAuthMode::RequireBearer
+    } else {
+        MetricsAuthMode::Public
+    };
+    let mut state = ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes)
+        .with_control_auth(Arc::new(auth), mode, config.server.max_api_body_bytes);
+    if let Some(port) = onebot_channel
+        .filter(|_| config.channels.onebot_v11.mode == OneBotConnectionMode::ReverseWs)
+    {
+        state = state.with_reverse_ws(port.clone() as Arc<dyn ReverseWsIngressPort>);
+    }
     let metrics = MetricsProvider::builder()
         .with_prometheus()
         .map_err(|err| ServerError::Metrics(err.to_string()))?
@@ -532,7 +588,7 @@ fn setup_http_plane(
     let listener = bind_tcp_listener(config.server.socket_addr()?)?;
     let local_addr = listener.local_addr()?;
     let (runtime, shutdown_token, control_state) =
-        build_http_runtime(listener, time_source, probes, reverse_ws, metrics.clone())?;
+        build_http_runtime(listener, state, facade, metrics.clone())?;
     Ok((local_addr, runtime, shutdown_token, metrics, control_state))
 }
 
@@ -621,9 +677,8 @@ fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
 
 fn build_http_runtime(
     listener: TcpListener,
-    time_source: Arc<dyn TimeSource>,
-    probes: Vec<Arc<dyn ReadinessProbe>>,
-    reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
+    state: ControlPlaneState,
+    mut facade: ControlFacade,
     metrics: MetricsProvider,
 ) -> Result<
     (
@@ -635,12 +690,10 @@ fn build_http_runtime(
 > {
     let builder = AsterRuntime::builder();
     let shutdown_token = builder.shutdown_token().clone();
-    let mut control_state =
-        ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes)
-            .with_shutdown_token(shutdown_token.clone());
-    if let Some(port) = reverse_ws {
-        control_state = control_state.with_reverse_ws(port);
-    }
+    facade.shutdown = shutdown_token.clone();
+    let control_state = state
+        .with_shutdown_token(shutdown_token.clone())
+        .with_control_admin(Arc::new(facade));
     let router = build_router(control_state.clone(), metrics);
     let ready_flag = control_state.clone();
     let runtime = builder
@@ -684,6 +737,7 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
 
     let env = env_overrides_from_process();
     let config = load_config_file(config_path, &env, PortPolicy::RequireExplicitPort)?;
+    drop(env);
     let forge_logging = to_forge_logging_config(&config.logging);
     forge_logging
         .validate()
@@ -697,7 +751,13 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         .init(startup_notes)
         .map_err(|err| ServerError::Logging(err.to_string()))?;
 
-    let server = prepare_server(&config, Arc::new(SystemClock)).await?;
+    let server = prepare_server_with_config_path(
+        &config,
+        Arc::new(SystemClock),
+        StorageOpenOptions::default(),
+        config_path,
+    )
+    .await?;
     let bound = server.local_addr();
     info!(listen_addr = %bound, version = env!("CARGO_PKG_VERSION"), "solend started");
     server.run().await

@@ -15,8 +15,16 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["reminders"]
+reminders = ["solen_storage/reminders", "solen_engine/reminders"]
+
 [dependencies]
 aster_forge_db.workspace = true
+aster_forge_http.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+url.workspace = true
 aster_forge_utils.workspace = true
 clap.workspace = true
 solen_channels.workspace = true
@@ -30,5 +38,4 @@ tokio.workspace = true
 [dev-dependencies]
 aster_forge_crypto.workspace = true
 axum.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true

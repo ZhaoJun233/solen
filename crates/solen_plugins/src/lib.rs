@@ -84,47 +84,92 @@ pub async fn connect_mcp_providers(
     http: &SsrfSafeHttpClient,
     secret_store: Option<&Arc<dyn SecretStore>>,
 ) -> Result<Vec<Arc<dyn ToolProvider>>, PluginHostBuildError> {
+    connect_mcp_providers_until_shutdown(
+        servers,
+        http,
+        secret_store,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+/// Build a candidate set and close every partial session on cancellation or failure.
+///
+/// # Errors
+/// Returns the first failed handshake or cancellation.
+pub async fn connect_mcp_providers_until_shutdown(
+    servers: &[McpServerConfig],
+    http: &SsrfSafeHttpClient,
+    secret_store: Option<&Arc<dyn SecretStore>>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Arc<dyn ToolProvider>>, PluginHostBuildError> {
     let mut connected: Vec<Arc<dyn ToolProvider>> = Vec::new();
     for server in servers {
         if !server.enabled {
             continue;
         }
-        let provider: Arc<dyn ToolProvider> = match &server.transport {
-            McpTransportConfig::StreamableHttp { .. } => {
-                let p = McpHttpProvider::connect(server, http.clone(), secret_store)
+        let provider = connect_one(server, http, secret_store, shutdown).await;
+        match provider {
+            Ok(provider) => connected.push(provider),
+            Err(err) => {
+                for prior in connected {
+                    prior.shutdown().await;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(connected)
+}
+async fn connect_one(
+    server: &McpServerConfig,
+    http: &SsrfSafeHttpClient,
+    secret_store: Option<&Arc<dyn SecretStore>>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Arc<dyn ToolProvider>, PluginHostBuildError> {
+    let provider: Arc<dyn ToolProvider> = match &server.transport {
+        McpTransportConfig::StreamableHttp { .. } => {
+            let p = McpHttpProvider::connect_until_shutdown(
+                server,
+                http.clone(),
+                secret_store,
+                shutdown,
+            )
+            .await
+            .map_err(|source| PluginHostBuildError::McpConnect {
+                server_id: server.id.clone(),
+                source,
+            })?;
+            Arc::new(p)
+        }
+        McpTransportConfig::Stdio { .. } => {
+            #[cfg(feature = "mcp-stdio")]
+            {
+                let p = shutdown
+                    .run_until_cancelled(McpStdioProvider::connect(server, secret_store))
                     .await
+                    .unwrap_or(Err(SolenError::Cancelled {
+                        component: "mcp_stdio",
+                    }))
                     .map_err(|source| PluginHostBuildError::McpConnect {
                         server_id: server.id.clone(),
                         source,
                     })?;
                 Arc::new(p)
             }
-            McpTransportConfig::Stdio { .. } => {
-                #[cfg(feature = "mcp-stdio")]
-                {
-                    let p = McpStdioProvider::connect(server, secret_store)
-                        .await
-                        .map_err(|source| PluginHostBuildError::McpConnect {
-                            server_id: server.id.clone(),
-                            source,
-                        })?;
-                    Arc::new(p)
-                }
-                #[cfg(not(feature = "mcp-stdio"))]
-                {
-                    return Err(PluginHostBuildError::McpConnect {
-                        server_id: server.id.clone(),
-                        source: SolenError::Permanent {
-                            component: "plugins",
-                            detail: "mcp-stdio feature is disabled in this build".to_owned(),
-                        },
-                    });
-                }
+            #[cfg(not(feature = "mcp-stdio"))]
+            {
+                return Err(PluginHostBuildError::McpConnect {
+                    server_id: server.id.clone(),
+                    source: SolenError::Permanent {
+                        component: "plugins",
+                        detail: "mcp-stdio feature is disabled in this build".to_owned(),
+                    },
+                });
             }
-        };
-        connected.push(provider);
-    }
-    Ok(connected)
+        }
+    };
+    Ok(provider)
 }
 
 /// Builds a live [`ToolRegistry`] combining enabled built-in Rust tools and configured MCP servers.

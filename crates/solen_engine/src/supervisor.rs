@@ -582,7 +582,12 @@ impl ConversationSupervisor {
         {
             token.cancel();
         }
-        self.shared.ports.memory.delete_summary(key).await
+        self.shared.ports.memory.delete_summary(key).await?;
+        // Context text is assembled per turn. Only pacing state survives on the actor.
+        if let Ok(mut cooldowns) = self.shared.cooldowns.lock() {
+            cooldowns.remove(key);
+        }
+        Ok(())
     }
 
     /// Deterministically drains all active turns within `grace`, cancels stragglers, and joins all

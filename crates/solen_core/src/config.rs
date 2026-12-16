@@ -646,14 +646,49 @@ pub struct SolenConfig {
     pub channels: ChannelsConfig,
 }
 
-/// HTTP server bind settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Minimum strength of an operator credential in bytes.
+pub const MIN_CONTROL_TOKEN_BYTES: usize = 16;
+/// Upper bound checked before hashing untrusted input.
+pub const MAX_CONTROL_TOKEN_BYTES: usize = 1024;
+/// Default control API request ceiling.
+pub const DEFAULT_MAX_API_BODY_BYTES: usize = 65_536;
+
+/// Only accept tokens that can round-trip through a visible ASCII bearer header.
+#[must_use]
+pub fn valid_control_token(token: &str) -> bool {
+    (MIN_CONTROL_TOKEN_BYTES..=MAX_CONTROL_TOKEN_BYTES).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// HTTP server bind and control settings.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     /// Bind IP address (defaults to loopback `127.0.0.1`; IPv4 and IPv6 supported).
     pub bind_host: String,
     /// TCP listen port.
     pub port: u16,
+    /// Optional environment reference or encrypted database key.
+    pub control_token_ref: Option<String>,
+    /// Global ceiling before stricter per-operation limits.
+    pub max_api_body_bytes: usize,
+    /// Require the control credential for Prometheus scrapes.
+    pub metrics_require_auth: bool,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind_host", &self.bind_host)
+            .field("port", &self.port)
+            .field(
+                "control_token_ref",
+                &mask_secret_presence(self.control_token_ref.as_deref()),
+            )
+            .field("max_api_body_bytes", &self.max_api_body_bytes)
+            .field("metrics_require_auth", &self.metrics_require_auth)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -661,6 +696,9 @@ impl Default for ServerConfig {
         Self {
             bind_host: DEFAULT_BIND_HOST.to_owned(),
             port: DEFAULT_PORT,
+            control_token_ref: None,
+            max_api_body_bytes: DEFAULT_MAX_API_BODY_BYTES,
+            metrics_require_auth: false,
         }
     }
 }
@@ -855,8 +893,12 @@ impl LoggingSettings {
 }
 
 /// Environment overrides captured from `SOLEN_*` variables by Layer 1/3 callers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvOverrides {
+    /// Nonempty `SOLEN_CONTROL_TOKEN_REF` takes precedence over the file.
+    pub control_token_ref: Option<String>,
+    /// Startup-only `SOLEN_CONTROL_TOKEN`, never copied into serializable settings.
+    pub control_token: Option<String>,
     /// Optional `SOLEN_BIND_HOST` override.
     pub bind_host: Option<String>,
     /// Optional `SOLEN_PORT` override (raw string, validated on apply).
@@ -865,6 +907,21 @@ pub struct EnvOverrides {
     pub data_dir: Option<String>,
     /// Optional `SOLEN_LOG_LEVEL` override.
     pub log_level: Option<String>,
+}
+
+impl std::fmt::Debug for EnvOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvOverrides")
+            .field(
+                "control_token_ref",
+                &mask_secret_presence(self.control_token_ref.as_deref()),
+            )
+            .field(
+                "control_token",
+                &mask_secret_presence(self.control_token.as_deref()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pure validation errors produced when applying overrides or validating [`SolenConfig`].
@@ -887,6 +944,9 @@ pub enum ConfigError {
     /// Invalid server port.
     #[error("server.port must be non-zero in production mode")]
     ZeroPortNotAllowed,
+    /// Invalid global control body ceiling.
+    #[error("server.max_api_body_bytes must be in 4096..=1048576")]
+    InvalidApiBodyLimit,
     /// Empty `storage.data_dir`.
     #[error("storage.data_dir must not be empty")]
     EmptyDataDir,
@@ -931,6 +991,9 @@ impl SolenConfig {
     /// # Errors
     /// Returns [`ConfigError::InvalidEnv`] when an override cannot be parsed.
     pub fn apply_env(&mut self, env: &EnvOverrides) -> Result<(), ConfigError> {
+        if let Some(reference) = env.control_token_ref.as_ref().filter(|r| !r.is_empty()) {
+            self.server.control_token_ref = Some(reference.clone());
+        }
         if let Some(host) = &env.bind_host {
             let trimmed = host.trim();
             if trimmed.is_empty() {
@@ -978,6 +1041,9 @@ impl SolenConfig {
     /// Returns [`ConfigError`] when any invariant fails.
     pub fn validate_with_policy(&self, port_policy: PortPolicy) -> Result<(), ConfigError> {
         let _addr = self.server.socket_addr()?;
+        if !(4096..=1_048_576).contains(&self.server.max_api_body_bytes) {
+            return Err(ConfigError::InvalidApiBodyLimit);
+        }
         if port_policy == PortPolicy::RequireExplicitPort && self.server.port == 0 {
             return Err(ConfigError::ZeroPortNotAllowed);
         }
@@ -1309,8 +1375,9 @@ fn validate_onebot_v11(ob: &OneBotV11Config) -> Result<(), ConfigError> {
     if !path.starts_with('/')
         || matches!(
             path,
-            "/" | "/healthz" | "/readyz" | "/metrics" | "/web/assets"
+            "/" | "/healthz" | "/readyz" | "/metrics" | "/web/assets" | "/api" | "/api/v1"
         )
+        || path.starts_with("/api/v1/")
         || path.starts_with("/web/assets/")
         || !path
             .bytes()
@@ -1411,6 +1478,7 @@ mod tests {
         let server = ServerConfig {
             bind_host: "::1".to_owned(),
             port: 19_456,
+            ..ServerConfig::default()
         };
         let addr = server.socket_addr().expect("ipv6 socket addr");
         assert!(addr.is_ipv6());
@@ -1424,6 +1492,7 @@ mod tests {
             port: Some("19000".to_owned()),
             data_dir: Some("/tmp/solen-test".to_owned()),
             log_level: Some("debug".to_owned()),
+            ..EnvOverrides::default()
         };
         let loaded = SolenConfig::default()
             .finalize(&env, PortPolicy::RequireExplicitPort)
@@ -1552,8 +1621,52 @@ mod tests {
     }
 
     #[test]
+    fn control_settings_are_bounded_and_redacted() {
+        let env = EnvOverrides {
+            control_token_ref: Some("test-key".into()),
+            control_token: Some("test-token".into()),
+            ..Default::default()
+        };
+        let mut config = SolenConfig::default();
+        config.apply_env(&env).expect("overrides");
+        assert_eq!(config.server.control_token_ref.as_deref(), Some("test-key"));
+        assert!(!format!("{env:?}{config:?}").contains("test-"));
+        assert!(
+            !serde_json::to_string(&config)
+                .expect("config")
+                .contains("test-token")
+        );
+        for size in [4095, 4096, 65536, 1_048_576, 1_048_577] {
+            config.server.max_api_body_bytes = size;
+            assert_eq!(
+                config
+                    .validate_with_policy(PortPolicy::RequireExplicitPort)
+                    .is_ok(),
+                (4096..=1_048_576).contains(&size)
+            );
+        }
+        for size in [15, 16, 1024, 1025] {
+            assert_eq!(
+                super::valid_control_token(&"a".repeat(size)),
+                (16..=1024).contains(&size)
+            );
+        }
+        for bad in [
+            " test-token-10001",
+            "test-token-10001 ",
+            "test-token-10\t001",
+            "test-token-10\0abc",
+        ] {
+            assert!(!super::valid_control_token(bad));
+        }
+    }
+
+    #[test]
     fn reverse_ws_route_must_be_literal_and_disjoint_from_control_routes() {
         for path in [
+            "/api",
+            "/api/v1",
+            "/api/v1/ws",
             "/healthz",
             "/readyz",
             "/metrics",
