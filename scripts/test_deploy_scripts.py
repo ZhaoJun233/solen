@@ -19,13 +19,16 @@ BACK = "rollback-to-botagent.sh"
 DOCKER = r"""echo "$*" >> calls
 case $1 in
     image) exit 0 ;;
-    ps) if [[ -e active && $* == *label=* ]]; then printf "%064d\n" 1; fi ;;
+    ps) if [[ -e active && ( $* != *label=* || ! -e drift ) ]]; then printf "%064d\n" 1; fi ;;
     inspect)
         image=sha256:$(printf "%064d" 2)
+        status=running
+        if [[ -e stopped ]]; then status=exited; fi
         case $5 in
+            "{{.Id}}") if [[ -e replaced ]]; then printf "%064d\n" 4; else printf "%064d\n" 3; fi ;;
             "{{.Image}}") echo "$image" ;;
             "{{.State.Status}}") echo exited ;;
-            *Image*) echo "/legacy $image exited" ;;
+            *Image*) echo "/legacy $image $status" ;;
             *) echo /legacy running ;;
         esac ;;
     run)
@@ -43,7 +46,15 @@ case $1 in
         fi ;;
     exec) if [[ -e timeout && $* == *readyz* ]]; then exit 1; fi ;;
     top) echo "${RSS:-8200} solend" ;;
-    stop|start|rm) exit 0 ;;
+    stop)
+        if [[ $2 == legacy ]]; then
+            touch stopped
+            if [[ -e stop-error ]]; then exit 2; fi
+        else
+            rm -f active
+        fi ;;
+    start) rm -f stopped ;;
+    rm) exit 0 ;;
     *) exit 6 ;;
 esac
 """
@@ -53,7 +64,7 @@ class Deployment(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve()
         shutil.copytree(SCRIPTS, self.root / "scripts")
         self.log = self.root / "calls"
         self.log.touch()
@@ -189,6 +200,47 @@ class Deployment(unittest.TestCase):
         self.invoke(PREP)
         self.cut(ok=False, RSS="51200")
         self.assertIn("start legacy", self.calls)
+
+    def test_publish_failure(self):
+        self.invoke(PREP)
+        self.shim("mv", r"""if [[ $2 == *.pending ]]; then echo failed-publish >> calls; exit 2; fi
+            exec /usr/bin/mv "$@"
+            """)
+        self.cut(ok=False)
+        self.assertIn("failed-publish", self.calls)
+        self.assertEqual(self.calls.count("start legacy"), 1)
+        self.assertIn("/healthz", self.calls)
+        self.assertFalse(self.state.exists())
+        self.assertTrue(Path(str(self.state) + ".pending").is_file())
+
+    def test_stop_error_after_exit(self):
+        self.invoke(PREP)
+        (self.root / "stop-error").touch()
+        self.cut(ok=False)
+        self.assertEqual(self.calls.count("start legacy"), 1)
+        self.assertNotIn("migrate-from-botagent", self.calls)
+
+    def test_release_identity_drift(self):
+        self.invoke(PREP)
+        self.cut()
+        (self.root / "drift").touch()
+        self.invoke(BACK, ok=False)
+        self.assertNotIn("start legacy", self.calls)
+        self.assertNotIn("stop " + "0" * 63, self.calls)
+
+    def test_legacy_replaced(self):
+        self.invoke(PREP)
+        self.cut()
+        (self.root / "replaced").touch()
+        self.invoke(BACK, ok=False)
+        self.assertNotIn("start legacy", self.calls)
+
+    def test_frozen_tamper_during_migration(self):
+        self.invoke(PREP)
+        self.shim("docker", DOCKER.replace("release=work/", "echo changed >> data/botagent.db\n            release=work/"))
+        self.cut(ok=False)
+        self.assertNotIn("start legacy", self.calls)
+        self.assertIn("migrate-from-botagent", self.calls)
 
     def test_changed_database(self):
         self.invoke(PREP)

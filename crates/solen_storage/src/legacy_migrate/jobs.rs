@@ -7,6 +7,59 @@ use solen_core::cron::CronExpr;
 use std::collections::BTreeSet;
 const KEY: &str = "scheduler:jobs:v1";
 
+fn destination(job: &Json, plan: &mut Plan) -> Option<super::LegacyScope> {
+    let mut names = BTreeSet::new();
+    if job
+        .as_object()?
+        .keys()
+        .any(|k| !names.insert(k.to_ascii_lowercase()))
+    {
+        return None;
+    }
+    let mut scope = plan.scope(field(job, "scopeKey").as_str()?)?;
+    if scope.key.is_official() {
+        return None;
+    }
+    for name in ["originScopeKey", "deliveryTargetKey"] {
+        let v = field(job, name);
+        if v.is_null() || v.as_str() == Some("") {
+            continue;
+        }
+        let other = plan.scope(v.as_str()?)?;
+        if other.channel != scope.channel
+            || scope
+                .account
+                .as_ref()
+                .zip(other.account.as_ref())
+                .is_some_and(|(a, b)| a != b)
+        {
+            return None;
+        }
+        if name == "deliveryTargetKey" {
+            return Some(other);
+        }
+        if scope.account.is_none() {
+            scope.account = other.account;
+        }
+    }
+    Some(scope)
+}
+fn shanghai_utc(expr: &CronExpr) -> Option<CronExpr> {
+    let mut parts = expr.as_str().split_ascii_whitespace();
+    let minute = parts.next()?;
+    let hour = parts.next()?;
+    let date = parts.collect::<Vec<_>>().join(" ");
+    if hour == "*" && date == "* * *" {
+        return Some(expr.clone());
+    }
+    let hour = hour.parse::<u8>().ok()?;
+    if hour < 8 && date != "* * *" {
+        return None;
+    }
+    let utc = hour.checked_add(16)?.rem_euclid(24);
+    CronExpr::parse(&format!("{minute} {utc} {date}")).ok()
+}
+
 pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
     if !meta.contains_key(KEY) {
         return Ok(());
@@ -21,26 +74,13 @@ pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
             plan.count("skipped_disabled_jobs");
             continue;
         }
-        let scope = string(job, "scopeKey");
-        let target = string(job, "deliveryTargetKey");
-        let Some(dest) = plan
-            .scope(if target.trim().is_empty() {
-                scope
-            } else {
-                target
-            })
-            .filter(|s| !s.key.is_official())
-        else {
+        let Some(dest) = destination(job, plan) else {
             plan.count("skipped_job_target");
             continue;
         };
-        if scope.eq_ignore_ascii_case("workspace:owner") {
-            plan.count("skipped_job_target");
-            continue;
-        }
         let next = field(job, "nextFireUnix").as_i64().unwrap_or_default();
-        let (kind, cron, next) = match string(job, "kind") {
-            "once_reminder" if next > plan.now => ("once", None, next),
+        let (kind, cron, next, enabled) = match string(job, "kind") {
+            "once_reminder" if next > plan.now => ("once", None, next, 1_i64),
             "once_reminder" => {
                 plan.count("skipped_expired_jobs");
                 continue;
@@ -54,14 +94,30 @@ pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
                     plan.count("invalid_cron_skipped");
                     continue;
                 };
-                let Some(fire) = expr.next_after(plan.now) else {
-                    plan.count("invalid_cron_skipped");
-                    continue;
+                let zone = match field(job, "timezoneIana") {
+                    Json::Null => "",
+                    Json::String(s) => s.trim(),
+                    Json::Bool(_) | Json::Number(_) | Json::Array(_) | Json::Object(_) => {
+                        return Err(json_error(KEY));
+                    }
                 };
-                if !matches!(string(job, "timezoneIana"), "" | "UTC" | "Etc/UTC") {
-                    plan.count("cron_timezone_converted_notice");
+                let schedule = match zone.to_ascii_lowercase().as_str() {
+                    "utc" | "etc/utc" | "etc/gmt" => Some(expr),
+                    // Legacy default is Shanghai. Convert only schedules whose entire
+                    // recurrence can be represented by a single UTC expression.
+                    "" | "asia/shanghai" => {
+                        plan.count("cron_timezone_converted_notice");
+                        shanghai_utc(&expr)
+                    }
+                    _ => None,
+                };
+                if let Some(utc) = schedule {
+                    let fire = utc.next_after(plan.now).ok_or_else(|| json_error(KEY))?;
+                    ("cron", Some(utc.as_str().to_owned()), fire, 1_i64)
+                } else {
+                    plan.count("cron_timezone_review_disabled");
+                    ("cron", Some(raw.to_owned()), next, 0_i64)
                 }
-                ("cron", Some(raw.to_owned()), fire)
             }
             _ => {
                 plan.count("skipped_unsupported_job_kinds");
@@ -92,6 +148,7 @@ pub(super) fn convert(meta: &Meta, plan: &mut Plan) -> Result<()> {
                 Value::String(cron),
                 next.into(),
                 body.into(),
+                enabled.into(),
                 Value::BigInt(field(job, "lastFiredUnix").as_i64()),
                 at("createdUnix").into(),
                 at("updatedUnix").into(),

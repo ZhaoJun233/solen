@@ -62,22 +62,25 @@ cleanup() {
     trap - EXIT
     if [[ $stage == shadow-dryrun && -n $cid ]]; then
         docker rm -f "$cid" >/dev/null
-    elif [[ $phase == frozen ]]; then
-        if [[ -f $pending ]]; then mv -nT "$pending" "$state"; fi
+    elif [[ $phase == published ]]; then
         bash "$here/rollback-to-botagent.sh" --auto || fail "Automatic rollback failed; inspect frozen state"
-    elif [[ $phase == stopped ]]; then
-        docker start "$app" >/dev/null
-        wait_http "$health" healthz
+    elif [[ $phase == stopping ]]; then
+        # The stop or either state rename can fail after taking effect. Use the
+        # locked in-memory record, never depend on another rename for recovery.
+        restore_legacy "$app" "$old_id" "$old_image" "$db" "$frozen" "$health" "$release"
     fi
     exit "$rc"
 }
 trap cleanup EXIT
 trap "exit 1" INT TERM HUP
 if [[ $stage == cutover ]]; then
+    old_id=$(docker inspect --type container -f "{{.Id}}" "$app")
+    [[ $old_id =~ ^[a-f0-9]{64}$ ]] || fail "Invalid legacy identity"
     old_image=$(docker inspect --type container -f "{{.Image}}" "$app")
     [[ $old_image =~ ^sha256:[a-f0-9]{64}$ && $(docker inspect --type container -f "{{.Name}} {{.State.Status}}" "$app") == "/$app running" ]] || fail "Expected running legacy container"
+    frozen=
+    phase=stopping
     docker stop "$app" >/dev/null
-    phase=stopped
     [[ $(docker inspect --type container -f "{{.State.Status}}" "$app") == exited ]] || fail "Legacy writer not stopped"
 fi
 quiet_db "$db"
@@ -86,12 +89,12 @@ if [[ $stage == cutover ]]; then
     pending=$state.pending
     [[ ! -e $pending && ! -L $pending ]] || fail "Pending rollback state"
     tmp=$state.tmp.$$
-    ( set -C; printf "%s\n" "LEGACY_APP_CONTAINER=$app" "LEGACY_IMAGE_ID=$old_image" "LEGACY_DB=$db" \
+    ( set -C; printf "%s\n" "LEGACY_APP_CONTAINER=$app" "LEGACY_CONTAINER_ID=$old_id" "LEGACY_IMAGE_ID=$old_image" "LEGACY_DB=$db" \
         "LEGACY_SHA256_FROZEN=$frozen" "LEGACY_HEALTH_PORT=$health" "SOLEN_RELEASE=$release" >"$tmp" )
     chmod 600 "$tmp"
     mv -nT "$tmp" "$pending"
     [[ ! -e $tmp ]] || fail "State already exists"
-    phase=frozen
+    [[ $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy container replaced"
 fi
 docker run --rm "${base[@]}" --network none --tmpfs /tmp:noexec,nosuid "${mounts[@]}" \
     --entrypoint /usr/local/bin/solen "$image" migrate-from-botagent "${args[@]}" >/dev/null
@@ -100,6 +103,7 @@ quiet_db "$db"
 if [[ $stage == cutover ]]; then
     mv -nT "$pending" "$state"
     [[ ! -e $pending ]] || fail "State already exists"
+    phase=published
 fi
 config=$out/config.toml
 [[ -d $out/data && ! -L $out/data && -f $config && ! -L $config && ! -L $out ]] || fail "Invalid release"

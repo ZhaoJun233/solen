@@ -80,6 +80,9 @@ pub enum LegacyMigrationError {
     /// Filesystem operation failed.
     #[error("offline migration file operation failed")]
     File,
+    /// Snapshot removal failed even after connection teardown and bounded retries.
+    #[error("SnapshotCleanupFailed: inspect the private temporary directory")]
+    SnapshotCleanupFailed,
     /// Target initialization, encryption, write or verification failed.
     #[error("target database verification failed")]
     Target,
@@ -200,7 +203,6 @@ pub async fn migrate_from_botagent(
     time: Arc<dyn TimeSource>,
     options: StorageOpenOptions,
 ) -> Result<MigrationReport> {
-    let snapshot = snapshot::Snapshot::capture(spec)?;
     let now = Clock::new(time.clone())
         .now_unlocked(WaitBound::NoLock)
         .map_err(|_err| Error::Target)?
@@ -219,9 +221,15 @@ pub async fn migrate_from_botagent(
             ..MigrationReport::default()
         },
     };
-    let db = snapshot.open().await?;
-    let converted = plan.convert(&db, spec, archived, unreadable).await;
-    db.close().await?;
+    let mut snapshot = snapshot::Snapshot::capture(spec)?;
+    let converted = async {
+        let db = snapshot.open().await?;
+        let result = plan.convert(&db, spec, archived, unreadable).await;
+        db.close().await?;
+        result
+    }
+    .await;
+    snapshot.cleanup().await?;
     converted?;
     plan.finish();
     let stage = if spec.mode == MigrationMode::Apply {

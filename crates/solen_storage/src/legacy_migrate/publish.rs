@@ -54,7 +54,7 @@ const INSERTS: &[(&str, &str)] = &[
     #[cfg(feature = "reminders")]
     (
         "scheduled_jobs",
-        "INSERT INTO scheduled_jobs(id,conversation_key,created_by,schedule_kind,cron_expr,next_run_at,payload_text,enabled,last_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?,?)",
+        "INSERT INTO scheduled_jobs(id,conversation_key,created_by,schedule_kind,cron_expr,next_run_at,payload_text,enabled,last_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
     ),
 ];
 

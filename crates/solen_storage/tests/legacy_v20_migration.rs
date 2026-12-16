@@ -1,6 +1,8 @@
 //! Black-box tests against disposable synthetic databases only.
 #[path = "cases/boundaries.rs"]
 mod boundaries;
+#[path = "cases/regressions.rs"]
+mod regressions;
 use aster_forge_utils::time::SystemClock;
 use sea_orm::sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};

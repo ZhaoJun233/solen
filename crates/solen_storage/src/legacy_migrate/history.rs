@@ -5,7 +5,7 @@ use super::{
 };
 use solen_core::channel::ChannelKind;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Conversation {
     source: String,
@@ -101,6 +101,7 @@ impl Message {
 }
 #[derive(Default)]
 struct History {
+    excluded: BTreeSet<String>,
     without_id: Vec<Message>,
     groups: BTreeMap<String, Vec<Message>>,
     selected: BTreeMap<String, Message>,
@@ -255,6 +256,13 @@ async fn own(
         };
         if let Some(m) = history.selected.get_mut(&id) {
             m.role = "assistant";
+        } else if history.excluded.contains(&id)
+            || id
+                .trim()
+                .parse::<i64>()
+                .is_ok_and(|v| history.excluded.contains(&v.to_string()))
+        {
+            plan.count("blocked_scoped_own_messages");
         } else {
             plan.count("inserted_scoped_own_messages");
             history.selected.insert(
@@ -320,14 +328,14 @@ pub(super) async fn convert(
     ).await?;
     for row in messages {
         let raw = text(&row, "source_key")?;
+        let history = plan
+            .scope(&raw)
+            .and_then(|s| histories.get_mut(s.key.as_str()));
         let reason = if number(&row, "recalled")? != 0 {
             "skipped_recalled"
         } else if archived == ArchivedPolicy::ExcludeArchived && number(&row, "archived")? != 0 {
             "skipped_archived"
-        } else if let Some(h) = plan
-            .scope(&raw)
-            .and_then(|s| histories.get_mut(s.key.as_str()))
-        {
+        } else if let Some(h) = history {
             let m = Message::decode(&row, raw, &members)?;
             if let Some(id) = &m.mid {
                 h.groups.entry(id.clone()).or_default().push(m);
@@ -338,6 +346,14 @@ pub(super) async fn convert(
         } else {
             "skipped_orphan_messages"
         };
+        // Independent caches can outlive recall/archive flags on the primary row.
+        if let Some(h) = history
+            && let Some(id) = row
+                .try_get::<Option<i64>>("", "qq_message_id")?
+                .filter(|id| *id != 0)
+        {
+            h.excluded.insert(id.to_string());
+        }
         plan.skip("messages", reason);
     }
     for (key, h) in &mut histories {

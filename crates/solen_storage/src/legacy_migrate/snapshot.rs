@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use tempfile::TempDir;
 
 pub(super) struct Snapshot {
-    tmp: TempDir,
+    tmp: Option<TempDir>,
     source: PathBuf,
     sidecars: [bool; 3],
     before: String,
@@ -115,7 +115,7 @@ impl Snapshot {
         let path = tmp.path().join("source-snapshot.db");
         let copied = digest(&source, private_file(&path)?)?;
         let snapshot = Self {
-            tmp,
+            tmp: Some(tmp),
             source,
             sidecars,
             before,
@@ -141,14 +141,32 @@ impl Snapshot {
     }
     pub(super) fn verify(self, report: &mut MigrationReport) -> Result<()> {
         report.source_sha256_after = self.recheck()?;
-        self.tmp.close()?;
+
         report.source_sha256_before = self.before;
         report.snapshot_sha256 = self.copied;
         report.source_unchanged = true;
         Ok(())
     }
+    pub(super) async fn cleanup(&mut self) -> Result<()> {
+        let tmp = self.tmp.take().ok_or(Error::SnapshotCleanupFailed)?;
+        // Failed SQLx connects can release the SQLite handle on a worker after
+        // the future returns. Keep RAII ownership while waiting for Windows.
+        for delay in [5, 10, 20, 40, 80, 160, 320] {
+            match fs::remove_dir_all(tmp.path()) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_err) => tokio::time::sleep(std::time::Duration::from_millis(delay)).await,
+            }
+        }
+        tmp.close().map_err(|_err| Error::SnapshotCleanupFailed)
+    }
     pub(super) async fn open(&self) -> Result<DatabaseConnection> {
-        let path = self.tmp.path().join("source-snapshot.db");
+        let path = self
+            .tmp
+            .as_ref()
+            .ok_or(Error::InvalidPath)?
+            .path()
+            .join("source-snapshot.db");
         let file = path
             .to_str()
             .filter(|p| !p.contains(['?', '%', '#']))

@@ -25,6 +25,9 @@ bytes=0
 read_key LEGACY_APP_CONTAINER
 app=$value
 container_name "$app"
+read_key LEGACY_CONTAINER_ID
+old_id=$value
+[[ $old_id =~ ^[a-f0-9]{64}$ ]] || fail "Invalid legacy identity"
 read_key LEGACY_IMAGE_ID
 image=$value
 [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || fail "Invalid legacy image"
@@ -40,15 +43,4 @@ port "$health"
 read_key SOLEN_RELEASE
 release=$value
 [[ $release =~ ^solen-data-[0-9]+-[0-9]+$ && $(stat -Lc %s /dev/fd/8) == "$bytes" ]] || fail "Invalid release or extra data"
-[[ $(docker inspect --type container -f "{{.Name}} {{.Image}} {{.State.Status}}" "$app") == "/$app $image exited" ]] || fail "Legacy identity or state changed"
-# Select only this release, never another service with the same name.
-new_id=$(docker ps -aq --no-trunc --filter "name=^/solen$" --filter "label=solen.release=$release")
-if [[ -n $new_id ]]; then
-    [[ $new_id =~ ^[a-f0-9]{64}$ ]] || fail "Ambiguous release"
-    docker stop "$new_id" >/dev/null
-fi
-quiet_db "$db"
-[[ $(hash_db "$db") == "$frozen" ]] || fail "Frozen database changed; manual recovery required"
-docker start "$app" >/dev/null
-wait_http "$health" healthz
-echo "Legacy service healthy; Solen release retained"
+restore_legacy "$app" "$old_id" "$image" "$db" "$frozen" "$health" "$release"

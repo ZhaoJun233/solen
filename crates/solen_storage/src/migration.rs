@@ -13,26 +13,66 @@ pub const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 /// Forward-only Solen schema migrator executed under `aster_forge_db_migration::run_product_migrations`.
 pub struct SolenMigrator;
 
-#[async_trait]
+// A core-only R1 database has [1,4], a full R1 database has [1,2,3,4].
+// Preserve both histories: extensions only run after the common core on a
+// core-only database. Never record a placeholder migration in a minimal build.
+struct CoreMigrator;
+struct OriginalFullMigrator;
+impl MigratorTrait for CoreMigrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![
+            Box::new(InitCoreTablesMigration),
+            Box::new(ConversationPacingJsonMigration),
+        ]
+    }
+}
+impl MigratorTrait for OriginalFullMigrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![
+            Box::new(InitCoreTablesMigration),
+            Box::new(ScheduledJobsMigration),
+            Box::new(ScheduledJobsV2Migration),
+            Box::new(ConversationPacingJsonMigration),
+        ]
+    }
+}
 impl MigratorTrait for SolenMigrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        #[cfg(feature = "reminders")]
-        {
-            vec![
-                Box::new(InitCoreTablesMigration),
-                Box::new(ScheduledJobsMigration),
-                Box::new(ScheduledJobsV2Migration),
-                Box::new(ConversationPacingJsonMigration),
-            ]
+        let mut entries = CoreMigrator::migrations();
+        if cfg!(feature = "reminders") {
+            entries.push(Box::new(ScheduledJobsMigration));
+            entries.push(Box::new(ScheduledJobsV2Migration));
         }
-        #[cfg(not(feature = "reminders"))]
-        {
-            vec![
-                Box::new(InitCoreTablesMigration),
-                Box::new(ConversationPacingJsonMigration),
-            ]
-        }
+        entries
     }
+}
+pub(crate) async fn migrate(
+    db: &DatabaseConnection,
+    clock: aster_forge_db::clock::Clock,
+) -> Result<(), aster_forge_db_migration::ForgeMigrationsError> {
+    use aster_forge_db_migration::{
+        ForgeMigrations, ForgeMigrationsError, MigrationLockOptions, inspect_product_history,
+        run_product_migrations,
+    };
+    let options = MigrationLockOptions::new("solen");
+    match inspect_product_history::<CoreMigrator, _>(db, &options).await {
+        Ok(_) => {
+            run_product_migrations::<SolenMigrator>(db, ForgeMigrations::new(), &options, clock)
+                .await?;
+        }
+        Err(ForgeMigrationsError::UnknownProductHistory(_)) => {
+            // Forge revalidates the entire history under lock, including unknown versions.
+            run_product_migrations::<OriginalFullMigrator>(
+                db,
+                ForgeMigrations::new(),
+                &options,
+                clock,
+            )
+            .await?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Checks `meta.schema_version` before any migration runs so newer databases fail closed cleanly.
@@ -246,17 +286,14 @@ impl MigrationTrait for InitCoreTablesMigration {
     }
 }
 
-#[cfg(feature = "reminders")]
 struct ScheduledJobsMigration;
 
-#[cfg(feature = "reminders")]
 impl MigrationName for ScheduledJobsMigration {
     fn name(&self) -> &'static str {
         "m20261215_000002_scheduled_jobs"
     }
 }
 
-#[cfg(feature = "reminders")]
 #[async_trait]
 impl MigrationTrait for ScheduledJobsMigration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -288,17 +325,14 @@ impl MigrationTrait for ScheduledJobsMigration {
     }
 }
 
-#[cfg(feature = "reminders")]
 struct ScheduledJobsV2Migration;
 
-#[cfg(feature = "reminders")]
 impl MigrationName for ScheduledJobsV2Migration {
     fn name(&self) -> &'static str {
         "m20261215_000003_scheduled_jobs_v2"
     }
 }
 
-#[cfg(feature = "reminders")]
 #[async_trait]
 impl MigrationTrait for ScheduledJobsV2Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {

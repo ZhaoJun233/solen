@@ -10,6 +10,8 @@ pub struct LegacyScope {
     pub channel: ChannelKind,
     /// Operator review required for a projected thread.
     pub threaded: bool,
+    /// Original account boundary, checked before projecting a versioned key.
+    pub account: Option<String>,
 }
 
 impl LegacyScope {
@@ -48,6 +50,7 @@ impl LegacyScope {
             key,
             channel,
             threaded: !thread.is_empty(),
+            account: None,
         })
     }
 }
@@ -69,12 +72,14 @@ pub fn normalize_legacy_scope(raw: &str) -> Option<LegacyScope> {
                 return None;
             }
         }
-        return LegacyScope::structured(
+        let mut scope = LegacyScope::structured(
             parts.get("platform")?,
             parts.get("kind")?,
             parts.get("target")?,
             parts.get("thread").map_or("", String::as_str),
-        );
+        )?;
+        scope.account = parts.remove("account");
+        return Some(scope);
     }
     let (head, rest) = raw.split_once(':')?;
     match head.to_ascii_lowercase().as_str() {

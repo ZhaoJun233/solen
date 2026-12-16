@@ -11,9 +11,7 @@ use aster_forge_db::clock::{Clock, WaitBound};
 use aster_forge_db::retry::RetryConfig;
 use aster_forge_db::transaction::{Attempt, with_transaction_retrying};
 use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError, ExecuteSql as _};
-use aster_forge_db_migration::{
-    ForgeMigrations, ForgeMigrationsError, MigrationLockOptions, run_product_migrations,
-};
+use aster_forge_db_migration::ForgeMigrationsError;
 use aster_forge_utils::time::TimeSource;
 use aster_forge_utils::url::CredentialedUrl;
 use sea_orm::{
@@ -38,9 +36,7 @@ use thiserror::Error;
 
 use crate::StorageLayout;
 use crate::lock::{InstanceLock, LockError, restrict_file_permissions_0600};
-use crate::migration::{
-    CURRENT_SCHEMA_VERSION, SolenMigrator, read_schema_version, record_schema_version,
-};
+use crate::migration::{CURRENT_SCHEMA_VERSION, read_schema_version, record_schema_version};
 use crate::secrets::{EnvLookupFn, MasterKeySource, SecretCipher, SecretEnvelopeError};
 
 /// Default `SQLite` read-only connection pool size (`mode=ro`, `query_only=ON`).
@@ -257,15 +253,7 @@ impl SolenStorage {
         }
 
         let clock = Clock::new(time_source);
-        let migration_opts = MigrationLockOptions::new("solen");
-        if let Err(err) = run_product_migrations::<SolenMigrator>(
-            writer.writer(),
-            ForgeMigrations::new(),
-            &migration_opts,
-            clock.clone(),
-        )
-        .await
-        {
+        if let Err(err) = crate::migration::migrate(writer.writer(), clock.clone()).await {
             let _closed = writer.close().await;
             return Err(StorageError::Migration(Box::new(err)));
         }
