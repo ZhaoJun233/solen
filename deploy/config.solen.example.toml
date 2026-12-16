@@ -1,0 +1,18 @@
+[server]
+bind_host = "127.0.0.1"
+port = 18245
+control_token_ref = "${SOLEN_CONTROL_TOKEN}"
+metrics_require_auth = true
+max_api_body_bytes = 65536
+
+[storage]
+data_dir = "/data"
+
+[channels.onebot_v11]
+enabled = false
+mode = "forward_ws"
+# ws_url = "ws://gateway.example.com:3001"
+access_token_ref = "${ONEBOT_ACCESS_TOKEN}"
+
+[tools.reminders]
+enabled = false

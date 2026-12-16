@@ -1,0 +1,37 @@
+services:
+  solen:
+    image: "${SOLEN_IMAGE:-solen:local}"
+    platform: linux/amd64
+    user: "${SOLEN_UID_GID:-65532:65532}"
+    restart: unless-stopped
+    mem_limit: 128m
+    pids_limit: 128
+    read_only: true
+    tmpfs: ["/tmp:size=16m,noexec,nosuid"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    environment:
+      SOLEN_PORT: "${SOLEN_PORT:-18245}"
+      SOLEN_CONTROL_TOKEN: "${SOLEN_CONTROL_TOKEN:?provide a rotated token}"
+      ONEBOT_ACCESS_TOKEN: "${ONEBOT_ACCESS_TOKEN:-}"
+      BOTAGENT_API_KEY: "${BOTAGENT_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    ports:
+      - "127.0.0.1:${SOLEN_HOST_PORT:-18245}:${SOLEN_PORT:-18245}"
+    volumes:
+      - type: bind
+        source: "${SOLEN_DATA_DIR:-./solen-data}"
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${SOLEN_CONFIG_FILE:-./config.solen.toml}"
+        target: /etc/solen/config.toml
+        read_only: true
+        bind: {create_host_path: false}
+networks:
+  default:
+    external: true
+    name: "${SOLEN_DOCKER_NETWORK:-botagent}"

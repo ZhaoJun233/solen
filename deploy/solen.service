@@ -1,0 +1,25 @@
+[Unit]
+Description=Solen headless daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=solen
+Group=solen
+StateDirectory=solen
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/solen
+EnvironmentFile=/etc/solen/solen.env
+Environment=SOLEN_DATA_DIR=/var/lib/solen SOLEN_BIND_HOST=127.0.0.1
+ExecStart=/usr/local/bin/solend --config /etc/solen/config.toml
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=128M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

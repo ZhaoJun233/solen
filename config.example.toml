@@ -9,6 +9,10 @@
 # Bind loopback by default (Fail-Closed). Use 0.0.0.0 only behind TLS reverse proxy + auth token.
 bind_host = "127.0.0.1"
 port = 18245
+# Rotate with a fresh 16-1024 byte token without whitespace, then restart solend.
+control_token_ref = "${SOLEN_CONTROL_TOKEN}"
+metrics_require_auth = true
+max_api_body_bytes = 65536
 
 [storage]
 # Single active runtime directory; SQLite database lives at <data_dir>/solen.db.

@@ -1,0 +1,228 @@
+"""Offline deployment contract tests; no host Docker daemon or HTTP access."""
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "deploy/scripts"
+WINDOWS = os.name == "nt"
+BASH = (Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
+        if WINDOWS else shutil.which("bash"))
+PREP = "prepare-solen-host.sh"
+CUT = "cutover-from-botagent.sh"
+BACK = "rollback-to-botagent.sh"
+
+DOCKER = r"""echo "$*" >> calls
+case $1 in
+    image) exit 0 ;;
+    ps) if [[ -e active && $* == *label=* ]]; then printf "%064d\n" 1; fi ;;
+    inspect)
+        image=sha256:$(printf "%064d" 2)
+        case $5 in
+            "{{.Image}}") echo "$image" ;;
+            "{{.State.Status}}") echo exited ;;
+            *Image*) echo "/legacy $image exited" ;;
+            *) echo /legacy running ;;
+        esac ;;
+    run)
+        if [[ $2 == --rm ]]; then
+            [[ $* == *:/legacy:ro* && $* == *--apply* ]] || exit 3
+            [[ ! -e fail-migration ]] || exit 4
+            while [[ $1 != --output-dir ]]; do shift; done
+            release=work/staging/${2##*/}
+            mkdir "$release" "$release/data"
+            printf "[channels.onebot_v11]\nenabled = true\n" > "$release/config.toml"
+        else
+            [[ $* == *:/data* && $* == *:/etc/solen/config.toml:ro* ]] || exit 5
+            touch active
+            printf "%064d\n" 1
+        fi ;;
+    exec) if [[ -e timeout && $* == *readyz* ]]; then exit 1; fi ;;
+    top) echo "${RSS:-8200} solend" ;;
+    stop|start|rm) exit 0 ;;
+    *) exit 6 ;;
+esac
+"""
+
+
+class Deployment(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        shutil.copytree(SCRIPTS, self.root / "scripts")
+        self.log = self.root / "calls"
+        self.log.touch()
+        self.state = self.root / "work/deploy-rollback-state.env"
+        self.db = self.root / "data/botagent.db"
+        self.db.parent.mkdir()
+        self.db.write_bytes(b"synthetic")
+        (self.root / "legacy.env").touch()
+        (self.root / "offline").mkdir()
+        (self.root / "offline/copy.db").write_bytes(b"backup")
+        (self.root / "mock").mkdir()
+        self.shim("docker", DOCKER)
+        self.shim("curl", 'echo "$*" >> calls; echo 200')
+        self.shim("sha256sum", 'exec /usr/bin/sha256sum "$@"')
+        self.shim("id", 'echo "${MOCK_ID:-1001}"')
+        if WINDOWS:
+            # Git Bash has no flock or POSIX modes; exercise actual checks on Linux.
+            self.shim("install", 'mkdir "${!#}"')
+            self.shim("chmod", "exit 0")
+            self.shim("flock", "exit 0")
+            self.shim("stat", r"""case $2 in
+                %a) echo 700 ;;
+                %u:%g) echo 1001:1001 ;;
+                %a:%u:%h) echo "${MODE:-600}:1001:1" ;;
+                %s) /usr/bin/stat -c %s work/deploy-rollback-state.env ;;
+                *) exit 1 ;;
+            esac""")
+            for script in (CUT, BACK):
+                file = self.root / "scripts" / script
+                self.write(file, file.read_text(encoding="utf-8").replace(
+                    'exec 9<"$work"', "exec 9</dev/null"))
+        else:
+            self.shim("stat", r"""case $2 in
+                %u:%g) echo 1001:1001 ;;
+                %a:%u:%h) /usr/bin/stat -Lc %a:1001:%h /dev/fd/8 ;;
+                *) exec /usr/bin/stat "$@" ;;
+            esac""")
+        self.env = {k: v for k, v in os.environ.items() if k.upper() in
+                    {"SYSTEMROOT", "TEMP", "TMP", "WINDIR", "COMSPEC", "PATH"}}
+        self.env.update(SOLEN_WORK_DIR="work", LEGACY_APP_CONTAINER="legacy",
+                        LEGACY_ENV="legacy.env", SOLEN_UID_GID="1001:1001",
+                        SOLEN_CONTROL_TOKEN=secrets.token_hex(24), SOLEN_GRACE_SECONDS="1")
+
+    @staticmethod
+    def write(path, text):
+        path.write_bytes(text.encode("utf-8"))
+
+    def shim(self, name, text):
+        path = self.root / "mock" / name
+        self.write(path, "#!/usr/bin/env bash\nset -euo pipefail\n" + text + "\n")
+        path.chmod(0o755)
+
+    def invoke(self, file, *args, ok=True, **env):
+        command = 'export PATH="$PWD/mock:/usr/bin:/bin"; [[ $(type -P docker) == "$PWD/mock/docker" ]] || exit 99; exec bash "scripts/$@"'
+        result = subprocess.run([BASH, "-c", command, "test", file, *args],
+                                cwd=self.root, env=self.env | env, capture_output=True,
+                                timeout=30, encoding="utf-8")
+        self.assertNotEqual(result.returncode, 99)
+        self.assertEqual(result.returncode == 0, ok, result.stderr)
+        self.assertNotIn("napcat", self.calls.lower())
+        self.assertNotIn(self.env["SOLEN_CONTROL_TOKEN"], self.calls + result.stdout + result.stderr)
+
+    @property
+    def calls(self):
+        return self.log.read_text(encoding="utf-8")
+
+    def cut(self, **kwargs):
+        self.invoke(CUT, "--stage", "cutover", **kwargs)
+
+    def test_files(self):
+        for path in [ROOT / "Dockerfile", ROOT / ".dockerignore", *(ROOT / "deploy").rglob("*")]:
+            if path.is_file():
+                self.assertNotIn(b"\r", path.read_bytes())
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?i)(?:[a-z]:[\\/]users[\\/]|github_pat_|BEGIN PRIVATE KEY|ghp_[a-z0-9]{30})")
+                if path.suffix == ".sh":
+                    subprocess.run([BASH, "-n", str(path)], check=True)
+
+    def test_preparation(self):
+        for pair in ("0:0", "0:1", "1:0", "1002:1002"):
+            self.invoke(PREP, SOLEN_UID_GID=pair, ok=False)
+        self.invoke(PREP, SOLEN_WORK_DIR="data", ok=False)
+        self.shim("install", 'echo "$*" >> calls; mkdir "${!#}"')
+        self.invoke(PREP, MOCK_ID="0")
+        self.assertIn("-m 0700 -o 1001 -g 1001", self.calls)
+
+    def test_shadow(self):
+        self.invoke(PREP)
+        self.invoke(CUT, "--stage", "shadow-dryrun", "--snapshot-db", "data/botagent.db", ok=False)
+        self.assertFalse(self.calls)
+        self.invoke(CUT, "--stage", "shadow-dryrun", "--snapshot-db", "offline/copy.db")
+        self.assertNotIn("stop ", self.calls)
+        self.assertIn("SOLEN_PORT=18246", self.calls)
+        self.assertIn("rm -f", self.calls)
+        shadow = next(self.root.glob("work/staging/shadow-*/shadow.toml"))
+        self.assertIn("enabled = false", shadow.read_text(encoding="utf-8"))
+        self.assertFalse(self.state.exists())
+
+    def test_cut_and_restore(self):
+        self.invoke(PREP)
+        self.cut()
+        self.assertIn("stop legacy", self.calls)
+        self.assertIn("--probe status", self.calls)
+        original = self.state.read_bytes()
+        self.cut(ok=False)
+        self.assertEqual(original, self.state.read_bytes())
+        self.invoke(BACK)
+        self.assertIn("start legacy", self.calls)
+        self.assertIn("/healthz", self.calls)
+        self.assertEqual(self.db.read_bytes(), b"synthetic")
+        self.assertTrue(list(self.root.glob("work/staging/solen-data-*/data")))
+
+    def test_active_wal(self):
+        self.invoke(PREP)
+        Path(str(self.db) + "-wal").write_bytes(b"uncommitted")
+        self.cut(ok=False)
+        self.assertNotIn("migrate-from-botagent", self.calls)
+        self.assertIn("start legacy", self.calls)
+
+    def test_timeout(self):
+        self.invoke(PREP)
+        (self.root / "timeout").touch()
+        self.cut(ok=False)
+        self.assertIn("--probe readyz", self.calls)
+        self.assertIn("start legacy", self.calls)
+
+    def test_migration_failure(self):
+        self.invoke(PREP)
+        (self.root / "fail-migration").touch()
+        self.cut(ok=False)
+        self.assertIn("start legacy", self.calls)
+
+    def test_rss_limit(self):
+        self.invoke(PREP)
+        self.cut(ok=False, RSS="51200")
+        self.assertIn("start legacy", self.calls)
+
+    def test_changed_database(self):
+        self.invoke(PREP)
+        self.cut()
+        self.db.write_bytes(b"changed")
+        self.invoke(BACK, ok=False)
+        self.assertNotIn("start legacy", self.calls)
+
+    def test_state_validation(self):
+        self.invoke(PREP)
+        self.cut()
+        before = self.calls
+        valid = self.state.read_bytes()
+        for bad in [valid + b"EXTRA=$(touch injected)\n", valid + valid,
+                    valid.replace(b"legacy\n", b"NaPCat-old\n"),
+                    valid.replace(b"legacy\n", b"$(touch injected)\n"), valid + b"\x00"]:
+            self.state.write_bytes(bad)
+            self.invoke(BACK, ok=False)
+        self.state.write_bytes(valid)
+        self.state.chmod(0o644)
+        self.invoke(BACK, ok=False, MODE="644")
+        if not WINDOWS:
+            self.state.rename(self.root / "other")
+            (self.root / "other").chmod(0o600)
+            self.state.symlink_to(self.root / "other")
+            self.invoke(BACK, ok=False)
+        self.assertEqual(before, self.calls)
+        self.assertFalse((self.root / "injected").exists())
+
+    def test_protected_container(self):
+        self.invoke(PREP)
+        self.cut(LEGACY_APP_CONTAINER="old-NaPcAt-app", ok=False)
+        self.assertFalse(self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
