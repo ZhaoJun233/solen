@@ -78,6 +78,9 @@ struct Fixture {
     revocations: Mutex<BTreeMap<String, i64>>,
     revocation_load_fail: AtomicBool,
     revocation_persist_fail: AtomicBool,
+    revocation_block: AtomicBool,
+    revocation_entered: tokio::sync::Notify,
+    revocation_release: tokio::sync::Notify,
 }
 impl Fixture {
     fn new() -> Arc<Self> {
@@ -90,6 +93,9 @@ impl Fixture {
             revocations: Mutex::default(),
             revocation_load_fail: AtomicBool::new(false),
             revocation_persist_fail: AtomicBool::new(false),
+            revocation_block: AtomicBool::new(false),
+            revocation_entered: tokio::sync::Notify::new(),
+            revocation_release: tokio::sync::Notify::new(),
         })
     }
 }
@@ -120,6 +126,10 @@ impl RevocationStore for Fixture {
         event_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            if self.revocation_block.load(SeqCst) {
+                self.revocation_entered.notify_one();
+                self.revocation_release.notified().await;
+            }
             if self.revocation_persist_fail.load(SeqCst) {
                 return Err(storage_error());
             }
@@ -1017,4 +1027,45 @@ async fn revocation_restore_and_persist_failures_fail_closed() {
     .await;
     ack(&ch, &event(GROUP, "blocked", NOW), 0).await;
     assert!(f.messages.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn revocation_blocks_active_slot_send_while_persistence_is_pending() {
+    let f = Fixture::new();
+    let mut ch = channel(&f);
+    ch.config.enable_markdown = true;
+    ack(&ch, &event(DM, "a", NOW), 0).await;
+    let wire = Arc::new(Wire::default());
+    let server = mock(&mut ch, wire.clone()).await;
+    let ch = Arc::new(ch);
+    f.revocation_block.store(true, SeqCst);
+    let revoke = tokio::spawn({
+        let ch = ch.clone();
+        async move {
+            let body = json!({"op":0,"t":"FRIEND_DEL","d":{"openid":"u","timestamp":NOW + 1}});
+            call(&ch, &body).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), f.revocation_entered.notified())
+        .await
+        .expect("persist entered");
+    assert!(ch.send_with_receipt(&msg("a", "late"), None).await.is_err());
+    assert!(wire.requests.lock().unwrap().is_empty());
+    f.revocation_release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(5), revoke)
+        .await
+        .expect("join")
+        .expect("task");
+    assert_eq!(response.status, Status::Ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response.body).unwrap(),
+        json!({"op":12,"d":0})
+    );
+    assert!(
+        ch.send_with_receipt(&msg("a", "after"), None)
+            .await
+            .is_err()
+    );
+    assert!(wire.requests.lock().unwrap().is_empty());
+    server.abort();
 }

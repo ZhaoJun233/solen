@@ -671,3 +671,79 @@ async fn live_mute_while_waiting_prevents_qq_image_download() {
     assert_eq!(p.images.load(Ordering::Acquire), 0);
     assert_eq!(p.prompts.lock().expect("prompts").len(), 1);
 }
+
+#[tokio::test]
+async fn blocked_while_queued_skips_image_model_and_send() {
+    let dir = TempDir::new().expect("dir");
+    let mut c = config(&dir);
+    c.engine.max_inflight_turns = 1;
+    let p = Arc::new(Platform::default());
+    let first = model(&mut c, p.clone()).await;
+    first.abort();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    c.providers.first_mut().expect("provider").base_url =
+        format!("http://{}/v1", listener.local_addr().expect("address"));
+    let prompt = p.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let p = prompt.clone();
+            async move {
+                p.prompts.lock().expect("prompts").push(body.to_string());
+                p.paused.notify_one();
+                p.resume.notified().await;
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }
+        }),
+    );
+    let mock = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("llm");
+    });
+    let server = prepare(&c, &p).await;
+    let store = server.storage().clone();
+    grant(&store, GROUP_KEY).await;
+    grant(&store, "official:dm:peer").await;
+    let base = format!("http://{}", server.local_addr());
+    let stop = server.shutdown_token();
+    let run = tokio::spawn(server.run());
+    DM.ack(&base).await;
+    wait(&p.paused).await;
+    GROUP.ack(&base).await;
+    store
+        .upsert_rule(&AccessRule {
+            scope_key: GROUP_KEY.into(),
+            principal_id: "*".into(),
+            role: PrincipalRole::Blocked,
+            direct_allowlisted: false,
+            allowed_tools: vec![],
+            updated_unix: 2,
+        })
+        .await
+        .expect("block");
+    drop(store);
+    p.resume.notify_one();
+    stop.cancel();
+    timeout(Duration::from_secs(5), run)
+        .await
+        .expect("bounded shutdown")
+        .expect("join")
+        .expect("stop");
+    mock.abort();
+    assert_eq!(p.images.load(Ordering::Acquire), 0);
+    let prompts = p.prompts.lock().expect("prompts");
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts
+            .first()
+            .is_some_and(|prompt| prompt.contains("prompt_DM"))
+    );
+    let sent = p.sent.lock().expect("sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent.first().and_then(|body| body.get("msg_id")),
+        Some(&json!("DM"))
+    );
+}

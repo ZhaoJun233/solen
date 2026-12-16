@@ -817,7 +817,7 @@ fn spawn_conversation_actor(
                 Ok(TurnOutcome::Cancelled)
             } else {
                 batch = filter_platform_replays(&shared, batch).await;
-                execute_batch_turn(&shared, &mut pacing_state, &batch).await
+                execute_batch_turn(&shared, &mut pacing_state, &mut batch).await
             };
             finish_batch(&mailbox, &last_active_unix, &shared, batch, &outcome).await;
         }
@@ -1092,26 +1092,48 @@ fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {
         .find(|w| w.inbound.mentions_bot)
         .or_else(|| batch.last())
 }
-async fn execute_batch_turn(
+async fn revalidate_batch(shared: &ActorSharedContext, batch: &mut Vec<TurnWork>) {
+    let mut active = Vec::with_capacity(batch.len());
+    for mut item in std::mem::take(batch) {
+        match shared.ingress.authorize(&item.inbound).await {
+            Ok(IngressDecision::Admitted {
+                role,
+                direct_allowlisted,
+                allowed_tools,
+            }) => {
+                item.role = role;
+                item.direct_allowlisted = direct_allowlisted;
+                item.allowed_tools = allowed_tools;
+                active.push(item);
+            }
+            Ok(IngressDecision::Duplicate) => {
+                item.turn_cancel.cancel();
+                drop(item.reply_tx.send(Ok(TurnOutcome::Duplicate)));
+            }
+            Err(err) => {
+                item.turn_cancel.cancel();
+                drop(item.reply_tx.send(Err(err)));
+            }
+        }
+    }
+    *batch = active;
+}
+fn check_batch_pacing(
     shared: &ActorSharedContext,
     pacing_state: &mut ReplyPacingState,
     batch: &[TurnWork],
-) -> Result<TurnOutcome, SolenError> {
-    let Some(head) = trigger(batch) else {
-        return Ok(TurnOutcome::Cancelled);
-    };
-    let mut merged_inbound = build_merged_inbound(batch, head);
-    let initial = load_conversation(shared, &merged_inbound.conversation_key).await?;
-    let existing_conv = initial.as_ref();
-    let effective_pacing = resolve_effective_pacing(shared.pacing, existing_conv);
+    head: &TurnWork,
+    conversation: Option<&ConversationRecord>,
+) -> Option<TurnOutcome> {
+    let merged = build_merged_inbound(batch, head);
+    let effective_pacing = resolve_effective_pacing(shared.pacing, conversation);
     let now_unix = read_now_unix(&*shared.ports.time_source);
-
-    let mute = if existing_conv.is_some_and(|c| c.muted) {
+    let mute = if conversation.is_some_and(|c| c.muted) {
         ConversationMute::Muted
     } else {
         ConversationMute::Active
     };
-    let mention = if merged_inbound.mentions_bot {
+    let mention = if merged.mentions_bot {
         MentionKind::Addressed
     } else {
         MentionKind::Ambient
@@ -1122,8 +1144,8 @@ async fn execute_batch_turn(
     let pacing_decision = pacing_state.evaluate_for_scope(
         PacingInput {
             defaults: effective_pacing,
-            conversation_key: &merged_inbound.conversation_key,
-            visibility: merged_inbound.visibility,
+            conversation_key: &head.inbound.conversation_key,
+            visibility: merged.visibility,
             mention,
             mute,
             now_unix,
@@ -1131,24 +1153,40 @@ async fn execute_batch_turn(
         &*shared.interjection_decider,
     );
     if pacing_decision != PacingDecision::Reply {
-        return Ok(TurnOutcome::Suppressed(pacing_decision));
+        return Some(TurnOutcome::Suppressed(pacing_decision));
     }
-
     if mention == MentionKind::Ambient
-        && merged_inbound.visibility == ChatVisibility::Group
+        && merged.visibility == ChatVisibility::Group
         && !reserve_interjection(
             shared,
-            &merged_inbound.conversation_key,
+            &head.inbound.conversation_key,
             now_unix,
             effective_pacing.group_interjection_cooldown_secs,
         )
     {
         *pacing_state = previous_state;
-        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        return Some(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+    }
+    None
+}
+async fn execute_batch_turn(
+    shared: &ActorSharedContext,
+    pacing_state: &mut ReplyPacingState,
+    batch: &mut Vec<TurnWork>,
+) -> Result<TurnOutcome, SolenError> {
+    let Some(initial_head) = trigger(batch) else {
+        return Ok(TurnOutcome::Cancelled);
+    };
+    let conversation_key = initial_head.inbound.conversation_key.clone();
+    let initial = load_conversation(shared, &conversation_key).await?;
+    if let Some(suppressed) =
+        check_batch_pacing(shared, pacing_state, batch, initial_head, initial.as_ref())
+    {
+        return Ok(suppressed);
     }
     let permit = tokio::select! {
         biased;
-        () = head.turn_cancel.cancelled() => return Ok(TurnOutcome::Cancelled),
+        () = initial_head.turn_cancel.cancelled() => return Ok(TurnOutcome::Cancelled),
         acquired = Arc::clone(&shared.semaphore).acquire_owned() => {
             match acquired {
                 Ok(p) => p,
@@ -1158,11 +1196,18 @@ async fn execute_batch_turn(
     };
 
     // Re-read after waiting: mute or model routing may have changed while this turn queued.
-    let latest = load_conversation(shared, &merged_inbound.conversation_key).await?;
+    let latest = load_conversation(shared, &conversation_key).await?;
     let existing_conv = latest.as_ref();
     if existing_conv.is_some_and(|c| c.muted) {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
     }
+    // Re-check current access rules after waiting so sources blocked while queued are
+    // rejected before any enrichment, model call, or outbound send.
+    revalidate_batch(shared, batch).await;
+    let Some(head) = trigger(batch) else {
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+    };
+    let mut merged_inbound = build_merged_inbound(batch, head);
     let media =
         webhook::enrich_batch(shared, batch, head, existing_conv, &mut merged_inbound).await?;
     let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, head, &merged_inbound);

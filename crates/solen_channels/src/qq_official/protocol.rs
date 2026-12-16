@@ -127,14 +127,16 @@ impl QqOfficialChannel {
         event: i64,
         now: i64,
     ) -> WebhookResponse {
+        // Freeze local slots and watermark before awaiting persistence so in-flight sends stop
+        // immediately; a persistence failure keeps the freeze and asks the platform to retry.
+        self.tracker
+            .revoke_conversation(conversation_key.as_str(), event, now);
         let persisted = self
             .deps
             .revocations
             .advance_revocation(conversation_key.as_str(), event)
             .await
             .is_ok();
-        self.tracker
-            .revoke_conversation(conversation_key.as_str(), event, now);
         ack(if persisted { Ack::Done } else { Ack::Retry })
     }
     fn event_time(&self, d: &Value, kind: &str, now: i64) -> Result<i64, Status> {

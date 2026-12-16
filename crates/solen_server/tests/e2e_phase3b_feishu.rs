@@ -34,6 +34,7 @@ use tokio::{net::TcpListener, sync::Notify, time::timeout};
 struct Platform {
     tokens: AtomicUsize,
     bots: AtomicUsize,
+    downloads: AtomicUsize,
     downloading: Notify,
     release: Notify,
     replies: Mutex<Vec<String>>,
@@ -57,6 +58,7 @@ impl ImageFetchPort for Platform {
         _: Option<&'a dyn CancelTokenPort>,
     ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
         Box::pin(async move {
+            self.downloads.fetch_add(1, Ordering::Relaxed);
             assert_eq!(
                 url,
                 format!("{origin}/open-apis/im/v1/messages/slow/resources/fixture?type=image")
@@ -376,4 +378,135 @@ async fn check_deliveries(platform: &Platform, cfg: &SolenConfig) {
         );
     }
     store.checkpoint_and_close().await.expect("close");
+}
+
+async fn gated_model(
+    cfg: &mut SolenConfig,
+    platform: Arc<Platform>,
+    paused: Arc<Notify>,
+    resume: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    cfg.providers.push(ProviderEndpointConfig {
+        id: "mock".into(),
+        kind: ProviderProtocol::OpenAiCompatible,
+        base_url: format!("http://{}/v1", listener.local_addr().expect("address")),
+        default_model: "mock".into(),
+        api_key_ref: None,
+        priority: 1,
+        supports_vision: true,
+        breaker_failure_threshold: 3,
+        breaker_cooldown_secs: 30,
+        timeout_ms: 5000,
+    });
+    cfg.models.insert(
+        "default".into(),
+        vec![ModelRouteCandidate {
+            provider_id: "mock".into(),
+            model: None,
+        }],
+    );
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let platform = platform.clone();
+            let paused = paused.clone();
+            let resume = resume.clone();
+            async move {
+                let prompt = body.to_string();
+                platform.prompts.lock().expect("prompts").push(prompt.clone());
+                if prompt.contains("prompt_hold") {
+                    paused.notify_one();
+                    resume.notified().await;
+                }
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("llm");
+    })
+}
+async fn set_group_rule(store: &SolenStorage, role: PrincipalRole, updated_unix: i64) {
+    store
+        .upsert_rule(&AccessRule {
+            scope_key: "feishu:group:room".into(),
+            principal_id: "*".into(),
+            role,
+            direct_allowlisted: false,
+            allowed_tools: vec![],
+            updated_unix,
+        })
+        .await
+        .expect("rule");
+}
+#[tokio::test]
+async fn blocked_while_queued_skips_image_model_and_reply() {
+    let dir = TempDir::new().expect("dir");
+    let mut cfg = config(dir.path());
+    cfg.engine.max_inflight_turns = 1;
+    let platform = Arc::new(Platform::default());
+    let paused = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let mock = gated_model(&mut cfg, platform.clone(), paused.clone(), resume.clone()).await;
+    let server = prepare_server_with_synthetic_feishu(
+        &cfg,
+        Arc::new(SystemClock),
+        options(),
+        platform.clone(),
+    )
+    .await
+    .expect("server");
+    let store = server.storage().clone();
+    set_group_rule(&store, PrincipalRole::Member, 1).await;
+    let base = format!("http://{}", server.local_addr());
+    let url = format!("{base}{}", cfg.channels.feishu.webhook_path);
+    let stop = server.shutdown_token();
+    let run = tokio::spawn(server.run());
+    ready(&base).await;
+    assert_eq!(
+        callback(&url, event("hold", None)).await,
+        json!({"code":0,"msg":"accepted"})
+    );
+    timeout(Duration::from_secs(3), paused.notified())
+        .await
+        .expect("model paused");
+    assert_eq!(
+        callback(&url, event("slow", None)).await,
+        json!({"code":0,"msg":"accepted"})
+    );
+    set_group_rule(&store, PrincipalRole::Blocked, 2).await;
+    drop(store);
+    resume.notify_one();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if platform
+                .replies
+                .lock()
+                .expect("replies")
+                .iter()
+                .any(|reply| reply == "hold")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("hold reply");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    platform.release.notify_waiters();
+    stop.cancel();
+    timeout(Duration::from_secs(5), run)
+        .await
+        .expect("bounded shutdown")
+        .expect("join")
+        .expect("stop");
+    mock.abort();
+    assert_eq!(platform.downloads.load(Ordering::Relaxed), 0);
+    assert_eq!(*platform.replies.lock().expect("replies"), ["hold"]);
+    assert_eq!(platform.prompts.lock().expect("prompts").len(), 1);
 }

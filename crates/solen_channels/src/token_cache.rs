@@ -168,22 +168,28 @@ impl SingleflightTokenCache {
             }
         }
     }
-    async fn credential_matches(&self, expected: Option<[u8; 32]>) -> bool {
-        let Some(expected) = expected else {
-            return false;
-        };
-        let value = self
-            .secrets
+    async fn resolve_usable(&self) -> Option<SecretValue> {
+        self.secrets
             .resolve(&self.reference)
             .await
             .ok()
             .flatten()
-            .filter(usable);
-        let Some(value) = value else {
-            return false;
-        };
-        let current: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
-        bool::from(current.as_slice().ct_eq(expected.as_slice()))
+            .filter(usable)
+    }
+    fn waiter_state_valid(
+        &self,
+        generation: u64,
+        hard_expires_at: i64,
+        expected: [u8; 32],
+    ) -> bool {
+        let inner = self.lock();
+        let fingerprint_matches = inner
+            .fingerprint
+            .is_some_and(|current| bool::from(current.as_slice().ct_eq(expected.as_slice())));
+        read_now_unix(self.clock.as_ref()) < hard_expires_at
+            && generation > inner.invalidated_up_to
+            && generation == inner.generation
+            && fingerprint_matches
     }
     async fn waiter_can_use(&self, published: &FlightResult) -> bool {
         let Ok(token) = &published.output else {
@@ -192,14 +198,19 @@ impl SingleflightTokenCache {
         let Some(hard) = published.hard_expires_at else {
             return false;
         };
-        if read_now_unix(self.clock.as_ref()) >= hard {
+        let Some(expected) = published.fingerprint else {
+            return false;
+        };
+        if !self.waiter_state_valid(token.generation, hard, expected) {
             return false;
         }
-        let generation_valid = {
-            let inner = self.lock();
-            token.generation > inner.invalidated_up_to
+        let Some(value) = self.resolve_usable().await else {
+            return false;
         };
-        generation_valid && self.credential_matches(published.fingerprint).await
+        let observed: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
+        // Re-check after the async read so state observed during the await is never overwritten.
+        bool::from(observed.as_slice().ct_eq(expected.as_slice()))
+            && self.waiter_state_valid(token.generation, hard, expected)
     }
     fn finish(
         &self,
@@ -241,5 +252,177 @@ impl SingleflightTokenCache {
             hard_expires_at,
         }));
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solen_core::ports::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct TestClock(AtomicI64);
+    impl TimeSource for TestClock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).expect("clock")
+        }
+    }
+    struct PausingSecrets {
+        value: Mutex<Option<String>>,
+        pause_next: AtomicBool,
+        release: Notify,
+        reads: AtomicUsize,
+    }
+    impl PausingSecrets {
+        fn new(value: &str) -> Arc<Self> {
+            Arc::new(Self {
+                value: Mutex::new(Some(value.into())),
+                pause_next: AtomicBool::new(false),
+                release: Notify::new(),
+                reads: AtomicUsize::new(0),
+            })
+        }
+    }
+    impl SecretStore for PausingSecrets {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                let snapshot = self.value.lock().expect("secret").clone();
+                if self.pause_next.swap(false, Ordering::AcqRel) {
+                    self.release.notified().await;
+                }
+                Ok(snapshot.map(SecretValue::new))
+            })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a SecretValue,
+            _: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    fn cache(secrets: &Arc<PausingSecrets>, clock: &Arc<TestClock>) -> SingleflightTokenCache {
+        SingleflightTokenCache::new(
+            (
+                ChannelKind::QqOfficial,
+                "app".into(),
+                "https://example.com".into(),
+            ),
+            "synthetic".into(),
+            secrets.clone(),
+            clock.clone(),
+        )
+    }
+    #[derive(Clone, Copy)]
+    enum Change {
+        Expire,
+        Invalidate,
+        Delete,
+        Rotate,
+    }
+    async fn waiter_rejects_stale_after_resolve(change: Change) {
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
+        let secrets = PausingSecrets::new("same");
+        let cache = cache(&secrets, &clock);
+        let go = Notify::new();
+        let leader_refreshes = AtomicUsize::new(0);
+        let mut leader = Box::pin(cache.get(|_, _| async {
+            leader_refreshes.fetch_add(1, Ordering::SeqCst);
+            go.notified().await;
+            let ttl = if matches!(change, Change::Expire) {
+                10
+            } else {
+                500
+            };
+            Ok((SecretValue::new("same"), ttl))
+        }));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let waiter_refreshes = AtomicUsize::new(0);
+        let mut waiter = Box::pin(cache.get(|_, _| async {
+            waiter_refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok((SecretValue::new("waiter-fresh"), 500))
+        }));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        go.notify_one();
+        let first = leader.await.expect("leader");
+        assert_eq!(first.generation, 1);
+        assert_eq!(leader_refreshes.load(Ordering::SeqCst), 1);
+        secrets.pause_next.store(true, Ordering::Release);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert!(!secrets.pause_next.load(Ordering::Acquire));
+        assert_eq!(secrets.reads.load(Ordering::SeqCst), 4);
+        let other_generation = match change {
+            Change::Expire => {
+                clock.0.fetch_add(10, Ordering::SeqCst);
+                None
+            }
+            Change::Invalidate => {
+                cache.invalidate_generation(first.generation);
+                None
+            }
+            Change::Delete => {
+                *secrets.value.lock().expect("secret") = None;
+                let other = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    cache.get(|_, _| async { Ok((SecretValue::new("unused"), 60)) }),
+                )
+                .await
+                .expect("other bounded");
+                assert!(other.is_err());
+                None
+            }
+            Change::Rotate => {
+                *secrets.value.lock().expect("secret") = Some("rotated".into());
+                let other = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    cache.get(|_, _| async { Ok((SecretValue::new("rotated-token"), 500)) }),
+                )
+                .await
+                .expect("other bounded")
+                .expect("rotated token");
+                assert_eq!(other.generation, 2);
+                Some(other.generation)
+            }
+        };
+        secrets.release.notify_one();
+        let late = tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+            .await
+            .expect("waiter bounded");
+        match change {
+            Change::Delete => assert!(late.is_err(), "deleted credential delivered token"),
+            Change::Rotate => {
+                let token = late.expect("cached rotated generation");
+                assert_eq!(Some(token.generation), other_generation);
+                assert_eq!(waiter_refreshes.load(Ordering::SeqCst), 0);
+            }
+            Change::Expire | Change::Invalidate => {
+                let token = late.expect("fresh election");
+                assert_ne!(token.generation, first.generation);
+                assert_eq!(waiter_refreshes.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn waiter_rechecks_expiry_invalidation_deletion_and_rotation_after_resolve() {
+        for change in [
+            Change::Expire,
+            Change::Invalidate,
+            Change::Delete,
+            Change::Rotate,
+        ] {
+            waiter_rejects_stale_after_resolve(change).await;
+        }
     }
 }

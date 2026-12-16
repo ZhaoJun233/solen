@@ -5,11 +5,13 @@ use super::{
     OutboundMessage, ReplyPacingDefaults, SolenError, TurnOutcome, VirtualClock, build_engine,
     local_msg,
 };
+use solen_core::policy::PrincipalRole;
 use solen_core::ports::{
-    AdmissionCommitHook, ConversationRepo, DeferredEnrichment, DeliveryStatus, EnrichmentOutcome,
-    EnrichmentRequest, InboundAdmissionOutcome as Outcome, InboundDispatchPort,
-    InboundEnrichmentPort, LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink, MemoryRepo,
-    MuteState, OutboundDeliveryReceipt, VisionCapability, WebhookAdmissionRequest,
+    AccessRule, AccessRuleRepo, AdmissionCommitHook, ConversationRepo, DeferredEnrichment,
+    DeliveryStatus, EnrichmentOutcome, EnrichmentRequest, InboundAdmissionOutcome as Outcome,
+    InboundDispatchPort, InboundEnrichmentPort, LlmProviderPort, LlmRequest, LlmResponse,
+    LlmStreamSink, MemoryRepo, MuteState, OutboundDeliveryReceipt, VisionCapability,
+    WebhookAdmissionRequest,
 };
 fn request(id: &str) -> WebhookAdmissionRequest {
     WebhookAdmissionRequest {
@@ -474,4 +476,47 @@ async fn route_override_while_queued_uses_latest_conversation_model_alias() {
     engine.shutdown(Duration::from_secs(2)).await;
     assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
     assert_eq!(llm.calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn access_revoked_while_waiting_for_turn_permit_skips_enrichment_model_and_outbound() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let llm = Arc::new(MockLlm {
+        mode: MockLlmMode::Echo,
+        calls: AtomicUsize::new(0),
+    });
+    let enricher = Arc::new(EnrichCounter::default());
+    let (engine, guard) = vision_engine(&repos, enricher.clone(), llm.clone());
+    let request = deferred("revoked");
+    let key = request.message.conversation_key.clone();
+    repos
+        .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+        .await
+        .expect("touch");
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine.admit_webhook(request).await.expect("admit"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    repos
+        .upsert_rule(&AccessRule {
+            scope_key: key.as_str().to_owned(),
+            principal_id: "*".into(),
+            role: PrincipalRole::Blocked,
+            direct_allowlisted: false,
+            allowed_tools: vec![],
+            updated_unix: 100,
+        })
+        .await
+        .expect("block");
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 0);
+    assert_eq!(repos.sent_outbound.lock().expect("outbound").len(), 0);
 }
