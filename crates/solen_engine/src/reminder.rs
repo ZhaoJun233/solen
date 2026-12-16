@@ -75,6 +75,12 @@ impl ReminderDispatcher {
 
     /// Executes a single atomic claim-and-deliver cycle at the current injected clock reading.
     pub async fn tick_once(&self) -> ReminderTickReport {
+        self.tick_with_cancel(&CancellationToken::new()).await
+    }
+    async fn tick_with_cancel(&self, token: &CancellationToken) -> ReminderTickReport {
+        let cancel = crate::supervisor::EngineCancelAdapter {
+            token: token.clone(),
+        };
         let now_unix = read_now_unix(&*self.time_source);
         let claimed_jobs = match self.store.claim_due_jobs(now_unix, self.batch_limit).await {
             Ok(jobs) => jobs,
@@ -114,7 +120,14 @@ impl ReminderDispatcher {
                     text: format!("[Reminder] {}", job.payload_text),
                 }],
             };
-            match outbound.send(&msg).await {
+            let result = tokio::select! {biased;
+            result=outbound.send_with_receipt(&msg,Some(&cancel))=>result,
+            ()=token.cancelled()=>break,
+            };
+            match result {
+                Ok(receipt) if receipt.status != solen_core::ports::DeliveryStatus::Delivered => {
+                    report.failed = report.failed.saturating_add(1);
+                }
                 Ok(_) => {
                     report.delivered = report.delivered.saturating_add(1);
                 }
@@ -147,7 +160,7 @@ impl ReminderDispatcher {
                         if root_cancel.is_cancelled() {
                             break;
                         }
-                        let _report = self.tick_once().await;
+                        let _report = self.tick_with_cancel(&root_cancel).await;
                     }
                 }
             }

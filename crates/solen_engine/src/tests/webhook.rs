@@ -1,0 +1,311 @@
+use super::{
+    Arc, AtomicUsize, BoxFuture, CancelTokenPort, ChannelKind, ChannelOutboundPort, ChatVisibility,
+    Duration, EnginePorts, EngineRuntime, EngineSettings, FlakyDedupRepo, InMemoryRepos,
+    IngressGuard, IngressGuardConfig, MentionKind, MockLlm, MockLlmMode, Notify, Ordering,
+    OutboundMessage, ReplyPacingDefaults, SolenError, TurnOutcome, VirtualClock, build_engine,
+    local_msg,
+};
+use solen_core::ports::{
+    AdmissionCommitHook, DeferredEnrichment, DeliveryStatus, EnrichmentOutcome, EnrichmentRequest,
+    InboundAdmissionOutcome as Outcome, InboundDispatchPort, InboundEnrichmentPort,
+    OutboundDeliveryReceipt, VisionCapability, WebhookAdmissionRequest,
+};
+fn request(id: &str) -> WebhookAdmissionRequest {
+    WebhookAdmissionRequest {
+        message: local_msg(
+            "local:webhook",
+            id,
+            id,
+            ChatVisibility::Direct,
+            MentionKind::Addressed,
+        ),
+        dedup_keys: vec![format!("alias:{id}")],
+        on_admitted: None,
+        enrichment: None,
+    }
+}
+fn deferred(id: &str) -> WebhookAdmissionRequest {
+    let mut req = request(id);
+    req.enrichment = Some(DeferredEnrichment {
+        channel: ChannelKind::Local,
+        conversation_key: req.message.conversation_key.clone(),
+        platform_msg_id: format!("p-{id}"),
+        quote_message_id: Some("quote".into()),
+        image_locators: vec!["image".into()],
+    });
+    req
+}
+fn mock(mode: MockLlmMode) -> Arc<MockLlm> {
+    Arc::new(MockLlm {
+        mode,
+        calls: AtomicUsize::new(0),
+    })
+}
+#[derive(Default)]
+struct Hook(AtomicUsize);
+impl AdmissionCommitHook for Hook {
+    fn on_admitted(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+#[tokio::test]
+async fn webhook_non_evicting_full_and_forced_cancellation_releases_all_aliases() {
+    for low in [false, true] {
+        let repos = Arc::new(InMemoryRepos::default());
+        let started = Arc::new(Notify::new());
+        let engine = build_engine(
+            EngineSettings {
+                mailbox_capacity: 1,
+                group_debounce_ms: 0,
+                ..EngineSettings::default()
+            },
+            &repos,
+            mock(MockLlmMode::Gated {
+                gate: Arc::default(),
+                started: started.clone(),
+            }),
+            Arc::new(VirtualClock::new(100)),
+        );
+        assert_eq!(
+            engine.admit_webhook(request("head")).await.expect("head"),
+            Outcome::Accepted
+        );
+        started.notified().await;
+        let mut queued = request("queued");
+        if low {
+            queued.message.visibility = ChatVisibility::Group;
+            queued.message.mentions_bot = false;
+        }
+        assert_eq!(
+            engine.admit_webhook(queued).await.expect("queued"),
+            Outcome::Accepted
+        );
+        assert_eq!(
+            engine.admit_webhook(request("busy")).await.expect("full"),
+            Outcome::Busy {
+                reason: "mailbox_full"
+            }
+        );
+        let rx = engine
+            .submit(request("legacy").message, None, None)
+            .await
+            .expect("legacy");
+        assert_eq!(
+            rx.await.expect("reply").expect("result"),
+            TurnOutcome::DroppedBackpressure
+        );
+        assert_eq!(engine.backpressure_metrics().evicted_low_priority, 0);
+        assert_eq!(engine.active_actor_count(), 1);
+        engine.shutdown(Duration::ZERO).await;
+        {
+            let map = repos.dedup.lock().expect("map");
+            assert_eq!(map.len(), 1);
+            assert!(map.contains_key(&(ChannelKind::Local, "legacy".into())));
+        }
+        assert_eq!(
+            engine
+                .admit_webhook(request("later"))
+                .await
+                .expect("closed"),
+            Outcome::Closing
+        );
+    }
+}
+#[tokio::test]
+async fn webhook_racing_aliases_commit_one_hook_and_one_turn() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let hook = Arc::new(Hook::default());
+    let llm = mock(MockLlmMode::Echo);
+    let engine = build_engine(
+        EngineSettings::default(),
+        &repos,
+        llm.clone(),
+        Arc::new(VirtualClock::new(100)),
+    );
+    let make = |id| {
+        let mut req = request(id);
+        req.dedup_keys.push("shared".into());
+        req.on_admitted = Some(hook.clone());
+        req
+    };
+    let (a, b) = tokio::join!(
+        engine.admit_webhook(make("one")),
+        engine.admit_webhook(make("two"))
+    );
+    assert!(matches!(
+        (a.expect("a"), b.expect("b")),
+        (Outcome::Accepted, Outcome::Duplicate) | (Outcome::Duplicate, Outcome::Accepted)
+    ));
+    assert_eq!(
+        engine.admit_webhook(make("third")).await.expect("cached"),
+        Outcome::Duplicate
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(hook.0.load(Ordering::Acquire), 1);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 1);
+    assert_eq!(repos.dedup.lock().expect("dedup").len(), 3);
+}
+fn wired(
+    repos: &Arc<InMemoryRepos>,
+    clock: Arc<VirtualClock>,
+    dedup: Arc<dyn solen_core::ports::DedupRepo>,
+    outbound: Arc<dyn ChannelOutboundPort>,
+) -> EngineRuntime {
+    let guard = Arc::new(IngressGuard::new(
+        IngressGuardConfig {
+            rate_limit_burst: 1,
+            rate_limit_refill_per_sec: 1,
+            ..IngressGuardConfig::default()
+        },
+        repos.clone(),
+        dedup,
+    ));
+    EngineRuntime::with_ports(
+        EngineSettings {
+            mailbox_capacity: 1,
+            ..EngineSettings::default()
+        },
+        ReplyPacingDefaults::default(),
+        guard,
+        Arc::new(EnginePorts {
+            conversations: repos.clone(),
+            memory: repos.clone(),
+            llm: mock(MockLlmMode::Echo),
+            channels: std::collections::BTreeMap::from([(ChannelKind::Local, outbound)]),
+            tools: None,
+            time_source: clock,
+        }),
+    )
+}
+#[tokio::test]
+async fn webhook_db_fault_and_rate_limit_return_slot_without_polluting_dedup() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let clock = Arc::new(VirtualClock::new(100));
+    let engine = wired(
+        &repos,
+        clock.clone(),
+        Arc::new(FlakyDedupRepo {
+            fail_next: true.into(),
+            inner: repos.clone(),
+        }),
+        repos.clone(),
+    );
+    let mut invalid = request("denied");
+    invalid.message.channel = ChannelKind::QqOfficial;
+    assert!(matches!(
+        engine.admit_webhook(invalid).await,
+        Ok(Outcome::Ignored { .. })
+    ));
+    assert_eq!(engine.active_actor_count(), 0);
+    let retry = || {
+        let mut req = request("retry");
+        req.dedup_keys.clear();
+        req
+    };
+    assert!(matches!(
+        engine.admit_webhook(retry()).await,
+        Err(SolenError::Transient { .. })
+    ));
+    assert_eq!(
+        engine.admit_webhook(retry()).await.expect("rate"),
+        Outcome::Busy {
+            reason: "rate_limited"
+        }
+    );
+    assert!(repos.dedup.lock().expect("map").is_empty());
+    clock.advance(1);
+    assert_eq!(
+        engine.admit_webhook(retry()).await.expect("retry"),
+        Outcome::Accepted
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+}
+#[derive(Default)]
+struct Adapter {
+    started: Notify,
+    gate: Notify,
+    calls: AtomicUsize,
+}
+impl InboundEnrichmentPort for Adapter {
+    fn channel_kind(&self) -> ChannelKind {
+        ChannelKind::Local
+    }
+    fn enrich<'a>(
+        &'a self,
+        req: EnrichmentRequest,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>> {
+        Box::pin(async move {
+            assert_eq!(req.vision, VisionCapability::Unsupported);
+            assert!(req.spec.image_locators.is_empty());
+            assert!(cancel.is_some());
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.started.notify_one();
+            self.gate.notified().await;
+            Ok(EnrichmentOutcome::default())
+        })
+    }
+}
+impl ChannelOutboundPort for Adapter {
+    fn channel_kind(&self) -> ChannelKind {
+        ChannelKind::Local
+    }
+    fn send<'a>(
+        &'a self,
+        _msg: &'a OutboundMessage,
+    ) -> BoxFuture<'a, Result<Option<String>, SolenError>> {
+        Box::pin(async {
+            Err(SolenError::Cancelled {
+                component: "unexpected_legacy_send",
+            })
+        })
+    }
+    fn send_with_receipt<'a>(
+        &'a self,
+        _msg: &'a OutboundMessage,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<OutboundDeliveryReceipt, SolenError>> {
+        Box::pin(async move {
+            assert!(cancel.is_some());
+            Ok(OutboundDeliveryReceipt {
+                status: DeliveryStatus::PartialDelivered,
+                primary_message_id: Some("prefix".into()),
+                message_ids: vec!["prefix".into()],
+                delivered_text: "confirmed".into(),
+            })
+        })
+    }
+}
+#[tokio::test]
+async fn webhook_ack_precedes_enrichment_and_only_confirmed_prefix_is_persisted() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let adapter = Arc::new(Adapter::default());
+    let engine = wired(
+        &repos,
+        Arc::new(VirtualClock::new(100)),
+        repos.clone(),
+        adapter.clone(),
+    );
+    engine.register_enricher(adapter.clone(), Duration::from_secs(3));
+    assert_eq!(
+        engine.admit_webhook(deferred("first")).await.expect("ack"),
+        Outcome::Accepted
+    );
+    adapter.started.notified().await;
+    assert!(repos.messages.lock().expect("messages").is_empty());
+    assert_eq!(
+        engine
+            .admit_webhook(deferred("first"))
+            .await
+            .expect("duplicate"),
+        Outcome::Duplicate
+    );
+    adapter.gate.notify_one();
+    engine.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(adapter.calls.load(Ordering::Acquire), 1);
+    let messages = repos.messages.lock().expect("messages");
+    assert_eq!(messages.len(), 2);
+    let last = messages.last().expect("assistant");
+    assert_eq!(last.content, "confirmed");
+    assert_eq!(last.platform_msg_id.as_deref(), Some("prefix"));
+}

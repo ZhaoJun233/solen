@@ -926,6 +926,55 @@ impl MemoryRepo for SolenStorage {
 }
 
 impl DedupRepo for SolenStorage {
+    fn record_if_all_new<'a>(
+        &'a self,
+        channel: ChannelKind,
+        keys: &'a [String],
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+        Box::pin(async move {
+            let keys = keys
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            if keys.is_empty() {
+                return Err(SolenError::Permanent {
+                    component: "storage",
+                    detail: "empty dedup key set".to_owned(),
+                });
+            }
+            with_transaction_retrying(self.handles.writer(), &RetryConfig::deadlock(), |Attempt{txn,..}| {
+ let keys=keys.clone();
+ Box::pin(async move {
+ for key in &keys {
+ if txn.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT 1 FROM inbound_dedup WHERE channel_kind = ? AND event_key = ?",vec![channel.as_str().into(),key.clone().into()])).await.map_err(driver_db_err)?.is_some(){return Ok::<_,DbError>(DedupStatus::Duplicate);}
+ }
+ for key in keys {
+ txn.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"INSERT INTO inbound_dedup (channel_kind,event_key,seen_unix) VALUES (?,?,?)",vec![channel.as_str().into(),key.into(),seen_unix.into()])).await.map_err(driver_db_err)?;
+ }
+ Ok(DedupStatus::Fresh)
+ })},DbError::is_retryable).await.map_err(|err|map_db_err(&err))
+        })
+    }
+    fn release_keys_if_seen<'a>(
+        &'a self,
+        channel: ChannelKind,
+        keys: &'a [String],
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            let keys = keys.to_vec();
+            with_transaction_retrying(self.handles.writer(), &RetryConfig::deadlock(), |Attempt{txn,..}| {
+ let keys=keys.clone();
+ Box::pin(async move {
+ for key in keys {
+ txn.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"DELETE FROM inbound_dedup WHERE channel_kind = ? AND event_key = ? AND seen_unix = ?",vec![channel.as_str().into(),key.into(),seen_unix.into()])).await.map_err(driver_db_err)?;
+ }
+ Ok::<_,DbError>(())
+ })},DbError::is_retryable).await.map_err(|err|map_db_err(&err))
+        })
+    }
+
     fn record_if_new<'a>(
         &'a self,
         channel: ChannelKind,

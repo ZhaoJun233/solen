@@ -155,10 +155,9 @@ fn encode_openai_message(msg: &LlmMessage) -> Value {
                 "type": "text",
                 "text": format_quote_ref(quoted_message_id, preview.as_deref()),
             }),
-            ContentBlock::ImageRef { url, .. } => json!({
-                "type": "image_url",
-                "image_url": { "url": url },
-            }),
+            ContentBlock::ImageRef { .. } => {
+                json!({"type":"text","text":"[image reference omitted]"})
+            }
             ContentBlock::Image { image } => {
                 let encoded = BASE64_STANDARD.encode(image.bytes());
                 let data_uri = format!("data:{};base64,{encoded}", image.mime_type());
@@ -287,10 +286,9 @@ fn encode_anthropic_message(msg: &LlmMessage) -> Value {
                 "type": "text",
                 "text": format_quote_ref(quoted_message_id, preview.as_deref()),
             }),
-            ContentBlock::ImageRef { url, .. } => json!({
-                "type": "image",
-                "source": { "type": "url", "url": url },
-            }),
+            ContentBlock::ImageRef { .. } => {
+                json!({"type":"text","text":"[image reference omitted]"})
+            }
             ContentBlock::Image { image } => json!({
                 "type": "image",
                 "source": {
@@ -421,12 +419,7 @@ fn encode_gemini_message(msg: &LlmMessage) -> Value {
                 quoted_message_id,
                 preview,
             } => json!({ "text": format_quote_ref(quoted_message_id, preview.as_deref()) }),
-            ContentBlock::ImageRef { url, mime_type } => json!({
-                "file_data": {
-                    "mime_type": mime_type.as_deref().unwrap_or("image/jpeg"),
-                    "file_uri": url,
-                }
-            }),
+            ContentBlock::ImageRef { .. } => json!({"text":"[image reference omitted]"}),
             ContentBlock::Image { image } => json!({
                 "inline_data": {
                     "mime_type": image.mime_type(),
@@ -475,7 +468,8 @@ fn join_text_blocks(blocks: &[ContentBlock]) -> String {
                 quoted_message_id,
                 preview,
             } => parts.push(format_quote_ref(quoted_message_id, preview.as_deref())),
-            ContentBlock::ImageRef { .. } | ContentBlock::Image { .. } => {}
+            ContentBlock::ImageRef { .. } => parts.push("[image reference omitted]".to_owned()),
+            ContentBlock::Image { .. } => {}
         }
     }
     parts.join("\n")

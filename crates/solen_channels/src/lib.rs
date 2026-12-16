@@ -778,7 +778,18 @@ mod tests {
                     .is_err()
             );
             let feishu_slot = router.webhook(ChannelKind::Feishu).expect("feishu slot");
-            assert!(feishu_slot.handle_webhook(None, None, b"{}").await.is_err());
+            assert!(
+                feishu_slot
+                    .handle_webhook(solen_core::ports::WebhookRequest {
+                        signature: None,
+                        timestamp: None,
+                        nonce: None,
+                        auxiliary: None,
+                        body: b"{}"
+                    })
+                    .await
+                    .is_err()
+            );
 
             // Backoff bounds stay within [initial, max].
             let b0 = compute_jittered_backoff(100, 1_000, 0);

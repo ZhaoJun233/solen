@@ -20,6 +20,7 @@ mod auth;
 mod error;
 mod input;
 pub mod openapi;
+mod webhook;
 pub use openapi::ROUTE_MANIFEST;
 use solen_core::ports::{ControlAdminPort, ControlAuthPort, MetricsAuthMode};
 use std::collections::BTreeMap;
@@ -59,6 +60,9 @@ pub struct ControlPlaneState {
     metrics_auth_mode: MetricsAuthMode,
     max_api_body_bytes: usize,
     reverse_ws: Option<Arc<dyn ReverseWsIngressPort>>,
+    webhooks: Vec<Arc<dyn solen_core::ports::WebhookIngressPort>>,
+    webhook_concurrency: Arc<tokio::sync::Semaphore>,
+    webhook_inflight_body_bytes: Arc<tokio::sync::Semaphore>,
     sessions: tokio::sync::watch::Sender<()>,
     shutdown_token: CancellationToken,
 }
@@ -87,6 +91,9 @@ impl ControlPlaneState {
             metrics_auth_mode: MetricsAuthMode::Public,
             max_api_body_bytes: solen_core::config::DEFAULT_MAX_API_BODY_BYTES,
             reverse_ws: None,
+            webhooks: Vec::new(),
+            webhook_concurrency: Arc::new(tokio::sync::Semaphore::new(64)),
+            webhook_inflight_body_bytes: Arc::new(tokio::sync::Semaphore::new(8_388_608)),
             sessions: tokio::sync::watch::channel(()).0,
             shutdown_token: CancellationToken::new(),
         }
@@ -127,10 +134,41 @@ impl ControlPlaneState {
         self
     }
 
-    /// After HTTP admission stops, wait for upgraded sockets and their message handlers.
-    pub async fn drain_reverse_ws(&self) {
+    /// Register a configured, enabled callback separately from the control API.
+    /// # Errors
+    /// Rejects reserved or conflicting paths before Axum registration.
+    pub fn with_webhook(
+        mut self,
+        port: Arc<dyn solen_core::ports::WebhookIngressPort>,
+    ) -> Result<Self, solen_core::config::ConfigError> {
+        let path = port.mount_path();
+        solen_core::config::validate_channel_mount_path(path)?;
+        if self.webhooks.iter().any(|p| p.mount_path() == path)
+            || self
+                .reverse_ws
+                .as_ref()
+                .is_some_and(|p| p.mount_path() == path)
+        {
+            return Err(solen_core::config::ConfigError::InvalidChannelSetting {
+                detail: "duplicate webhook mount".into(),
+            });
+        }
+        self.webhooks.push(port);
+        Ok(self)
+    }
+    /// Stop body reads before waiting for short commits and upgraded sockets.
+    pub fn stop_channel_ingress(&self) {
+        self.mark_ready(ReadinessState::NotReady);
         self.shutdown_token.cancel();
+    }
+    /// Wait for the last supervised short commit or socket handler.
+    pub async fn drain_channel_ingress(&self) {
+        self.stop_channel_ingress();
         self.sessions.closed().await;
+    }
+    /// Compatibility wrapper for reverse socket callers.
+    pub async fn drain_reverse_ws(&self) {
+        self.drain_channel_ingress().await;
     }
 
     /// Updates the top-level operational readiness gate (for example during graceful shutdown).
@@ -223,6 +261,7 @@ pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Route
     }
 
     router
+        .merge(webhook::webhook_router(&state))
         .merge(api::router(&state))
         .fallback(api::missing)
         .with_state(state)

@@ -254,6 +254,40 @@ pub trait DedupRepo: Send + Sync {
         seen_unix: i64,
     ) -> BoxFuture<'a, Result<DedupStatus, SolenError>>;
 
+    /// Atomic alias set operation. Legacy repositories fail closed for non-singletons.
+    fn record_if_all_new<'a>(
+        &'a self,
+        channel: ChannelKind,
+        keys: &'a [String],
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+        if let [key] = keys {
+            return self.record_if_new(channel, key, seen_unix);
+        }
+        Box::pin(async {
+            Err(SolenError::Internal {
+                component: "dedup",
+                detail: "atomic key set unsupported".to_owned(),
+            })
+        })
+    }
+    /// Atomic alias set operation. Legacy repositories fail closed for non-singletons.
+    fn release_keys_if_seen<'a>(
+        &'a self,
+        channel: ChannelKind,
+        keys: &'a [String],
+        seen_unix: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        if let [key] = keys {
+            return self.release_if_seen(channel, key, seen_unix);
+        }
+        Box::pin(async {
+            Err(SolenError::Internal {
+                component: "dedup",
+                detail: "atomic key set unsupported".to_owned(),
+            })
+        })
+    }
     /// Removes entries older than `cutoff_unix` and returns the deleted row count.
     fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>>;
 
@@ -853,8 +887,57 @@ pub struct InboundMessage {
     pub model_alias: Option<String>,
 }
 
+/// Explicit vision capability enum avoiding boolean parameters (`max-fn-params-bools = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionCapability {
+    /// At least one enabled candidate for the target model alias supports vision.
+    Supported,
+    /// No enabled candidate for the target model alias supports vision; skip all image downloads.
+    Unsupported,
+}
+
+/// Actor-scoped bounded enrichment request invoked after RBAC, dedup, pacing, and model route resolution.
+#[derive(Debug, Clone)]
+pub struct EnrichmentRequest {
+    /// Owned deferred enrichment descriptor created during lightweight webhook parsing.
+    pub spec: DeferredEnrichment,
+    /// Whether the selected model route can consume inline bounded images.
+    pub vision: VisionCapability,
+    /// Remaining per-turn total media byte budget (shared across debounced merged messages).
+    pub max_total_media_bytes: usize,
+}
+
+/// Output produced by [`InboundEnrichmentPort::enrich`] to splice into the Actor's turn blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrichmentOutcome {
+    /// Optional verified same-conversation quote block.
+    pub quote: Option<ContentBlock>,
+    /// Resolved inline bounded images or safe text placeholders (`[image omitted: ...]`).
+    pub image_blocks: Vec<ContentBlock>,
+    /// Total image payload bytes held by `image_blocks` (tracked against global media budget).
+    pub media_bytes_held: usize,
+}
+
+/// Layer 0 port implemented by Layer 1 `solen_channels` adapters and called by Layer 2 `solen_engine`
+/// inside the owning Conversation Actor (preserving per-conversation FIFO order).
+pub trait InboundEnrichmentPort: Send + Sync {
+    /// Channel kind served by this enricher.
+    fn channel_kind(&self) -> ChannelKind;
+    /// Resolves quote context and (when `vision == Supported`) bounded images under cancellation.
+    fn enrich<'a>(
+        &'a self,
+        request: EnrichmentRequest,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>>;
+}
+
 /// Layer 1 LLM routing and streaming execution port.
 pub trait LlmProviderPort: Send + Sync {
+    /// Whether the effective route can accept validated inline images.
+    fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+        VisionCapability::Unsupported
+    }
+
     /// Stable router or provider identifier.
     fn provider_id(&self) -> &str;
     /// Executes a completion request with failover and circuit breaking.
@@ -906,10 +989,67 @@ pub struct OutboundMessage {
     pub blocks: Vec<ContentBlock>,
 }
 
+/// Delivery certainty reported by a channel adapter so `solen_engine` never records undelivered
+/// text as sent or blindly resends partially delivered batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    /// All outbound chunks were confirmed accepted by the platform.
+    Delivered,
+    /// One or more leading chunks were accepted, and a subsequent chunk failed permanently/transiently.
+    PartialDelivered,
+    /// Network timeout or ambiguous response occurred after HTTP request dispatch; delivery unknown.
+    Uncertain,
+}
+
+/// Structured delivery receipt returned by [`ChannelOutboundPort::send_with_receipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundDeliveryReceipt {
+    /// Delivery certainty status.
+    pub status: DeliveryStatus,
+    /// Primary or last platform-assigned message ID (if returned by platform).
+    pub primary_message_id: Option<String>,
+    /// All platform-assigned message IDs across chunks (in send order).
+    pub message_ids: Vec<String>,
+    /// Exact text actually accepted by the platform (reflecting link stripping, truncation, or partial send).
+    pub delivered_text: String,
+}
+
 /// Channel outbound delivery port implemented by `solen_channels`.
 pub trait ChannelOutboundPort: Send + Sync {
     /// Channel kind served by this outbound adapter.
     fn channel_kind(&self) -> ChannelKind;
+    /// Legacy single-send adapters confirm the original text as one delivery.
+    fn send_with_receipt<'a>(
+        &'a self,
+        message: &'a OutboundMessage,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<OutboundDeliveryReceipt, SolenError>> {
+        Box::pin(async move {
+            if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+                return Err(SolenError::Cancelled {
+                    component: "channels",
+                });
+            }
+            let primary_message_id = self.send(message).await?;
+            let delivered_text = message
+                .blocks
+                .iter()
+                .filter_map(|block| {
+                    if let ContentBlock::Text { text } = block {
+                        Some(text.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<String>();
+            Ok(OutboundDeliveryReceipt {
+                status: DeliveryStatus::Delivered,
+                message_ids: primary_message_id.iter().cloned().collect(),
+                primary_message_id,
+                delivered_text,
+            })
+        })
+    }
     /// Sends an outbound message and returns an optional platform message identifier.
     fn send<'a>(
         &'a self,
@@ -920,8 +1060,83 @@ pub trait ChannelOutboundPort: Send + Sync {
 /// Maximum number of pending message handlers per socket; control traffic bypasses this limit.
 pub const MAX_WS_INBOUND_TASKS: usize = 16;
 
+/// Explicit observable admission decision returned to Webhook channel adapters so HTTP ACK
+/// reflects actual durable-dedup + non-evicting mailbox reservation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundAdmissionOutcome {
+    /// Event passed auth, rate limit, persistent dedup, and non-evicting mailbox admission.
+    Accepted,
+    /// Event (or one of its atomic alias keys) was already admitted earlier.
+    Duplicate,
+    /// Event was permanently rejected by policy (unauthorized scope, blocked principal, domain mismatch).
+    Ignored {
+        /// Stable machine-readable denial reason (never contains PII).
+        reason: &'static str,
+    },
+    /// Temporary backpressure (mailbox full, rate limited, or global pending budget saturated); caller must ask platform to retry.
+    Busy {
+        /// Stable machine-readable busy reason.
+        reason: &'static str,
+    },
+    /// Engine is shutting down and no longer accepting new turns.
+    Closing,
+}
+
+/// Synchronous post-dedup, pre-actor-wakeup hook executed inside `admit_webhook` strictly once
+/// when an event is freshly admitted and committed into its reserved mailbox slot.
+///
+/// Guarantees happens-before visibility (for example QQ `PassiveSeqTracker` slot activation)
+/// before the Conversation Actor can dequeue the turn and invoke outbound `send`.
+pub trait AdmissionCommitHook: Send + Sync {
+    /// Invoked synchronously right after persistent dedup commits and before the Actor is woken.
+    fn on_admitted(&self);
+}
+
+/// Owned, channel-scoped deferred enrichment descriptor carried alongside an [`InboundMessage`]
+/// so webhook handlers never hold borrowed request slices or pre-fetched multi-MiB image buffers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredEnrichment {
+    /// Originating channel kind.
+    pub channel: ChannelKind,
+    /// Canonical conversation key (used for strict same-conversation verification on quotes).
+    pub conversation_key: ConversationKey,
+    /// Platform message ID associated with this trigger.
+    pub platform_msg_id: String,
+    /// Optional platform quote/parent message ID to resolve inside the Actor.
+    pub quote_message_id: Option<String>,
+    /// Bounded list of owned image locator descriptors (Feishu `image_key` or QQ validated URL).
+    pub image_locators: Vec<String>,
+}
+
+/// Admission envelope submitted by Webhook adapters into Layer 2 `solen_engine`.
+pub struct WebhookAdmissionRequest {
+    /// Normalized lightweight inbound message (zero pre-fetched image bytes).
+    pub message: InboundMessage,
+    /// Additional persistent idempotency alias keys checked and inserted atomically with `message.event_id`
+    /// (for example Feishu `["message:<mid>", "event:<eid>"]` or QQ `["msg:<d.id>", "event:<outer_id>"]`).
+    pub dedup_keys: Vec<String>,
+    /// Optional deferred enrichment work executed inside the Conversation Actor after auth/dedup/vision check.
+    pub enrichment: Option<DeferredEnrichment>,
+    /// Optional synchronous hook fired once on fresh commit before waking the Actor.
+    pub on_admitted: Option<Arc<dyn AdmissionCommitHook>>,
+}
+
 /// Inbound message dispatch port decoupling Layer 1 channel adapters from Layer 2 `solen_engine`.
 pub trait InboundDispatchPort: Send + Sync {
+    /// Compatibility bridge for simple sinks. Production sinks must forward the admission decision.
+    fn admit_webhook(
+        &self,
+        request: WebhookAdmissionRequest,
+    ) -> BoxFuture<'_, Result<InboundAdmissionOutcome, SolenError>> {
+        Box::pin(async move {
+            self.dispatch(request.message).await?;
+            if let Some(hook) = request.on_admitted {
+                hook.on_admitted();
+            }
+            Ok(InboundAdmissionOutcome::Accepted)
+        })
+    }
+
     /// Submits a normalized [`InboundMessage`] into the Bot dialogue pipeline.
     fn dispatch(&self, message: InboundMessage) -> BoxFuture<'_, Result<(), SolenError>>;
 }
@@ -1026,17 +1241,102 @@ pub trait BotControlPort: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SolenError>>;
 }
 
+/// Canonical HTTP status codes returned by a Layer 1 [`WebhookIngressPort`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookHttpStatus {
+    /// Request verified and accepted or intentionally acknowledged (`200 OK`).
+    Ok,
+    /// Malformed JSON, duplicate security fields, or unsupported protocol opcode (`400 Bad Request`).
+    BadRequest,
+    /// Signature, timestamp replay window, or verification credential failed (`401 Unauthorized`).
+    Unauthorized,
+    /// Channel misconfigured or operation explicitly forbidden (`403 Forbidden`).
+    Forbidden,
+    /// Rate limit exceeded on an unauthenticated/challenge path (`429 Too Many Requests`).
+    TooManyRequests,
+    /// Temporary downstream backpressure, secret/storage outage, or shutting down (`503 Service Unavailable`).
+    ServiceUnavailable,
+}
+
+/// Platform-agnostic webhook HTTP request headers and raw body bytes forwarded from `solen_control`.
+///
+/// Implements redacted `Debug` (prints only header presence and body length, never raw bytes or values).
+#[derive(Clone, Copy)]
+pub struct WebhookRequest<'a> {
+    /// Single-value primary signature header mapped by channel declaration.
+    pub signature: Option<&'a str>,
+    /// Single-value timestamp header mapped by channel declaration.
+    pub timestamp: Option<&'a str>,
+    /// Single-value optional nonce header (Feishu `X-Lark-Request-Nonce`).
+    pub nonce: Option<&'a str>,
+    /// Single-value optional auxiliary header (Feishu `X-Lark-Verification-Token` or QQ `X-Bot-Appid`).
+    pub auxiliary: Option<&'a str>,
+    /// Exact raw HTTP request body bytes (never re-serialized before cryptographic verification).
+    pub body: &'a [u8],
+}
+
+/// Header names declared by a Layer 1 channel adapter so Layer 2 `solen_control` extracts
+/// single-valued headers without hardcoding platform parsing logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebhookHeaderSpec {
+    /// Primary cryptographic signature header name (lowercase ASCII).
+    pub signature: &'static str,
+    /// Signature timestamp header name (lowercase ASCII).
+    pub timestamp: &'static str,
+    /// Optional nonce header name (lowercase ASCII).
+    pub nonce: Option<&'static str>,
+    /// Optional auxiliary header name (lowercase ASCII).
+    pub auxiliary: Option<&'static str>,
+}
+
+/// Structured webhook HTTP response returned to the platform callback sender.
+///
+/// Implements redacted `Debug` (prints only HTTP status and body byte length, never challenge/tokens).
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebhookResponse {
+    /// HTTP status code mapped by `solen_control`.
+    pub status: WebhookHttpStatus,
+    /// JSON response body string.
+    pub body: String,
+}
+
 /// Signed webhook ingress port decoupling HTTP handlers (`solen_control`) from channel adapters.
-pub trait WebhookIngressPort: Send + Sync {
-    /// Channel kind handled by this webhook receiver.
+pub trait WebhookIngressPort: Send + Sync + 'static {
+    /// Channel kind served by this webhook endpoint.
     fn channel_kind(&self) -> ChannelKind;
-    /// Verifies and accepts a raw webhook payload, returning an HTTP response body string.
+    /// Control-plane mount path (for example `"/channels/feishu/webhook"`).
+    fn mount_path(&self) -> &str;
+    /// Maximum raw HTTP request body bytes accepted before returning `413 Payload Too Large`.
+    fn max_body_bytes(&self) -> usize;
+    /// End-to-end request lifecycle deadline in milliseconds (default `2500` ms).
+    fn request_deadline_ms(&self) -> u64;
+    /// Header names extracted as strictly single-valued headers by Layer 2.
+    fn header_spec(&self) -> WebhookHeaderSpec;
+    /// Verifies signature/replay window and handles one raw webhook callback payload.
     fn handle_webhook<'a>(
         &'a self,
-        signature_header: Option<&'a str>,
-        timestamp_header: Option<&'a str>,
-        body: &'a [u8],
-    ) -> BoxFuture<'a, Result<String, SolenError>>;
+        request: WebhookRequest<'a>,
+    ) -> BoxFuture<'a, Result<WebhookResponse, SolenError>>;
+}
+
+impl std::fmt::Debug for WebhookRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookRequest")
+            .field("signature", &self.signature.is_some())
+            .field("timestamp", &self.timestamp.is_some())
+            .field("nonce", &self.nonce.is_some())
+            .field("auxiliary", &self.auxiliary.is_some())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for WebhookResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Schedule kind for optional `reminders` jobs (`scheduled_jobs` table).

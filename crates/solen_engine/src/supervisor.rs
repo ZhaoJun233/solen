@@ -26,6 +26,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+mod webhook;
 use crate::HARD_MAX_TOOL_ROUNDS;
 use crate::context::{
     SummaryCompactionRequest, assemble_context, extract_query_text, maybe_compact_summary,
@@ -35,6 +36,8 @@ use crate::pacing::{
     ConversationMute, DeterministicInterjectionDecider, InterjectionDecider, MentionKind,
     PacingDecision, PacingInput, ReplyPacingDefaults, ReplyPacingState,
 };
+use solen_core::ports::{DeliveryStatus, OutboundDeliveryReceipt};
+use webhook::{EnrichmentRegistry, WebhookWork};
 
 /// Snapshot of deterministic mailbox backpressure counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub struct EnginePorts {
 }
 
 struct TurnWork {
+    webhook: Option<WebhookWork>,
     inbound: InboundMessage,
     seen_unix: i64,
     role: PrincipalRole,
@@ -122,6 +126,15 @@ struct TurnWork {
 }
 
 impl TurnWork {
+    async fn release(&self, guard: &IngressGuard) -> Result<(), SolenError> {
+        if let Some(webhook) = &self.webhook {
+            guard
+                .release_aliases(self.inbound.channel, &webhook.keys, self.seen_unix)
+                .await
+        } else {
+            guard.release_event(&self.inbound, self.seen_unix).await
+        }
+    }
     const fn is_high_priority(&self) -> bool {
         self.inbound.mentions_bot || matches!(self.inbound.visibility, ChatVisibility::Direct)
     }
@@ -129,6 +142,7 @@ impl TurnWork {
 
 struct MailboxInner {
     queue: VecDeque<TurnWork>,
+    reserved: usize,
     closed: bool,
     inflight: bool,
 }
@@ -146,6 +160,7 @@ impl BoundedMailbox {
             capacity: capacity.max(1),
             inner: Mutex::new(MailboxInner {
                 queue: VecDeque::new(),
+                reserved: 0,
                 closed: false,
                 inflight: false,
             }),
@@ -161,9 +176,12 @@ impl BoundedMailbox {
         if guard.closed {
             return Err(Box::new(work));
         }
-        if guard.queue.len() >= self.capacity {
+        if guard.queue.len().saturating_add(guard.reserved) >= self.capacity {
             if work.is_high_priority() {
-                if let Some(pos) = guard.queue.iter().position(|item| !item.is_high_priority())
+                if let Some(pos) = guard
+                    .queue
+                    .iter()
+                    .position(|item| item.webhook.is_none() && !item.is_high_priority())
                     && let Some(evicted) = guard.queue.remove(pos)
                 {
                     self.counters.evicted_low.fetch_add(1, Ordering::AcqRel);
@@ -227,7 +245,7 @@ impl BoundedMailbox {
     fn is_idle(&self) -> bool {
         self.inner
             .lock()
-            .is_ok_and(|g| !g.inflight && g.queue.is_empty())
+            .is_ok_and(|g| !g.inflight && g.queue.is_empty() && g.reserved == 0)
     }
 
     fn close(&self) {
@@ -245,8 +263,8 @@ struct ActorSlot {
     handle: JoinHandle<()>,
 }
 
-struct EngineCancelAdapter {
-    token: CancellationToken,
+pub(crate) struct EngineCancelAdapter {
+    pub(crate) token: CancellationToken,
 }
 
 impl CancelTokenPort for EngineCancelAdapter {
@@ -264,6 +282,7 @@ impl CancelTokenPort for EngineCancelAdapter {
 type SummaryFlights = Arc<Mutex<BTreeMap<ConversationKey, CancellationToken>>>;
 
 struct ActorSharedContext {
+    enrichment: EnrichmentRegistry,
     ingress: Arc<IngressGuard>,
     cooldowns: Mutex<BTreeMap<ConversationKey, i64>>,
     summary_gate: Arc<tokio::sync::Mutex<()>>,
@@ -287,7 +306,7 @@ pub struct ConversationSupervisor {
     actors: Mutex<BTreeMap<ConversationKey, ActorSlot>>,
     counters: Arc<BackpressureCounters>,
     accepting: AtomicBool,
-    admissions: tokio::sync::RwLock<()>,
+    admissions: Arc<tokio::sync::RwLock<()>>,
     reaper_cancel: CancellationToken,
     reaper_task: Mutex<Option<JoinHandle<()>>>,
     dedup_prune_cancel: CancellationToken,
@@ -327,6 +346,7 @@ impl ConversationSupervisor {
         let reaper_cancel = root_cancel.child_token();
         let dedup_prune_cancel = root_cancel.child_token();
         let shared = Arc::new(ActorSharedContext {
+            enrichment: EnrichmentRegistry::default(),
             settings,
             pacing,
             interjection_decider,
@@ -347,7 +367,7 @@ impl ConversationSupervisor {
             actors: Mutex::new(BTreeMap::new()),
             counters: Arc::new(BackpressureCounters::default()),
             accepting: AtomicBool::new(true),
-            admissions: tokio::sync::RwLock::new(()),
+            admissions: Arc::default(),
             reaper_cancel,
             reaper_task: Mutex::new(None),
             dedup_prune_cancel,
@@ -503,6 +523,7 @@ impl ConversationSupervisor {
             None => self.shared.root_cancel.child_token(),
         };
         let work = TurnWork {
+            webhook: None,
             inbound: inbound.clone(),
             role,
             direct_allowlisted,
@@ -677,6 +698,12 @@ impl ConversationSupervisor {
             work
         };
 
+        let slot = self.new_actor(now_unix);
+        let result = slot.mailbox.enqueue(work);
+        guard.insert(key.clone(), slot);
+        result
+    }
+    fn new_actor(&self, now_unix: i64) -> ActorSlot {
         let mailbox = Arc::new(BoundedMailbox::new(
             self.shared.settings.mailbox_capacity,
             Arc::clone(&self.counters),
@@ -689,17 +716,12 @@ impl ConversationSupervisor {
             cancel.clone(),
             Arc::clone(&self.shared),
         );
-        let result = mailbox.enqueue(work);
-        guard.insert(
-            key.clone(),
-            ActorSlot {
-                mailbox,
-                last_active_unix,
-                cancel,
-                handle,
-            },
-        );
-        result
+        ActorSlot {
+            mailbox,
+            last_active_unix,
+            cancel,
+            handle,
+        }
     }
 }
 
@@ -831,11 +853,7 @@ async fn filter_platform_replays(
                 continue;
             }
             Ok(true) => Ok(TurnOutcome::Duplicate),
-            Err(err) => shared
-                .ingress
-                .release_event(&item.inbound, item.seen_unix)
-                .await
-                .and(Err(err)),
+            Err(err) => item.release(&shared.ingress).await.and(Err(err)),
         };
         item.turn_cancel.cancel();
         drop(item.reply_tx.send(outcome));
@@ -859,9 +877,7 @@ async fn finish_batch(
     for item in batch {
         item.turn_cancel.cancel();
         let result = if cancelled {
-            shared
-                .ingress
-                .release_event(&item.inbound, item.seen_unix)
+            item.release(&shared.ingress)
                 .await
                 .and_then(|()| outcome.clone())
         } else {
@@ -1062,21 +1078,23 @@ fn visible_tools_for_turn(
     (version, specs)
 }
 
+// Attribute authorization, enrichment and the outbound reply to the same explicit trigger.
+fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {
+    batch
+        .iter()
+        .rev()
+        .find(|w| w.inbound.mentions_bot)
+        .or_else(|| batch.last())
+}
 async fn execute_batch_turn(
     shared: &ActorSharedContext,
     pacing_state: &mut ReplyPacingState,
     batch: &[TurnWork],
 ) -> Result<TurnOutcome, SolenError> {
-    // Attribute both read and write tools to the same explicit trigger as the outbound reply.
-    let Some(head) = batch
-        .iter()
-        .rev()
-        .find(|w| w.inbound.mentions_bot)
-        .or_else(|| batch.last())
-    else {
+    let Some(head) = trigger(batch) else {
         return Ok(TurnOutcome::Cancelled);
     };
-    let merged_inbound = build_merged_inbound(batch, head);
+    let mut merged_inbound = build_merged_inbound(batch, head);
     let latest = shared
         .ports
         .conversations
@@ -1137,6 +1155,8 @@ async fn execute_batch_turn(
         }
     };
 
+    let media =
+        webhook::enrich_batch(shared, batch, head, existing_conv, &mut merged_inbound).await?;
     let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, head, &merged_inbound);
     let assembled = assemble_context(
         &shared.settings,
@@ -1160,8 +1180,12 @@ async fn execute_batch_turn(
     )
     .await;
     drop(permit);
-
+    merged_inbound
+        .blocks
+        .retain(|b| !matches!(b, ContentBlock::Image { .. }));
+    drop(media);
     finalize_turn(
+        &head.turn_cancel,
         shared,
         &merged_inbound,
         batch,
@@ -1172,6 +1196,7 @@ async fn execute_batch_turn(
 }
 
 async fn finalize_turn(
+    cancel: &CancellationToken,
     shared: &ActorSharedContext,
     inbound: &InboundMessage,
     batch: &[TurnWork],
@@ -1187,8 +1212,9 @@ async fn finalize_turn(
     }
     match llm_result {
         Ok(response) => {
-            let reply_text = response.text;
-            let outbound_id = deliver_outbound(shared, inbound, &reply_text).await?;
+            let receipt = deliver_outbound(shared, inbound, &response.text, cancel).await?;
+            let reply_text = receipt.delivered_text;
+            let outbound_id = receipt.primary_message_id;
             persist_completed_turn(shared, inbound, batch, &reply_text, outbound_id.clone())
                 .await?;
             maybe_spawn_summary_compaction(
@@ -1213,7 +1239,7 @@ async fn finalize_turn(
                 "dialogue turn failed; returning redacted safe fallback message"
             );
             let safe_message = format!("{} [trace: {trace_id}]", err.safe_user_message());
-            drop(deliver_outbound(shared, inbound, &safe_message).await);
+            drop(deliver_outbound(shared, inbound, &safe_message, cancel).await);
             Ok(TurnOutcome::RepliedSafeError {
                 safe_message,
                 trace_id,
@@ -1557,7 +1583,8 @@ async fn deliver_outbound(
     shared: &ActorSharedContext,
     inbound: &InboundMessage,
     reply_text: &str,
-) -> Result<Option<String>, SolenError> {
+    cancel: &CancellationToken,
+) -> Result<OutboundDeliveryReceipt, SolenError> {
     let Some(outbound_port) = shared.ports.channels.get(&inbound.channel) else {
         return Err(SolenError::Internal {
             component: "engine",
@@ -1574,7 +1601,16 @@ async fn deliver_outbound(
             text: reply_text.to_owned(),
         }],
     };
-    outbound_port.send(&outbound).await
+    let adapter = EngineCancelAdapter {
+        token: cancel.clone(),
+    };
+    let receipt = outbound_port
+        .send_with_receipt(&outbound, Some(&adapter))
+        .await?;
+    if receipt.status != DeliveryStatus::Delivered {
+        aster_forge_logging::warn!(status=?receipt.status,"outbound delivery incomplete; retaining confirmed prefix only");
+    }
+    Ok(receipt)
 }
 
 async fn persist_completed_turn(
@@ -1612,6 +1648,9 @@ async fn persist_completed_turn(
         let _user_row_id = shared.ports.conversations.append_message(&user_msg).await?;
     }
 
+    if reply_text.is_empty() {
+        return Ok(());
+    }
     let assistant_msg = StoredMessage {
         id: 0,
         conversation_key: inbound.conversation_key.clone(),

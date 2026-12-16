@@ -119,6 +119,21 @@ pub enum ServerError {
 struct EngineSink(std::sync::Weak<EngineRuntime>);
 
 impl InboundDispatchPort for EngineSink {
+    fn admit_webhook(
+        &self,
+        request: solen_core::ports::WebhookAdmissionRequest,
+    ) -> solen_core::ports::BoxFuture<
+        '_,
+        Result<solen_core::ports::InboundAdmissionOutcome, solen_core::error::SolenError>,
+    > {
+        Box::pin(async move {
+            let Some(engine) = self.0.upgrade() else {
+                return Ok(solen_core::ports::InboundAdmissionOutcome::Closing);
+            };
+            engine.admit_webhook(request).await
+        })
+    }
+
     fn dispatch(
         &self,
         message: solen_core::ports::InboundMessage,
@@ -223,7 +238,7 @@ impl PreparedServer {
         let control_state = self.control_state;
         let run_result = self.runtime.run().await;
         control_state.mark_ready(ReadinessState::NotReady);
-        control_state.drain_reverse_ws().await;
+        control_state.drain_channel_ingress().await;
         self.reload.drain().await;
 
         // Shutdown order:
@@ -424,17 +439,10 @@ pub async fn prepare_server_with_config_path(
         }
     };
 
-    let onebot_forward_task =
-        spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref(), &shutdown_token);
+    let onebot_forward_task = spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref());
 
     #[cfg(feature = "reminders")]
-    let reminders = spawn_optional_reminders(
-        config,
-        &storage_arc,
-        outbound_map,
-        time_source,
-        &shutdown_token,
-    );
+    let reminders = spawn_optional_reminders(config, &storage_arc, outbound_map, time_source);
 
     Ok(PreparedServer {
         local_addr,
@@ -498,13 +506,12 @@ fn build_readiness_probes(
 fn spawn_onebot_forward_if_enabled(
     config: &SolenConfig,
     onebot_channel: Option<&Arc<OneBotV11Channel>>,
-    shutdown_token: &CancellationToken,
 ) -> Option<(CancellationToken, JoinHandle<()>)> {
     if config.channels.onebot_v11.mode != OneBotConnectionMode::ForwardWs {
         return None;
     }
     let onebot = onebot_channel?;
-    let ob_cancel = shutdown_token.child_token();
+    let ob_cancel = CancellationToken::new();
     let ob_handle = Arc::clone(onebot).spawn_forward_ws(ob_cancel.clone());
     Some((ob_cancel, ob_handle))
 }
@@ -646,7 +653,6 @@ fn spawn_optional_reminders(
     storage: &Arc<SolenStorage>,
     outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
     time_source: Arc<dyn TimeSource>,
-    shutdown_token: &CancellationToken,
 ) -> SpawnedReminders {
     if !config.tools.reminders.enabled {
         return SpawnedReminders {
@@ -661,7 +667,7 @@ fn spawn_optional_reminders(
         time_source,
         Duration::from_secs(config.tools.reminders.poll_interval_secs.max(1)),
     ));
-    let rem_cancel = shutdown_token.child_token();
+    let rem_cancel = CancellationToken::new();
     let rem_handle = Arc::clone(&dispatcher).spawn(rem_cancel.clone());
     SpawnedReminders {
         dispatcher: Some(dispatcher),
@@ -707,7 +713,7 @@ fn build_http_runtime(
                     )
                     .with_graceful_shutdown(async move {
                         stop.cancelled().await;
-                        ready_flag.mark_ready(ReadinessState::NotReady);
+                        ready_flag.stop_channel_ingress();
                     })
                     .await
                 });

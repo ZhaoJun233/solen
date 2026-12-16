@@ -186,24 +186,7 @@ impl IngressGuard {
         now_unix: i64,
         ttl: i64,
     ) -> Result<IngressDecision, SolenError> {
-        // 1. Strict `official:` <-> channel trust-domain isolation (Fail-Closed).
-        if !msg
-            .conversation_key
-            .matches_channel_trust_domain(msg.channel)
-        {
-            return Err(SolenError::PolicyDenied {
-                component: "engine",
-                reason: "trust_domain_mismatch",
-            });
-        }
-
-        // 2. Three-tier RBAC with strict `official:` isolation before mutating rate/dedup state.
-        let rule = self
-            .access_repo
-            .resolve_access(&msg.conversation_key, &msg.sender_id)
-            .await?;
-        let admitted = resolve_effective_access(&msg.conversation_key, msg.channel, rule)?;
-
+        let admitted = self.authorize(msg).await?;
         // 3. Fast read-only in-memory dedup check (never pollutes cache on downstream failure).
         if self.memory_dedup_contains(msg.channel, &msg.event_id, now_unix, ttl) {
             return Ok(IngressDecision::Duplicate);
@@ -232,7 +215,29 @@ impl IngressGuard {
         Ok(admitted)
     }
 
-    fn memory_dedup_contains(
+    pub(crate) async fn authorize(
+        &self,
+        msg: &InboundMessage,
+    ) -> Result<IngressDecision, SolenError> {
+        // 1. Strict `official:` <-> channel trust-domain isolation (Fail-Closed).
+        if !msg
+            .conversation_key
+            .matches_channel_trust_domain(msg.channel)
+        {
+            return Err(SolenError::PolicyDenied {
+                component: "engine",
+                reason: "trust_domain_mismatch",
+            });
+        }
+
+        // 2. Three-tier RBAC with strict `official:` isolation before mutating rate/dedup state.
+        let rule = self
+            .access_repo
+            .resolve_access(&msg.conversation_key, &msg.sender_id)
+            .await?;
+        resolve_effective_access(&msg.conversation_key, msg.channel, rule)
+    }
+    pub(crate) fn memory_dedup_contains(
         &self,
         channel: ChannelKind,
         event_id: &str,
@@ -244,6 +249,22 @@ impl IngressGuard {
             .is_ok_and(|mut cache| cache.contains(channel, event_id, now_unix, ttl))
     }
 
+    pub(crate) async fn release_aliases(
+        &self,
+        channel: ChannelKind,
+        keys: &[String],
+        seen: i64,
+    ) -> Result<(), SolenError> {
+        self.dedup_repo
+            .release_keys_if_seen(channel, keys, seen)
+            .await?;
+        if let Ok(mut cache) = self.memory_dedup.lock() {
+            for key in keys {
+                cache.remove(channel, key, seen);
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn release_event(
         &self,
         msg: &InboundMessage,
@@ -258,13 +279,18 @@ impl IngressGuard {
         Ok(())
     }
 
-    fn remember_memory_dedup(&self, channel: ChannelKind, event_id: &str, now_unix: i64) {
+    pub(crate) fn remember_memory_dedup(
+        &self,
+        channel: ChannelKind,
+        event_id: &str,
+        now_unix: i64,
+    ) {
         if let Ok(mut cache) = self.memory_dedup.lock() {
             cache.insert(channel, event_id, now_unix);
         }
     }
 
-    fn consume_rate_limit_token(
+    pub(crate) fn consume_rate_limit_token(
         &self,
         key: &ConversationKey,
         sender_id: &str,

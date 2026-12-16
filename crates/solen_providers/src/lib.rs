@@ -352,33 +352,34 @@ impl ProviderRouter {
     }
 
     fn resolve_candidates(&self, request: &LlmRequest) -> Vec<(ProviderEndpointConfig, String)> {
-        let chain = self
-            .routes
-            .get(&request.model_alias)
-            .or_else(|| self.routes.get("default"));
-
-        if let Some(entries) = chain {
-            let mut out = Vec::new();
-            for candidate in entries {
-                if let Some(ep) = self.endpoints.get(&candidate.provider_id) {
-                    let model = candidate
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| ep.default_model.clone());
-                    out.push((ep.clone(), model));
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+        let mut candidates = self.route_candidates(&request.model_alias);
+        if request_contains_images(request) {
+            candidates.retain(|(ep, _)| ep.supports_vision);
         }
-
-        let needs_vision = request_contains_images(request);
-        let mut sorted: Vec<&ProviderEndpointConfig> = self.endpoints.values().collect();
-        sorted.sort_by_key(|ep| {
-            let vision_penalty = u8::from(needs_vision && !ep.supports_vision);
-            (vision_penalty, ep.priority, ep.id.as_str())
-        });
+        candidates
+    }
+    fn route_candidates(&self, alias: &str) -> Vec<(ProviderEndpointConfig, String)> {
+        if let Some(entries) = self
+            .routes
+            .get(alias)
+            .or_else(|| self.routes.get("default"))
+        {
+            return entries
+                .iter()
+                .filter_map(|candidate| {
+                    let ep = self.endpoints.get(&candidate.provider_id)?;
+                    Some((
+                        ep.clone(),
+                        candidate
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| ep.default_model.clone()),
+                    ))
+                })
+                .collect();
+        }
+        let mut sorted: Vec<_> = self.endpoints.values().collect();
+        sorted.sort_by_key(|ep| (ep.priority, ep.id.as_str()));
         sorted
             .into_iter()
             .map(|ep| (ep.clone(), ep.default_model.clone()))
@@ -536,6 +537,19 @@ impl ProviderRouter {
 }
 
 impl LlmProviderPort for ProviderRouter {
+    fn supports_vision_for_alias(&self, alias: &str) -> solen_core::ports::VisionCapability {
+        use solen_core::ports::VisionCapability;
+        if self
+            .route_candidates(alias)
+            .iter()
+            .any(|(ep, _)| ep.supports_vision)
+        {
+            VisionCapability::Supported
+        } else {
+            VisionCapability::Unsupported
+        }
+    }
+
     fn provider_id(&self) -> &'static str {
         "provider_router"
     }
@@ -555,6 +569,12 @@ impl LlmProviderPort for ProviderRouter {
     ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
         Box::pin(async move {
             let candidates = self.resolve_candidates(request);
+            if candidates.is_empty() && request_contains_images(request) {
+                return Err(SolenError::PolicyDenied {
+                    component: "providers",
+                    reason: "vision_provider_unavailable",
+                });
+            }
             if candidates.is_empty() {
                 return Err(SolenError::Permanent {
                     component: "providers",
@@ -1396,7 +1416,7 @@ mod tests {
             default_model: "gpt-4o".to_owned(),
             api_key_ref: None,
             priority: 10,
-            supports_vision: false,
+            supports_vision: true,
             breaker_failure_threshold: 2,
             breaker_cooldown_secs: 30,
             timeout_ms: 15_000,
@@ -1439,7 +1459,7 @@ mod tests {
             default_model: "gpt-4o".to_owned(),
             api_key_ref: None,
             priority: 10,
-            supports_vision: false,
+            supports_vision: true,
             breaker_failure_threshold: 2,
             breaker_cooldown_secs: 30,
             timeout_ms: 5_000,
@@ -1455,5 +1475,72 @@ mod tests {
         assert!(err.to_string().contains("SSE framing limit exceeded"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn vision_routes_exclude_text_only_and_never_encode_remote_references() {
+        use solen_core::ports::VisionCapability;
+        let mut router = ProviderRouter::new();
+        let mut ep = endpoint_cfg(
+            "text",
+            ProviderProtocol::Anthropic,
+            "https://example.com".into(),
+            "test",
+            1,
+            2,
+        );
+        ep.supports_vision = false;
+        router.register_endpoint(ep);
+        router.register_endpoint(endpoint_cfg(
+            "vision",
+            ProviderProtocol::Gemini,
+            "https://example.com".into(),
+            "test",
+            2,
+            2,
+        ));
+        router.set_model_route("default", alias_pair("text", "vision"));
+        router.set_model_route("text", alias_single("text"));
+        assert_eq!(
+            router.supports_vision_for_alias("other"),
+            VisionCapability::Supported
+        );
+        assert_eq!(
+            router.supports_vision_for_alias("text"),
+            VisionCapability::Unsupported
+        );
+        assert_eq!(
+            router
+                .resolve_candidates(&multimodal_request("default"))
+                .len(),
+            1
+        );
+        assert!(matches!(
+            router.complete(&multimodal_request("text")).await,
+            Err(solen_core::error::SolenError::PolicyDenied {
+                reason: "vision_provider_unavailable",
+                ..
+            })
+        ));
+        let mut req = multimodal_request("default");
+        req.messages
+            .last_mut()
+            .expect("user")
+            .blocks
+            .push(ContentBlock::ImageRef {
+                url: "https://example.com/private-ref".into(),
+                mime_type: None,
+            });
+        for kind in [
+            ProviderProtocol::OpenAiCompatible,
+            ProviderProtocol::Anthropic,
+            ProviderProtocol::Gemini,
+        ] {
+            let encoded = super::wire::encode_request(kind, "https://example.com", "test", &req)
+                .expect("encode");
+            let body = encoded.body.to_string();
+            assert!(body.contains("[image reference omitted]"));
+            assert!(!body.contains("private-ref"));
+        }
     }
 }

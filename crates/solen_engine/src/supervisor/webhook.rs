@@ -1,0 +1,368 @@
+//! Webhook admission owns a non-evicting slot until the durable decision is resolved.
+use super::{
+    ActorSharedContext, BoundedMailbox, ConversationSupervisor, EngineCancelAdapter,
+    IngressDecision, TurnWork, read_now_unix,
+};
+use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::content::ContentBlock;
+use solen_core::error::SolenError;
+use solen_core::ports::{
+    ConversationRecord, DedupStatus, DeferredEnrichment, EnrichmentRequest,
+    InboundAdmissionOutcome as Outcome, InboundEnrichmentPort, InboundMessage, VisionCapability,
+    WebhookAdmissionRequest,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+const TURN_BYTES: u32 = 8_388_608;
+type Enricher = (Arc<dyn InboundEnrichmentPort>, Duration);
+pub(super) struct EnrichmentRegistry {
+    ports: Mutex<BTreeMap<ChannelKind, Enricher>>,
+    pending: Arc<Semaphore>,
+    media: Arc<Semaphore>,
+}
+impl Default for EnrichmentRegistry {
+    fn default() -> Self {
+        Self {
+            ports: Mutex::default(),
+            pending: Arc::new(Semaphore::new(256)),
+            media: Arc::new(Semaphore::new(16_777_216)),
+        }
+    }
+}
+pub(super) struct WebhookWork {
+    pub(super) keys: Vec<String>,
+    spec: Option<DeferredEnrichment>,
+    _pending: Option<OwnedSemaphorePermit>,
+}
+enum ReserveError {
+    Full,
+    Closed,
+}
+struct MailboxReservationGuard {
+    mailbox: Arc<BoundedMailbox>,
+    pending: bool,
+}
+impl Drop for MailboxReservationGuard {
+    fn drop(&mut self) {
+        if self.pending
+            && let Ok(mut inner) = self.mailbox.inner.lock()
+        {
+            inner.reserved = inner.reserved.saturating_sub(1);
+        }
+    }
+}
+impl BoundedMailbox {
+    fn reserve_non_evicting(self: &Arc<Self>) -> Result<MailboxReservationGuard, ReserveError> {
+        let mut inner = self.inner.lock().map_err(|_err| ReserveError::Closed)?;
+        if inner.closed {
+            return Err(ReserveError::Closed);
+        }
+        if inner.queue.len().saturating_add(inner.reserved) >= self.capacity {
+            return Err(ReserveError::Full);
+        }
+        inner.reserved = inner.reserved.saturating_add(1);
+        Ok(MailboxReservationGuard {
+            mailbox: self.clone(),
+            pending: true,
+        })
+    }
+}
+impl MailboxReservationGuard {
+    fn commit_reserved(mut self, work: TurnWork, commit: impl FnOnce()) -> bool {
+        let Ok(mut inner) = self.mailbox.inner.lock() else {
+            return false;
+        };
+        if inner.closed {
+            return false;
+        }
+        commit();
+        inner.reserved = inner.reserved.saturating_sub(1);
+        self.pending = false;
+        inner.queue.push_back(work);
+        drop(inner);
+        self.mailbox.notify.notify_one();
+        true
+    }
+}
+impl ConversationSupervisor {
+    pub(crate) fn register_enricher(
+        &self,
+        port: Arc<dyn InboundEnrichmentPort>,
+        timeout: Duration,
+    ) {
+        if let Ok(mut ports) = self.shared.enrichment.ports.lock() {
+            ports.insert(
+                port.channel_kind(),
+                (
+                    port,
+                    timeout.clamp(Duration::from_millis(200), Duration::from_secs(15)),
+                ),
+            );
+        }
+    }
+    fn reserve_webhook(
+        &self,
+        key: &ConversationKey,
+        now: i64,
+    ) -> Result<MailboxReservationGuard, ReserveError> {
+        let mut actors = self.actors.lock().map_err(|_err| ReserveError::Closed)?;
+        if let Some(slot) = actors.get(key) {
+            match slot.mailbox.reserve_non_evicting() {
+                Err(ReserveError::Closed) => {}
+                result => return result,
+            }
+        }
+        let slot = self.new_actor(now);
+        let reservation = slot.mailbox.reserve_non_evicting()?;
+        actors.insert(key.clone(), slot);
+        Ok(reservation)
+    }
+    /// A successful ACK covers persistent dedup and volatile queue admission, not crash recovery.
+    /// # Errors
+    /// Propagates access and transaction failures to the adapter for retry.
+    pub async fn admit_webhook(
+        self: &Arc<Self>,
+        mut request: WebhookAdmissionRequest,
+    ) -> Result<Outcome, SolenError> {
+        let admission = self.admissions.clone().read_owned().await;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Ok(Outcome::Closing);
+        }
+        let msg = &request.message;
+        let access = match self.guard.authorize(msg).await {
+            Err(SolenError::PolicyDenied { reason, .. }) => return Ok(Outcome::Ignored { reason }),
+            other => other?,
+        };
+        if msg.blocks.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::Image { .. } | ContentBlock::ImageRef { .. }
+            )
+        }) || request.enrichment.as_ref().is_some_and(|e| {
+            e.channel != msg.channel
+                || e.conversation_key != msg.conversation_key
+                || msg.platform_msg_id.as_ref() != Some(&e.platform_msg_id)
+                || e.image_locators.len() > 8
+                || e.image_locators.iter().fold(
+                    e.platform_msg_id
+                        .len()
+                        .saturating_add(e.quote_message_id.as_ref().map_or(0, String::len)),
+                    |n, v| n.saturating_add(v.len()),
+                ) >= 1024
+        }) {
+            return Ok(Outcome::Ignored {
+                reason: "invalid_enrichment",
+            });
+        }
+        let now = read_now_unix(&*self.shared.ports.time_source);
+        request.dedup_keys.push(msg.event_id.clone());
+        request.dedup_keys.sort();
+        request.dedup_keys.dedup();
+        if request.dedup_keys.iter().any(|k| {
+            self.guard.memory_dedup_contains(
+                msg.channel,
+                k,
+                now,
+                self.shared.settings.inbound_dedup_ttl_secs,
+            )
+        }) {
+            return Ok(Outcome::Duplicate);
+        }
+        let reservation = match self.reserve_webhook(&msg.conversation_key, now) {
+            Ok(r) => r,
+            Err(ReserveError::Full) => {
+                return Ok(Outcome::Busy {
+                    reason: "mailbox_full",
+                });
+            }
+            Err(ReserveError::Closed) => return Ok(Outcome::Closing),
+        };
+        let pending = if request.enrichment.is_some() {
+            let Ok(p) = self.shared.enrichment.pending.clone().try_acquire_owned() else {
+                return Ok(Outcome::Busy {
+                    reason: "enrichment_queue_full",
+                });
+            };
+            Some(p)
+        } else {
+            None
+        };
+        if !self
+            .guard
+            .consume_rate_limit_token(&msg.conversation_key, &msg.sender_id, now)
+        {
+            return Ok(Outcome::Busy {
+                reason: "rate_limited",
+            });
+        }
+        // No cancellation point between starting the write and handing ownership to a supervised task.
+        let supervisor = self.clone();
+        let task = tokio::spawn(async move {
+            let _admission = admission;
+            supervisor
+                .commit_webhook(request, access, reservation, pending, now)
+                .await
+        });
+        task.await.map_err(|_err| SolenError::Internal {
+            component: "engine",
+            detail: "webhook commit stopped".into(),
+        })?
+    }
+    async fn commit_webhook(
+        &self,
+        request: WebhookAdmissionRequest,
+        access: IngressDecision,
+        reservation: MailboxReservationGuard,
+        pending: Option<OwnedSemaphorePermit>,
+        now: i64,
+    ) -> Result<Outcome, SolenError> {
+        let IngressDecision::Admitted {
+            role,
+            direct_allowlisted,
+            allowed_tools,
+        } = access
+        else {
+            return Ok(Outcome::Duplicate);
+        };
+        let channel = request.message.channel;
+        let keys = request.dedup_keys;
+        let repo = self.guard.dedup_repo();
+        if repo.record_if_all_new(channel, &keys, now).await? == DedupStatus::Duplicate {
+            return Ok(Outcome::Duplicate);
+        }
+        let work = TurnWork {
+            inbound: request.message,
+            role,
+            direct_allowlisted,
+            allowed_tools,
+            sink: None,
+            seen_unix: now,
+            turn_cancel: self.shared.root_cancel.child_token(),
+            reply_tx: oneshot::channel().0,
+            webhook: Some(WebhookWork {
+                keys: keys.clone(),
+                spec: request.enrichment,
+                _pending: pending,
+            }),
+        };
+        if self.accepting.load(Ordering::Acquire)
+            && reservation.commit_reserved(work, || {
+                for key in &keys {
+                    self.guard.remember_memory_dedup(channel, key, now);
+                }
+                if let Some(hook) = request.on_admitted {
+                    hook.on_admitted();
+                }
+            })
+        {
+            return Ok(Outcome::Accepted);
+        }
+        repo.release_keys_if_seen(channel, &keys, now).await?;
+        Ok(Outcome::Closing)
+    }
+}
+fn omitted(reason: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: format!("[image omitted: {reason}]"),
+    }
+}
+pub(super) async fn enrich_batch(
+    shared: &ActorSharedContext,
+    batch: &[TurnWork],
+    head: &TurnWork,
+    conversation: Option<&ConversationRecord>,
+    merged: &mut InboundMessage,
+) -> Result<Option<OwnedSemaphorePermit>, SolenError> {
+    let specs = batch
+        .iter()
+        .filter_map(|w| w.webhook.as_ref()?.spec.as_ref());
+    if specs.clone().next().is_none() {
+        return Ok(None);
+    }
+    let alias = merged
+        .model_alias
+        .as_deref()
+        .or_else(|| conversation.and_then(|c| c.model_override.as_deref()))
+        .unwrap_or("default");
+    let vision = shared.ports.llm.supports_vision_for_alias(alias);
+    let media = if vision == VisionCapability::Supported
+        && specs.clone().any(|s| !s.image_locators.is_empty())
+    {
+        shared
+            .enrichment
+            .media
+            .clone()
+            .try_acquire_many_owned(TURN_BYTES)
+            .ok()
+    } else {
+        None
+    };
+    let mut remaining = media.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+    let adapter = EngineCancelAdapter {
+        token: head.turn_cancel.clone(),
+    };
+    let started = tokio::time::Instant::now();
+    for spec in specs {
+        let mut spec = spec.clone();
+        if remaining == 0 && !spec.image_locators.is_empty() {
+            let reason = if vision == VisionCapability::Supported {
+                "media_budget_exhausted"
+            } else {
+                "model_no_vision"
+            };
+            merged
+                .blocks
+                .extend(spec.image_locators.drain(..).map(|_| omitted(reason)));
+        }
+        if spec.quote_message_id.is_none() && spec.image_locators.is_empty() {
+            continue;
+        }
+        let Some((port, timeout)) = shared
+            .enrichment
+            .ports
+            .lock()
+            .ok()
+            .and_then(|ports| ports.get(&spec.channel).cloned())
+        else {
+            merged.blocks.push(omitted("unavailable"));
+            continue;
+        };
+        let req = EnrichmentRequest {
+            spec,
+            vision,
+            max_total_media_bytes: remaining,
+        };
+        let result = tokio::select! {biased;
+        ()=head.turn_cancel.cancelled()=>return Err(SolenError::Cancelled{component:"engine"}),
+        ()=tokio::time::sleep_until(started.checked_add(timeout).unwrap_or(started))=>None,
+        result=port.enrich(req,Some(&adapter))=>result.ok(),};
+        let Some(output) = result else {
+            merged.blocks.push(omitted("unavailable"));
+            continue;
+        };
+        if let Some(quote @ ContentBlock::QuoteRef { .. }) = output.quote {
+            merged.blocks.push(quote);
+        }
+        for block in output.image_blocks {
+            match block {
+                ContentBlock::Image { ref image }
+                    if vision == VisionCapability::Supported
+                        && image.bytes().len() <= remaining =>
+                {
+                    remaining = remaining.saturating_sub(image.bytes().len());
+                    merged.blocks.push(block);
+                }
+                ContentBlock::Text { .. } => merged.blocks.push(block),
+                ContentBlock::Image { .. }
+                | ContentBlock::ImageRef { .. }
+                | ContentBlock::QuoteRef { .. } => {
+                    merged.blocks.push(omitted("media_budget_exhausted"));
+                }
+            }
+        }
+    }
+    Ok(media)
+}

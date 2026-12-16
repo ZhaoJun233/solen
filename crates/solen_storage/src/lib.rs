@@ -694,6 +694,62 @@ format = "text"
     }
 
     #[tokio::test]
+    async fn atomic_alias_dedup_race_no_partial_writes_and_exact_release() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+
+        let keys = ["event:a".to_owned(), "message:b".to_owned()];
+        let aliases = ["event:c".to_owned(), "message:b".to_owned()];
+        let ch = ChannelKind::Feishu;
+        let (first, second) = tokio::join!(
+            storage.record_if_all_new(ch, &keys, 201),
+            storage.record_if_all_new(ch, &keys, 201)
+        );
+        assert!(matches!(
+            (first.expect("first"), second.expect("second")),
+            (DedupStatus::Fresh, DedupStatus::Duplicate)
+                | (DedupStatus::Duplicate, DedupStatus::Fresh)
+        ));
+        assert_eq!(
+            storage
+                .record_if_all_new(ch, &aliases, 202)
+                .await
+                .expect("alias"),
+            DedupStatus::Duplicate
+        );
+        storage
+            .release_keys_if_seen(ch, &keys, 202)
+            .await
+            .expect("different timestamp");
+        assert_eq!(
+            storage
+                .record_if_new(ch, "event:c", 202)
+                .await
+                .expect("no partial"),
+            DedupStatus::Fresh
+        );
+        assert_eq!(storage.prune_before(202).await.expect("both retained"), 2);
+        storage
+            .release_keys_if_seen(ch, &aliases, 202)
+            .await
+            .expect("release");
+        assert_eq!(storage.prune_before(203).await.expect("released"), 0);
+
+        storage.checkpoint_and_close().await.expect("close");
+    }
+    #[tokio::test]
     async fn core_repos_dedup_config_access_and_providers_roundtrip() {
         let tmp = TempDir::new().expect("tempdir");
         let cfg = StorageConfig {
@@ -726,7 +782,6 @@ format = "text"
             DedupStatus::Duplicate
         );
         assert_eq!(storage.prune_before(200).await.expect("prune"), 1);
-
         storage
             .set_setting("global", "reply_mode", &serde_json::json!("concise"), 100)
             .await

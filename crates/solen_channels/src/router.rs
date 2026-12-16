@@ -166,12 +166,41 @@ impl WebhookIngressPort for ReservedWebhookSlot {
         self.kind
     }
 
+    fn mount_path(&self) -> &str {
+        if self.kind == ChannelKind::Feishu {
+            "/channels/feishu/webhook"
+        } else {
+            "/channels/qq-official/webhook"
+        }
+    }
+    fn max_body_bytes(&self) -> usize {
+        262_144
+    }
+    fn request_deadline_ms(&self) -> u64 {
+        2500
+    }
+    fn header_spec(&self) -> solen_core::ports::WebhookHeaderSpec {
+        use solen_core::ports::WebhookHeaderSpec;
+        if self.kind == ChannelKind::Feishu {
+            WebhookHeaderSpec {
+                signature: "x-lark-signature",
+                timestamp: "x-lark-request-timestamp",
+                nonce: Some("x-lark-request-nonce"),
+                auxiliary: Some("x-lark-verification-token"),
+            }
+        } else {
+            WebhookHeaderSpec {
+                signature: "x-signature-ed25519",
+                timestamp: "x-signature-timestamp",
+                nonce: None,
+                auxiliary: Some("x-bot-appid"),
+            }
+        }
+    }
     fn handle_webhook<'a>(
         &'a self,
-        _signature_header: Option<&'a str>,
-        _timestamp_header: Option<&'a str>,
-        _body: &'a [u8],
-    ) -> BoxFuture<'a, Result<String, SolenError>> {
+        _request: solen_core::ports::WebhookRequest<'a>,
+    ) -> BoxFuture<'a, Result<solen_core::ports::WebhookResponse, SolenError>> {
         let kind_name = self.kind.as_str();
         Box::pin(async move {
             Err(SolenError::PolicyDenied {

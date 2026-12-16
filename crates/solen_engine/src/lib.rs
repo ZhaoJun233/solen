@@ -199,6 +199,16 @@ impl EngineRuntime {
         sup.handle_message(inbound, sink, turn_cancel).await
     }
 
+    /// Bind a channel's actor-only enrichment adapter and whole-batch deadline.
+    pub fn register_enricher(
+        &self,
+        port: Arc<dyn solen_core::ports::InboundEnrichmentPort>,
+        timeout: Duration,
+    ) {
+        if let Some(sup) = &self.supervisor {
+            sup.register_enricher(port, timeout);
+        }
+    }
     /// Starts the periodic idle-actor eviction task bound to this runtime's lifecycle.
     pub fn start_idle_reaper(&self, interval: Duration) {
         if let Some(sup) = &self.supervisor {
@@ -241,6 +251,18 @@ impl EngineRuntime {
 }
 
 impl InboundDispatchPort for EngineRuntime {
+    fn admit_webhook(
+        &self,
+        request: solen_core::ports::WebhookAdmissionRequest,
+    ) -> BoxFuture<'_, Result<solen_core::ports::InboundAdmissionOutcome, SolenError>> {
+        Box::pin(async move {
+            let Some(sup) = &self.supervisor else {
+                return Ok(solen_core::ports::InboundAdmissionOutcome::Closing);
+            };
+            sup.admit_webhook(request).await
+        })
+    }
+
     fn dispatch(&self, message: InboundMessage) -> BoxFuture<'_, Result<(), SolenError>> {
         Box::pin(async move {
             let scope_redacted = redact_text_shape(message.conversation_key.as_str());
@@ -579,6 +601,38 @@ mod tests {
     }
 
     impl DedupRepo for InMemoryRepos {
+        fn record_if_all_new<'a>(
+            &'a self,
+            ch: ChannelKind,
+            keys: &'a [String],
+            seen: i64,
+        ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+            Box::pin(async move {
+                let mut map = self.dedup.lock().expect("map");
+                if keys.iter().any(|k| map.contains_key(&(ch, k.clone()))) {
+                    return Ok(DedupStatus::Duplicate);
+                }
+                for k in keys {
+                    map.insert((ch, k.clone()), seen);
+                }
+                Ok(DedupStatus::Fresh)
+            })
+        }
+        fn release_keys_if_seen<'a>(
+            &'a self,
+            ch: ChannelKind,
+            keys: &'a [String],
+            seen: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                let mut map = self.dedup.lock().expect("map");
+                map.retain(|(channel, key), time| {
+                    *channel != ch || *time != seen || !keys.contains(key)
+                });
+                Ok(())
+            })
+        }
+
         fn record_if_new<'a>(
             &'a self,
             channel: ChannelKind,
@@ -1740,6 +1794,8 @@ mod tests {
         engine.shutdown(Duration::from_secs(2)).await;
         mut_engine.shutdown(Duration::from_secs(2)).await;
     }
+
+    mod webhook;
 
     struct FlakyDedupRepo {
         fail_next: std::sync::atomic::AtomicBool,
