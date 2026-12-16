@@ -42,16 +42,53 @@ quiet_db() {
     [[ ! -e $1-shm && ! -L $1-shm ]] || fail "Active shared memory"
 }
 # Name and release are independent selectors: neither may hide a renamed writer.
-require_destination() {
+destination_matches() {
     local release=$1 expected=$2 named tagged
-    named=$(docker ps -aq --no-trunc --filter 'name=^/solen$')
-    tagged=$(docker ps -aq --no-trunc --filter "label=solen.release=$release")
-    [[ $named == "$expected" && $tagged == "$expected" ]] || fail "Destination identity changed; manual recovery required"
+    named=$(docker ps -aq --no-trunc --filter 'name=^/solen$') || return 1
+    tagged=$(docker ps -aq --no-trunc --filter "label=solen.release=$release") || return 1
+    [[ $named == "$expected" && $tagged == "$expected" ]]
+}
+require_destination() {
+    destination_matches "$@" || fail "Destination identity changed; manual recovery required"
+}
+legacy_matches() {
+    local app=$1 old_id=$2 image=$3 status=$4 current named
+    current=$(docker inspect --type container -f "{{.Name}} {{.Image}} {{.State.Status}}" "$old_id") || return 1
+    named=$(docker inspect --type container -f "{{.Id}}" "$app") || return 1
+    [[ $current == "/$app $image $status" && $named == "$old_id" ]]
 }
 require_legacy() {
-    local app=$1 old_id=$2 image=$3 status=$4 current
-    current=$(docker inspect --type container -f "{{.Name}} {{.Image}} {{.State.Status}}" "$old_id")
-    [[ $current == "/$app $image $status" && $(docker inspect --type container -f "{{.Id}}" "$app") == "$old_id" ]] || fail "Legacy identity or state changed"
+    legacy_matches "$@" || fail "Legacy identity or state changed; manual recovery required"
+}
+destination_stopped() {
+    local release=$1 cid=$2 status
+    destination_matches "$release" "$cid" || return 1
+    [[ -n $cid ]] || return 0
+    status=$(docker inspect --type container -f "{{.State.Status}}" "$cid") || return 1
+    [[ $status == exited || $status == created ]]
+}
+# The deployment lock does not serialize external restarts. Even successful
+# compensation invalidates the probe and must never turn a conflict into success.
+require_single_writer() {
+    local app=$1 old_id=$2 image=$3 release=$4 cid=$5 running=false
+    if legacy_matches "$app" "$old_id" "$image" running; then running=true; fi
+    if destination_stopped "$release" "$cid"; then
+        [[ $running == true ]] || fail "Legacy identity or state changed; manual recovery required"
+        return 0
+    fi
+    if [[ -n $cid ]] && destination_matches "$release" "$cid"; then
+        docker stop "$cid" >/dev/null || echo "Destination stop failed; checking state" >&2
+        if legacy_matches "$app" "$old_id" "$image" running && destination_stopped "$release" "$cid"; then
+            fail "Destination conflict isolated; manual recovery required"
+        fi
+    fi
+    # Never stop an ambiguous destination. Fence the verified legacy writer instead.
+    if legacy_matches "$app" "$old_id" "$image" running; then
+        docker stop "$old_id" >/dev/null || echo "Legacy stop failed; checking state" >&2
+        require_legacy "$app" "$old_id" "$image" exited
+        fail "Destination uncertain; legacy stopped; manual recovery required"
+    fi
+    fail "Cannot verify a single writer; manual recovery required"
 }
 require_frozen() {
     quiet_db "$1"
@@ -71,24 +108,28 @@ restore_legacy() {
     fi
     if [[ -z $frozen && $(docker inspect --type container -f "{{.State.Status}}" "$old_id") == running ]]; then
         require_legacy "$app" "$old_id" "$image" running
-        wait_http "$health" healthz
+        wait_legacy "$health" "$app" "$old_id" "$image" "$release" "$cid"
         return
     fi
     if [[ -n $frozen ]]; then require_frozen "$db" "$frozen"; fi
     require_legacy "$app" "$old_id" "$image" exited
-    require_destination "$release" "$cid"
-    if [[ -n $cid ]]; then
-        status=$(docker inspect --type container -f "{{.State.Status}}" "$cid")
-        [[ $status == exited || $status == created ]] || fail "Destination not stopped"
+    destination_stopped "$release" "$cid" || fail "Destination not confirmed stopped; manual recovery required"
+    if ! docker start "$old_id" >/dev/null; then
+        # A failed start may already have taken effect.
+        require_single_writer "$app" "$old_id" "$image" "$release" "$cid"
+        fail "Legacy start failed; manual recovery required"
     fi
-    docker start "$old_id" >/dev/null
-    wait_http "$health" healthz
+    wait_legacy "$health" "$app" "$old_id" "$image" "$release" "$cid"
     echo "Legacy service healthy; Solen release retained"
 }
-wait_http() {
-    local deadline=$((SECONDS+grace))
+wait_legacy() {
+    local health=$1 deadline=$((SECONDS+grace)) code
+    shift
     while :; do
-        if [[ $(curl -q --noproxy "*" -s --max-time 2 -o /dev/null -w "%{http_code}" "http://127.0.0.1:$1/$2") == 200 ]]; then return; fi
+        require_single_writer "$@"
+        code=$(curl -q --noproxy "*" -s --max-time 2 -o /dev/null -w "%{http_code}" "http://127.0.0.1:$health/healthz") || code=
+        require_single_writer "$@"
+        if [[ $code == 200 ]]; then return 0; fi
         (( SECONDS < deadline )) || fail "HTTP probe timed out"
         sleep 1
     done

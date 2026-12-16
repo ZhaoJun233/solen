@@ -141,6 +141,7 @@ class Deployment(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         self.assertNotIn("napcat", self.calls.lower())
         self.assertNotIn(self.env["SOLEN_CONTROL_TOKEN"], self.calls + result.stdout + result.stderr)
+        return result
 
     @property
     def calls(self):
@@ -190,6 +191,69 @@ class Deployment(unittest.TestCase):
         self.assertIn("/healthz", self.calls)
         self.assertEqual(self.db.read_bytes(), b"synthetic")
         self.assertTrue(list(self.root.glob("work/staging/solen-data-*/data")))
+
+    def test_restart_during_legacy_start(self):
+        self.check_restart(during_start=True)
+
+    def test_restart_during_legacy_health(self):
+        self.check_restart(during_start=False)
+
+    def check_restart(self, *, during_start):
+        self.invoke(PREP)
+        self.cut()
+        before = self.calls
+        if during_start:
+            self.shim("docker", DOCKER.replace("then rm -f stopped", "then touch active; rm -f stopped"))
+        else:
+            self.shim("curl", 'echo "$*" >> calls; touch active; echo 200')
+        result = self.invoke(BACK, ok=False)
+        self.assertNotIn("Legacy service healthy", result.stdout)
+        recovery = self.calls.removeprefix(before)
+        actions = [cmd for cmd in recovery.splitlines() if cmd.startswith(("start ", "stop "))]
+        self.assertEqual(actions, [f"stop {NEW}", f"start {OLD}", f"stop {NEW}"])
+        window, verified = recovery.split(f"start {OLD}\n")[1].split(f"stop {NEW}\n")
+        self.assertEqual(window.count("/healthz"), 0 if during_start else 1)
+        for checks in (window.split("/healthz")[-1], verified):
+            self.assertIn("name=^/solen$", checks)
+            self.assertIn("label=solen.release=", checks)
+            self.assertIn(f"{{{{.State.Status}}}} {NEW}", checks)
+        self.assertIn(f"{{{{.Image}}}} {{{{.State.Status}}}} {OLD}", verified)
+        self.assertIn("{{.Id}} legacy", verified)
+        self.assertFalse((self.root / "active").exists())
+        self.assertFalse((self.root / "stopped").exists())
+
+    def test_restart_with_failed_isolation_stops_legacy(self):
+        self.invoke(PREP)
+        self.cut()
+        self.shim("curl", 'echo "$*" >> calls; touch active refuse-stop; echo 503')
+        self.shim("docker", DOCKER.replace("rm -f active", "[[ ! -e refuse-stop ]] || exit 2; rm -f active"))
+        before = self.calls
+        result = self.invoke(BACK, ok=False)
+        self.assertIn("manual recovery", result.stderr)
+        self.assertIn(f"stop {OLD}", self.calls.removeprefix(before))
+        self.assertTrue((self.root / "stopped").exists())
+        self.assertTrue((self.root / "active").exists())
+
+    def test_identity_change_during_legacy_health(self):
+        self.invoke(PREP)
+        self.cut()
+        self.shim("curl", 'echo "$*" >> calls; touch replaced; echo 200')
+        before = self.calls
+        self.invoke(BACK, ok=False)
+        self.assertNotIn(f"stop {OLD}", self.calls.removeprefix(before))
+        self.assertFalse((self.root / "active").exists())
+
+    def test_renamed_restart_during_legacy_health(self):
+        self.invoke(PREP)
+        self.cut()
+        self.shim("curl", 'echo "$*" >> calls; touch active renamed; echo 200')
+        before = self.calls
+        self.invoke(BACK, ok=False)
+        recovery = self.calls.removeprefix(before)
+        self.assertEqual(recovery.count(f"stop {NEW}"), 1)
+        self.assertIn(f"stop {OLD}", recovery)
+        self.assertTrue((self.root / "stopped").exists())
+        self.assertTrue((self.root / "active").exists())
 
     def test_active_wal(self):
         self.invoke(PREP)
