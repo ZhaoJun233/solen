@@ -272,6 +272,14 @@ impl SolenStorage {
             ))));
         }
 
+        let initial_secret_revision = match read_secret_revision(writer.writer()).await {
+            Ok(revision) => revision,
+            Err(err) => {
+                let _closed = writer.close().await;
+                return Err(err);
+            }
+        };
+
         restrict_file_permissions_0600(layout.database_path())?;
 
         // Open a dedicated read-only (`mode=ro`) pool whose `after_connect` hook applies all
@@ -307,7 +315,7 @@ impl SolenStorage {
             cipher,
             _instance_lock: instance_lock,
             ready: Arc::new(AtomicBool::new(true)),
-            secret_revision: Arc::new(AtomicU64::new(0)),
+            secret_revision: Arc::new(AtomicU64::new(initial_secret_revision)),
             access_epoch: Arc::new(AtomicU64::new(0)),
             conversation_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         })
@@ -343,8 +351,11 @@ impl SolenStorage {
         &self.clock
     }
 
-    pub(crate) fn bump_secret_revision(&self) {
-        self.secret_revision.fetch_add(1, Ordering::AcqRel);
+    /// Applies a durable commit revision returned by a committed credential write.
+    pub(super) fn apply_secret_revision(&self, raw: &str) -> Result<(), SolenError> {
+        let revision = parse_secret_revision(raw)?;
+        self.secret_revision.fetch_max(revision, Ordering::AcqRel);
+        Ok(())
     }
 
     fn bump_conversation_revision(&self, key: &str) {
@@ -1244,6 +1255,94 @@ impl ConfigRepo for SolenStorage {
     }
 }
 
+/// Settings-table scope holding the durable credential commit revision. The row advances inside
+/// the same `SQLite` transaction as the secret write so snapshots observe value and revision together.
+const SECRET_REVISION_SCOPE: &str = "credential_revisions";
+const SECRET_REVISION_KEY: &str = "revision";
+
+fn corrupt_secret_revision() -> SolenError {
+    SolenError::Internal {
+        component: "storage",
+        detail: "corrupt credential revision".to_owned(),
+    }
+}
+
+fn parse_secret_revision(raw: &str) -> Result<u64, SolenError> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_err| corrupt_secret_revision())
+}
+
+fn storage_db_error(err: sea_orm::DbErr) -> StorageError {
+    StorageError::Database(Box::new(driver_db_err(err)))
+}
+
+async fn read_secret_revision(db: &DatabaseConnection) -> Result<u64, StorageError> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT value_json FROM settings WHERE scope_key = ? AND key = ?",
+            vec![SECRET_REVISION_SCOPE.into(), SECRET_REVISION_KEY.into()],
+        ))
+        .await
+        .map_err(storage_db_error)?;
+    let Some(row) = row else {
+        return Ok(0);
+    };
+    let raw: String = row.try_get_by_index(0).map_err(storage_db_error)?;
+    parse_secret_revision(&raw)
+        .map_err(|err| storage_db_error(sea_orm::DbErr::Custom(err.to_string())))
+}
+
+/// Advances the durable credential commit revision inside `txn` and returns the new value.
+pub(super) async fn advance_secret_revision(
+    txn: &sea_orm::DatabaseTransaction,
+    updated_unix: i64,
+) -> Result<String, DbError> {
+    let row = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT value_json FROM settings WHERE scope_key = ? AND key = ?",
+            vec![SECRET_REVISION_SCOPE.into(), SECRET_REVISION_KEY.into()],
+        ))
+        .await
+        .map_err(driver_db_err)?;
+    let next = match row {
+        Some(row) => {
+            let raw: String = row.try_get_by_index(0).map_err(driver_db_err)?;
+            let current = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_err| DbError::Inferred {
+                    kind: DatabaseErrorKind::IntegrityConstraint,
+                    what: "corrupt credential revision",
+                })?;
+            current.checked_add(1).ok_or_else(|| DbError::Inferred {
+                kind: DatabaseErrorKind::IntegrityConstraint,
+                what: "credential revision overflow",
+            })?
+        }
+        None => 1,
+    };
+    let next_raw = next.to_string();
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO settings (scope_key, key, value_json, updated_unix) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(scope_key, key) DO UPDATE SET \
+            value_json = excluded.value_json, \
+            updated_unix = excluded.updated_unix",
+        vec![
+            SECRET_REVISION_SCOPE.into(),
+            SECRET_REVISION_KEY.into(),
+            next_raw.clone().into(),
+            updated_unix.into(),
+        ],
+    ))
+    .await
+    .map_err(driver_db_err)?;
+    Ok(next_raw)
+}
+
 impl SecretStore for SolenStorage {
     fn resolve<'a>(
         &'a self,
@@ -1255,20 +1354,35 @@ impl SecretStore for SolenStorage {
                 return Ok(self.cipher.lookup_env(env_var));
             }
             let name = SecretCipher::validate_secret_name(secret_ref).map_err(map_secret_err)?;
+            // One statement reads the envelope and commit revision from the same read snapshot.
             let row = self
                 .handles
                 .reader()
                 .query_one_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
-                    "SELECT envelope FROM secrets WHERE name = ?",
-                    vec![name.into()],
+                    "SELECT (SELECT envelope FROM secrets WHERE name = ?), \
+                            (SELECT value_json FROM settings WHERE scope_key = ? AND key = ?)",
+                    vec![
+                        name.into(),
+                        SECRET_REVISION_SCOPE.into(),
+                        SECRET_REVISION_KEY.into(),
+                    ],
                 ))
                 .await
                 .map_err(map_sea_err)?;
             let Some(row) = row else {
                 return Ok(None);
             };
-            let envelope: String = row.try_get_by_index(0).map_err(map_sea_err)?;
+            if let Some(raw) = row
+                .try_get_by_index::<Option<String>>(1)
+                .map_err(map_sea_err)?
+            {
+                self.apply_secret_revision(&raw)?;
+            }
+            let envelope: Option<String> = row.try_get_by_index(0).map_err(map_sea_err)?;
+            let Some(envelope) = envelope else {
+                return Ok(None);
+            };
             let secret = self.cipher.open(name, &envelope).map_err(map_secret_err)?;
             Ok(Some(secret))
         })
@@ -1288,8 +1402,7 @@ impl SecretStore for SolenStorage {
                 .cipher
                 .seal(&valid_name, value)
                 .map_err(map_secret_err)?;
-            self.bump_secret_revision();
-            with_transaction_retrying(
+            let revision = with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
                 |Attempt { txn, .. }| {
@@ -1306,13 +1419,15 @@ impl SecretStore for SolenStorage {
                         ))
                         .await
                         .map_err(driver_db_err)?;
-                        Ok::<(), DbError>(())
+                        advance_secret_revision(txn, updated_unix).await
                     })
                 },
                 DbError::is_retryable,
             )
             .await
-            .map_err(|err| map_db_err(&err))
+            .map_err(|err| map_db_err(&err))?;
+            self.apply_secret_revision(&revision)?;
+            Ok(())
         })
     }
 

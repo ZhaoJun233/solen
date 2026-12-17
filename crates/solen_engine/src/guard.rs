@@ -227,13 +227,6 @@ impl IngressGuard {
         Ok(admitted)
     }
 
-    pub(crate) async fn authorize(
-        &self,
-        msg: &InboundMessage,
-    ) -> Result<IngressDecision, SolenError> {
-        self.authorize_inner(msg, None).await
-    }
-
     pub(crate) async fn authorize_cancellable(
         &self,
         msg: &InboundMessage,

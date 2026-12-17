@@ -1253,3 +1253,590 @@ mod r5_policy_consistency {
         );
     }
 }
+
+mod r6_policy_boundaries {
+    use super::*;
+    use solen_core::policy::ToolMutability;
+    use solen_core::ports::{
+        DedupRepo, DedupStatus, LlmToolCall, ToolCallContext, ToolName, ToolOutput, ToolSpec,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    struct GatedAccess {
+        repos: Arc<InMemoryRepos>,
+        reads: AtomicUsize,
+        hit: Notify,
+        go: Notify,
+    }
+    impl AccessRuleRepo for GatedAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            Box::pin(async move {
+                if self.reads.fetch_add(1, SeqCst) == 0 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                self.repos.resolve_access(key, principal).await
+            })
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert_rule(rule)
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            self.repos.list_rules()
+        }
+    }
+
+    struct GatedDedup {
+        repos: Arc<InMemoryRepos>,
+        entered: Notify,
+        release: Notify,
+        first: AtomicUsize,
+    }
+    impl DedupRepo for GatedDedup {
+        fn record_if_new<'a>(
+            &'a self,
+            channel: ChannelKind,
+            event_key: &'a str,
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+            Box::pin(async move {
+                if self.first.fetch_add(1, SeqCst) == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.repos
+                    .record_if_new(channel, event_key, seen_unix)
+                    .await
+            })
+        }
+        fn record_if_all_new<'a>(
+            &'a self,
+            channel: ChannelKind,
+            keys: &'a [String],
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
+            self.repos.record_if_all_new(channel, keys, seen_unix)
+        }
+        fn release_if_seen<'a>(
+            &'a self,
+            channel: ChannelKind,
+            event_key: &'a str,
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.release_if_seen(channel, event_key, seen_unix)
+        }
+        fn release_keys_if_seen<'a>(
+            &'a self,
+            channel: ChannelKind,
+            keys: &'a [String],
+            seen_unix: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.release_keys_if_seen(channel, keys, seen_unix)
+        }
+        fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
+            self.repos.prune_before(cutoff_unix)
+        }
+    }
+
+    fn test_engine(
+        repos: &Arc<InMemoryRepos>,
+        access: Arc<dyn AccessRuleRepo>,
+        dedup: Arc<dyn DedupRepo>,
+        llm: Arc<dyn LlmProviderPort>,
+        tools: Option<Arc<dyn ToolRegistryPort>>,
+        settings: EngineSettings,
+    ) -> (EngineRuntime, Arc<IngressGuard>) {
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            access,
+            dedup,
+        ));
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard.clone(),
+            Arc::new(EnginePorts {
+                conversations: repos.clone(),
+                memory: repos.clone(),
+                llm,
+                channels: BTreeMap::from([(
+                    ChannelKind::Local,
+                    repos.clone() as Arc<dyn ChannelOutboundPort>,
+                )]),
+                tools,
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        (engine, guard)
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_suspended_webhook_and_submit_permission_reads() {
+        for mode in ["webhook", "submit"] {
+            let repos = Arc::new(InMemoryRepos::default());
+            replace_rules(
+                &repos,
+                vec![batch_rule("user-a", PrincipalRole::Admin, vec![])],
+            );
+            let access = Arc::new(GatedAccess {
+                repos: repos.clone(),
+                reads: AtomicUsize::default(),
+                hit: Notify::new(),
+                go: Notify::new(),
+            });
+            let llm = mock(MockLlmMode::Echo);
+            let settings = EngineSettings {
+                group_debounce_ms: 0,
+                max_inflight_turns: 1,
+                ..EngineSettings::default()
+            };
+            let (engine, guard) = test_engine(
+                &repos,
+                access.clone(),
+                repos.clone(),
+                llm.clone(),
+                None,
+                settings,
+            );
+            let task_engine = engine.clone();
+            let task = tokio::spawn(async move {
+                if mode == "webhook" {
+                    matches!(
+                        task_engine.admit_webhook(request("id")).await,
+                        Ok(Outcome::Closing)
+                    )
+                } else {
+                    task_engine
+                        .submit(request("id").message, None, None)
+                        .await
+                        .is_err()
+                }
+            });
+            timeout(Duration::from_secs(2), access.hit.notified())
+                .await
+                .expect("first permission read started");
+            assert!(repos.dedup.lock().expect("dedup").is_empty());
+            let mut close = Box::pin(engine.shutdown(Duration::from_millis(10)));
+            let stopped = timeout(Duration::from_millis(500), &mut close)
+                .await
+                .is_ok();
+            access.go.notify_waiters();
+            if !stopped {
+                timeout(Duration::from_secs(1), close)
+                    .await
+                    .expect("fallback shutdown completion");
+            }
+            assert!(stopped, "shutdown must wake blocked admission ({mode})");
+            assert!(
+                timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("admission resolved")
+                    .expect("task")
+            );
+            assert_eq!(llm.calls.load(SeqCst), 0);
+            assert!(repos.dedup.lock().expect("dedup").is_empty());
+            assert_eq!(guard.inflight_semaphore().available_permits(), 1);
+            assert_eq!(engine.active_actor_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_cancel_wakes_suspended_submit_permission_read() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let access = Arc::new(GatedAccess {
+            repos: repos.clone(),
+            reads: AtomicUsize::default(),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let llm = mock(MockLlmMode::Echo);
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let (engine, _guard) = test_engine(
+            &repos,
+            access.clone(),
+            repos.clone(),
+            llm.clone(),
+            None,
+            settings,
+        );
+        let task_engine = engine.clone();
+        let caller = CancellationToken::new();
+        let caller_task = caller.clone();
+        let task = tokio::spawn(async move {
+            task_engine
+                .submit(request("id").message, None, Some(caller_task))
+                .await
+                .is_err()
+        });
+        timeout(Duration::from_secs(2), access.hit.notified())
+            .await
+            .expect("first permission read started");
+        caller.cancel();
+        assert!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .expect("caller cancel woke admission")
+                .expect("task")
+        );
+        engine.shutdown(Duration::from_secs(1)).await;
+        assert_eq!(llm.calls.load(SeqCst), 0);
+        assert!(repos.dedup.lock().expect("dedup").is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_compensates_submit_paused_in_persistent_dedup() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let dedup = Arc::new(GatedDedup {
+            repos: repos.clone(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            first: AtomicUsize::default(),
+        });
+        let llm = mock(MockLlmMode::Echo);
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let (engine, guard) = test_engine(
+            &repos,
+            repos.clone(),
+            dedup.clone(),
+            llm.clone(),
+            None,
+            settings,
+        );
+        let task_engine = engine.clone();
+        let submit = tokio::spawn(async move {
+            task_engine
+                .submit(request("id").message, None, None)
+                .await
+                .is_err()
+        });
+        timeout(Duration::from_secs(2), dedup.entered.notified())
+            .await
+            .expect("dedup write started");
+        let mut close = Box::pin(engine.shutdown(Duration::from_millis(10)));
+        assert!(
+            timeout(Duration::from_millis(50), &mut close)
+                .await
+                .is_err(),
+            "shutdown must wait for the admission read guard"
+        );
+        dedup.release.notify_one();
+        timeout(Duration::from_secs(1), close)
+            .await
+            .expect("shutdown completes");
+        assert!(
+            timeout(Duration::from_secs(1), submit)
+                .await
+                .expect("submit returns")
+                .expect("task")
+        );
+        assert!(repos.dedup.lock().expect("dedup").is_empty());
+        assert_eq!(llm.calls.load(SeqCst), 0);
+        assert_eq!(guard.inflight_semaphore().available_permits(), 1);
+        assert_eq!(engine.active_actor_count(), 0);
+    }
+
+    struct GatedEnricher {
+        calls: AtomicUsize,
+        hit: Notify,
+        go: Notify,
+    }
+    impl InboundEnrichmentPort for GatedEnricher {
+        fn channel_kind(&self) -> ChannelKind {
+            ChannelKind::Local
+        }
+        fn enrich<'a>(
+            &'a self,
+            _req: EnrichmentRequest,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>> {
+            Box::pin(async move {
+                if self.calls.fetch_add(1, SeqCst) == 0 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                Ok(EnrichmentOutcome::default())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_enrichment_rechecks_policy_before_next_source() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(
+            &repos,
+            vec![
+                batch_rule("user-a", PrincipalRole::Admin, vec!["read_secret"]),
+                batch_rule("user-b", PrincipalRole::Admin, vec!["read_secret"]),
+            ],
+        );
+        let llm = Arc::new(CaptureLlm::default());
+        let enricher = Arc::new(GatedEnricher {
+            calls: AtomicUsize::default(),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let settings = EngineSettings {
+            group_debounce_ms: 500,
+            group_debounce_max_messages: 2,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let (engine, guard) = test_engine(
+            &repos,
+            repos.clone(),
+            repos.clone(),
+            llm.clone(),
+            None,
+            settings,
+        );
+        engine.register_enricher(enricher.clone(), Duration::from_secs(1));
+        let held = guard
+            .inflight_semaphore()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        for item in [
+            batch_request(
+                "a",
+                "user-a",
+                "prompt_a",
+                MentionKind::Ambient,
+                Attachment::Image,
+            ),
+            batch_request(
+                "b",
+                "user-b",
+                "prompt_b",
+                MentionKind::Addressed,
+                Attachment::Image,
+            ),
+        ] {
+            assert_eq!(
+                engine.admit_webhook(item).await.expect("admit"),
+                Outcome::Accepted
+            );
+        }
+        wait_queued_turn(&repos).await;
+        drop(held);
+        timeout(Duration::from_secs(2), enricher.hit.notified())
+            .await
+            .expect("first enrichment started");
+        replace_rules(
+            &repos,
+            vec![
+                batch_rule("user-a", PrincipalRole::Admin, vec!["read_secret"]),
+                batch_rule("user-b", PrincipalRole::Blocked, vec![]),
+            ],
+        );
+        enricher.go.notify_one();
+        engine.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(enricher.calls.load(SeqCst), 1);
+        assert_eq!(llm.calls.load(SeqCst), 0);
+        assert!(repos.sent_outbound.lock().expect("outbound").is_empty());
+    }
+
+    struct GatedTools {
+        reads: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+        hit: Notify,
+        go: Notify,
+    }
+    impl ToolRegistryPort for GatedTools {
+        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
+            vec![
+                ToolSpec {
+                    name: ToolName::parse("read_secret").expect("valid tool"),
+                    description: "Read-only synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::ReadOnly,
+                    timeout_ms: 5_000,
+                },
+                ToolSpec {
+                    name: ToolName::parse("mutate_secret").expect("valid tool"),
+                    description: "Mutating synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::Mutating,
+                    timeout_ms: 5_000,
+                },
+            ]
+        }
+        fn list_for_scope_versioned(
+            &self,
+            key: &ConversationKey,
+            role: PrincipalRole,
+        ) -> (u64, Vec<ToolSpec>) {
+            (17, self.list_for_scope(key, role))
+        }
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            tool_name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            Box::pin(async move {
+                self.calls.lock().expect("calls").push(tool_name.to_owned());
+                if tool_name == "read_secret" && self.reads.fetch_add(1, SeqCst) == 0 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                Ok(ToolOutput {
+                    content: format!("ran:{tool_name}"),
+                    is_error: false,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    struct TwoCallLlm {
+        calls: AtomicUsize,
+        mode: &'static str,
+    }
+    impl LlmProviderPort for TwoCallLlm {
+        fn provider_id(&self) -> &'static str {
+            "r6-two-call"
+        }
+        fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+            VisionCapability::Supported
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                let turn = self.calls.fetch_add(1, SeqCst);
+                let tool_calls = if turn == 0 {
+                    let names: &[&str] = if self.mode == "write" {
+                        &["read_secret", "mutate_secret"]
+                    } else {
+                        &["read_secret", "read_secret"]
+                    };
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| LlmToolCall {
+                            call_id: format!("c{index}"),
+                            tool_name: (*name).to_owned(),
+                            arguments: serde_json::json!({}),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(LlmResponse {
+                    provider_id: "r6-two-call".to_owned(),
+                    model: request.model_alias.clone(),
+                    text: "answer".to_owned(),
+                    tool_calls,
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_permit_and_post_read_wave_write_recheck_policy() {
+        for mode in ["reads", "write"] {
+            let repos = Arc::new(InMemoryRepos::default());
+            replace_rules(
+                &repos,
+                vec![batch_rule(
+                    "user-a",
+                    PrincipalRole::Admin,
+                    vec!["read_secret", "mutate_secret"],
+                )],
+            );
+            let registry = Arc::new(GatedTools {
+                reads: AtomicUsize::default(),
+                calls: Mutex::new(Vec::new()),
+                hit: Notify::new(),
+                go: Notify::new(),
+            });
+            let llm = Arc::new(TwoCallLlm {
+                calls: AtomicUsize::default(),
+                mode,
+            });
+            let settings = EngineSettings {
+                group_debounce_ms: 0,
+                max_inflight_turns: 1,
+                max_read_tool_concurrency: 1,
+                ..EngineSettings::default()
+            };
+            let tools: Arc<dyn ToolRegistryPort> = registry.clone();
+            let (engine, _guard) = test_engine(
+                &repos,
+                repos.clone(),
+                repos.clone(),
+                llm.clone(),
+                Some(tools),
+                settings,
+            );
+            assert_eq!(
+                engine
+                    .admit_webhook(batch_request(
+                        "a",
+                        "user-a",
+                        "prompt_a",
+                        MentionKind::Addressed,
+                        Attachment::None,
+                    ))
+                    .await
+                    .expect("admit"),
+                Outcome::Accepted
+            );
+            timeout(Duration::from_secs(2), registry.hit.notified())
+                .await
+                .expect("first read started");
+            replace_rules(
+                &repos,
+                vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+            );
+            registry.go.notify_one();
+            timeout(Duration::from_secs(2), async {
+                while repos.sent_outbound.lock().expect("outbound").is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("turn completed");
+            engine.shutdown(Duration::from_secs(2)).await;
+            assert_eq!(
+                registry.calls.lock().expect("calls").as_slice(),
+                ["read_secret"],
+                "mode={mode}: stale snapshot must deny remaining tools"
+            );
+            assert!(llm.calls.load(SeqCst) >= 2);
+        }
+    }
+}

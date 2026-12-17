@@ -853,4 +853,67 @@ mod credential_revision_tests {
         assert_eq!(fresh(&cache).await, Some(served));
         assert!(!matches!(cache.lock().state, State::InFlight(_)));
     }
+    #[tokio::test]
+    async fn same_value_put_commit_rejects_old_refresh_result() {
+        let source = Arc::new(VersionedSource::default());
+        source
+            .put("k", &SecretValue::new("original"), 0)
+            .await
+            .unwrap();
+        let cache = cache(&source);
+        let gate = Notify::new();
+        let mut leader = Box::pin(cache.get(|_, _| async {
+            gate.notified().await;
+            Ok((SecretValue::new("stale"), 500))
+        }));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        source
+            .put("k", &SecretValue::new("original"), 1)
+            .await
+            .unwrap();
+        gate.notify_one();
+        assert!(timeout(LIMIT, &mut leader).await.unwrap().is_err());
+        let served = timeout(LIMIT, fresh(&cache)).await.unwrap();
+        assert!(served.is_some());
+        assert_eq!(fresh(&cache).await, served);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
+    #[tokio::test]
+    async fn serialized_change_during_first_observation_still_single_flights() {
+        let source = Arc::new(VersionedSource::default());
+        source
+            .put("k", &SecretValue::new("original"), 0)
+            .await
+            .unwrap();
+        source.pause_at.store(1, SeqCst);
+        let cache = cache(&source);
+        let first_refreshes = AtomicUsize::new(0);
+        let mut first = Box::pin(cache.get(|_, secret| {
+            first_refreshes.fetch_add(1, SeqCst);
+            async move {
+                assert_eq!(secret.expose(), "current");
+                Ok((SecretValue::new("shared"), 500))
+            }
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        timeout(LIMIT, source.entered.notified()).await.unwrap();
+        source
+            .put("k", &SecretValue::new("current"), 1)
+            .await
+            .unwrap();
+        let second_refreshes = AtomicUsize::new(0);
+        let mut second = Box::pin(cache.get(|_, _| {
+            second_refreshes.fetch_add(1, SeqCst);
+            async { Ok((SecretValue::new("second"), 500)) }
+        }));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        source.release.notify_one();
+        let (left, right) = timeout(LIMIT, async { tokio::join!(first, second) })
+            .await
+            .unwrap();
+        assert!(left.is_ok() && right.is_ok());
+        assert_eq!(first_refreshes.load(SeqCst), 1);
+        assert_eq!(second_refreshes.load(SeqCst), 0);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
 }

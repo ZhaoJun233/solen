@@ -6,10 +6,13 @@ use solen_core::{
 };
 use std::{
     collections::BTreeMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +48,19 @@ pub(super) struct TrackerTables {
     overflow: Option<i64>,
     hydrated: bool,
 }
+/// Outbound request future parked in a slot so revocation can drop it synchronously.
+pub(super) type InFlightSend =
+    Pin<Box<dyn Future<Output = Result<reqwest::Response, reqwest::Error>> + Send>>;
+#[derive(Default)]
+struct InFlightSlot {
+    // Once set, no further request future may be installed or polled for this trigger.
+    revoked: bool,
+    next_id: u64,
+    // `polls` counts inner polls; `dispatched` flips once the first poll (which only starts
+    // connection establishment on a fresh pinned client) has been followed by another pending
+    // poll, meaning the request may already sit in the background connection task's queue.
+    send: Option<(u64, InFlightSend, u8, bool)>,
+}
 #[derive(Default, Clone)]
 pub(super) struct PassiveSeqTracker(Arc<Mutex<TrackerTables>>);
 pub(super) struct PassiveTriggerSlot {
@@ -52,6 +68,7 @@ pub(super) struct PassiveTriggerSlot {
     // Cancellation token wakes in-flight connects/writes the moment the slot is revoked.
     revoked: CancellationToken,
     pub send: AsyncMutex<TriggerSendState>,
+    inflight: Mutex<InFlightSlot>,
 }
 pub(super) struct TriggerSendState {
     max: u8,
@@ -89,6 +106,87 @@ impl PassiveTriggerSlot {
     pub fn revoked_token(&self) -> &CancellationToken {
         &self.revoked
     }
+    pub(super) fn deadline(&self) -> i64 {
+        self.deadline
+    }
+    fn inflight(&self) -> MutexGuard<'_, InFlightSlot> {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    // The parked future stays reachable from the slot; revocation replaces it with None before
+    // the response callback can be polled by the connection task.
+    pub(super) fn install_send(&self, future: InFlightSend) -> Option<u64> {
+        let mut state = self.inflight();
+        if state.revoked || self.revoked.is_cancelled() {
+            drop(state);
+            drop(future);
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let previous = state.send.replace((id, future, 0, false));
+        drop(state);
+        drop(previous);
+        Some(id)
+    }
+    // Holds the slot lock across the inner poll so revocation cannot interleave between the
+    // authorization check and the poll that may hand the request to the connection task.
+    pub(super) fn poll_send(
+        &self,
+        id: u64,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<reqwest::Response, reqwest::Error>>> {
+        let mut state = self.inflight();
+        if state.revoked {
+            return Poll::Ready(None);
+        }
+        let outcome = {
+            let Some((registered, future, polls, dispatched)) = state.send.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if *registered != id {
+                return Poll::Ready(None);
+            }
+            *polls = polls.saturating_add(1);
+            let outcome = future.as_mut().poll(cx);
+            if outcome.is_pending() && *polls > 1 {
+                *dispatched = true;
+            }
+            outcome
+        };
+        match outcome {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                state.send = None;
+                Poll::Ready(Some(result))
+            }
+        }
+    }
+    pub(super) fn clear_send(&self, id: u64) {
+        let mut state = self.inflight();
+        if state
+            .send
+            .as_ref()
+            .is_some_and(|(registered, _, _, _)| *registered == id)
+        {
+            let removed = state.send.take();
+            drop(state);
+            drop(removed.map(|(_, future, _, _)| future));
+        }
+    }
+    // Deadline watcher: drop a parked future before the connection task can poll it.
+    pub(super) fn expire_send(&self, id: u64) {
+        self.clear_send(id);
+    }
+    fn release_send(&self) -> Option<InFlightSend> {
+        let mut state = self.inflight();
+        state.revoked = true;
+        let dispatched = state.send.as_ref().is_some_and(|(_, _, _, d)| *d);
+        let removed = if dispatched { state.send.take() } else { None };
+        drop(state);
+        removed.map(|(_, future, _, _)| future)
+    }
 }
 struct Reservation {
     tracker: PassiveSeqTracker,
@@ -122,6 +220,7 @@ impl AdmissionCommitHook for Reservation {
                         max: self.max,
                         used: 0,
                     }),
+                    inflight: Mutex::default(),
                 })
             });
         }
@@ -198,13 +297,24 @@ impl PassiveSeqTracker {
             .ok_or_else(|| denied("trigger_not_tracked"))
     }
     pub fn revoke_conversation(&self, conversation: &str, event: i64, now: i64) {
-        let mut t = self.tables();
-        for (k, s) in &t.slots {
-            if k.conversation_key == conversation {
-                s.revoked.cancel();
+        let mut targets = Vec::new();
+        {
+            let mut t = self.tables();
+            for (k, s) in &t.slots {
+                if k.conversation_key == conversation {
+                    s.revoked.cancel();
+                    targets.push(Arc::clone(s));
+                }
+            }
+            t.record_watermark(conversation, event, now);
+        }
+        let mut dropped = Vec::new();
+        for slot in targets {
+            if let Some(future) = slot.release_send() {
+                dropped.push(future);
             }
         }
-        t.record_watermark(conversation, event, now);
+        drop(dropped);
     }
     pub fn hydrated(&self) -> bool {
         self.tables().hydrated

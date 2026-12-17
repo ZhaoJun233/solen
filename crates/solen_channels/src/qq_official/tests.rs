@@ -1274,3 +1274,203 @@ mod r5_slot_revocation {
         );
     }
 }
+
+mod first_write_boundary {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    struct LoopbackDns;
+    impl crate::ImageDnsResolver for LoopbackDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<std::net::SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move {
+                Ok(vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))])
+            })
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Stage {
+        RevokedBeforeDispatch,
+        RevokedAfterDispatch,
+        DeadlineEdge,
+        BeforeDeadline,
+    }
+    // Drives the loopback exchange to the exact boundary under test while the runtime never
+    // yields after the revoke/clock change, then reports the bytes the peer observed.
+    async fn exchange(key: &str, stage: Stage) -> (usize, Option<DeliveryStatus>) {
+        let (mut ch, f) = setup();
+        ack(&ch, &event(key, "a", NOW), 0).await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 7200)) })
+            .await
+            .unwrap();
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(key).unwrap();
+        let kind = if key == DM {
+            "FRIEND_DEL"
+        } else {
+            "GROUP_DEL_ROBOT"
+        };
+        let revoke =
+            json!({"op":0,"t":kind,"d":{"timestamp":NOW+1,"openid":"u","group_openid":"g"}});
+        let mut tx = ch.send_with_receipt(&message, None);
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let mut buf = [0_u8; 4096];
+        assert!(
+            timeout(Duration::from_millis(20), io.peek(&mut buf))
+                .await
+                .is_err()
+        );
+        if matches!(stage, Stage::RevokedAfterDispatch) {
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            assert!(matches!(
+                io.try_read(&mut buf),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        let active = match stage {
+            Stage::RevokedBeforeDispatch | Stage::RevokedAfterDispatch => {
+                ack(&ch, &revoke, 0).await;
+                false
+            }
+            Stage::DeadlineEdge => {
+                f.now.store(NOW + 3600, SeqCst);
+                false
+            }
+            Stage::BeforeDeadline => {
+                f.now.store(NOW + 3599, SeqCst);
+                true
+            }
+        };
+        assert_eq!(
+            ch.tracker
+                .slot(&ch.key(key, "a"))
+                .unwrap()
+                .check(ch.now(), None)
+                .is_ok(),
+            active
+        );
+        let stdio = io.into_std().unwrap();
+        stdio.set_nonblocking(false).unwrap();
+        stdio
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(matches!(
+            stdio.peek(&mut buf),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        ));
+        stdio.set_nonblocking(true).unwrap();
+        let mut io = tokio::net::TcpStream::from_std(stdio).unwrap();
+        if matches!(stage, Stage::RevokedAfterDispatch) {
+            tokio::task::yield_now().await;
+        }
+        let wire = async {
+            let n = io.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return 0;
+            }
+            assert!(buf.get(..n).unwrap().starts_with(b"POST "));
+            io.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}",
+            )
+            .await
+            .unwrap();
+            1
+        };
+        let (reply, posts) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+            .await
+            .unwrap();
+        (posts, reply.ok().map(|receipt| receipt.status))
+    }
+    #[tokio::test]
+    async fn revocation_before_first_write_blocks_queued_requests() {
+        for key in [DM, GROUP] {
+            for stage in [Stage::RevokedBeforeDispatch, Stage::RevokedAfterDispatch] {
+                let (posts, status) = exchange(key, stage).await;
+                assert_eq!(posts, 0);
+                assert_eq!(status, Some(DeliveryStatus::Uncertain));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn deadline_expiry_before_first_write_blocks_queued_requests() {
+        for key in [DM, GROUP] {
+            let (posts, status) = exchange(key, Stage::DeadlineEdge).await;
+            assert_eq!(posts, 0);
+            assert_eq!(status, Some(DeliveryStatus::Uncertain));
+        }
+    }
+    #[tokio::test]
+    async fn request_before_deadline_still_delivers() {
+        let (posts, status) = exchange(DM, Stage::BeforeDeadline).await;
+        assert_eq!(posts, 1);
+        assert_eq!(status, Some(DeliveryStatus::Delivered));
+    }
+    #[tokio::test]
+    async fn revocation_after_dispatch_keeps_uncertain_without_retrying_batch() {
+        let (mut ch, _) = setup();
+        ack(&ch, &event(DM, "a", NOW), 0).await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 7200)) })
+            .await
+            .unwrap();
+        let received = Arc::new(tokio::sync::Notify::new());
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(DM).unwrap();
+        let mut tx = ch.send_with_receipt(&message, None);
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        let (mut io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let server = {
+            let received = received.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let n = io.read(&mut buf).await.unwrap();
+                assert!(buf.get(..n).unwrap().starts_with(b"POST "));
+                received.notify_one();
+                std::future::pending::<()>().await;
+            })
+        };
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        timeout(LIMIT, received.notified()).await.unwrap();
+        ack(
+            &ch,
+            &json!({"op":0,"t":"FRIEND_DEL","d":{"timestamp":NOW+1,"openid":"u","group_openid":"g"}}),
+            0,
+        )
+        .await;
+        let receipt = timeout(LIMIT, tx).await.unwrap().unwrap();
+        assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+        assert!(receipt.delivered_text.is_empty());
+        assert!(receipt.message_ids.is_empty());
+        server.abort();
+    }
+}

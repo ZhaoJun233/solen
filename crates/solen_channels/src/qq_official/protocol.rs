@@ -1,5 +1,8 @@
 //! QQ wire envelopes and credential-scoped HTTPS exchange.
-use super::{QqOfficialChannel, denied, failed, passive_seq::Reserve};
+use super::{
+    QqOfficialChannel, denied, failed,
+    passive_seq::{InFlightSend, PassiveTriggerSlot, Reserve},
+};
 use crate::{
     endpoint_policy::{CustomEndpoints, Endpoint, Purpose},
     token_cache::IssuedToken,
@@ -16,7 +19,13 @@ use solen_core::{
         WebhookAdmissionRequest, WebhookHttpStatus as Status, WebhookResponse,
     },
 };
-use std::time::Duration;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -340,6 +349,124 @@ impl Response {
     }
 }
 pub(super) type SendGate<'a> = &'a (dyn Fn() -> Result<(), SolenError> + Send + Sync);
+/// Parks the request future in its slot so revocation can drop it synchronously before the
+/// connection task polls the response callback, linearizing authorization with the first write.
+struct GuardedSend<'a> {
+    slot: &'a Arc<PassiveTriggerSlot>,
+    gate: Option<SendGate<'a>>,
+    revoked: CancellationToken,
+    revoked_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    expiry_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    id: Option<u64>,
+    polled: bool,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+}
+impl<'a> GuardedSend<'a> {
+    fn new(
+        slot: &'a Arc<PassiveTriggerSlot>,
+        gate: Option<SendGate<'a>>,
+        future: InFlightSend,
+        remaining_secs: u64,
+    ) -> Result<Self, Failure> {
+        let revoked = slot.revoked_token().clone();
+        let Some(id) = slot.install_send(future) else {
+            return Err(Failure::Revoked);
+        };
+        let expiry = CancellationToken::new();
+        let watchdog = {
+            let slot = Arc::clone(slot);
+            let expiry = expiry.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(remaining_secs)).await;
+                expiry.cancel();
+                slot.expire_send(id);
+            })
+        };
+        let revoked_wait = Box::pin(revoked.clone().cancelled_owned());
+        let expiry_wait = Box::pin(expiry.clone().cancelled_owned());
+        Ok(Self {
+            slot,
+            gate,
+            revoked,
+            revoked_wait,
+            expiry_wait,
+            id: Some(id),
+            polled: false,
+            watchdog: Some(watchdog),
+        })
+    }
+    fn abort_failure(&self, error: SolenError) -> Failure {
+        if self.revoked.is_cancelled() {
+            Failure::Revoked
+        } else if self.polled {
+            Failure::Unknown
+        } else {
+            Failure::Denied(error)
+        }
+    }
+    fn clear(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.slot.clear_send(id);
+        }
+    }
+}
+impl Future for GuardedSend<'_> {
+    type Output = Result<reqwest::Response, Failure>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.revoked_wait.as_mut().poll(cx).is_ready() || this.revoked.is_cancelled() {
+            this.clear();
+            return Poll::Ready(Err(Failure::Revoked));
+        }
+        if this.expiry_wait.as_mut().poll(cx).is_ready() {
+            this.clear();
+            return Poll::Ready(Err(this.abort_failure(denied("trigger_inactive"))));
+        }
+        if let Some(gate) = this.gate
+            && let Err(error) = gate()
+        {
+            this.clear();
+            return Poll::Ready(Err(this.abort_failure(error)));
+        }
+        let Some(id) = this.id else {
+            return Poll::Ready(Err(Failure::Revoked));
+        };
+        match this.slot.poll_send(id, cx) {
+            Poll::Pending => {
+                this.polled = true;
+                Poll::Pending
+            }
+            Poll::Ready(Some(result)) => {
+                this.id = None;
+                this.polled = true;
+                Poll::Ready(result.map_err(|error| {
+                    if error.is_connect() {
+                        Failure::Connect
+                    } else {
+                        Failure::Unknown
+                    }
+                }))
+            }
+            Poll::Ready(None) => {
+                this.id = None;
+                let failure = if this.revoked.is_cancelled() || !this.polled {
+                    Failure::Revoked
+                } else {
+                    Failure::Unknown
+                };
+                Poll::Ready(Err(failure))
+            }
+        }
+    }
+}
+impl Drop for GuardedSend<'_> {
+    fn drop(&mut self) {
+        self.clear();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
+    }
+}
 impl QqOfficialChannel {
     async fn request(
         &self,
@@ -347,9 +474,9 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
         gate: Option<SendGate<'_>>,
-        revoked: Option<&CancellationToken>,
+        slot: Option<&Arc<PassiveTriggerSlot>>,
     ) -> Result<Response, Failure> {
-        if revoked.is_some_and(CancellationToken::is_cancelled) {
+        if slot.is_some_and(|slot| slot.revoked_token().is_cancelled()) {
             return Err(Failure::Revoked);
         }
         if let Some(api) = &self.synthetic {
@@ -377,24 +504,21 @@ impl QqOfficialChannel {
         if let Some(t) = token {
             req = req.header(http::header::AUTHORIZATION, format!("QQBot {}", t.expose()));
         }
-        let sent = req.send();
-        let response = match revoked {
-            // Revocation can arrive after the synchronous gate but before the first byte is
-            // written; cancel the exchange instead of letting connect/write outlive the slot.
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => return Err(Failure::Revoked),
-                response = sent => response,
-            },
-            None => sent.await,
-        };
-        let response = response.map_err(|e| {
-            if e.is_connect() {
-                Failure::Connect
-            } else {
-                Failure::Unknown
+        let response = match slot {
+            Some(slot) => {
+                let remaining =
+                    u64::try_from(slot.deadline().saturating_sub(self.now())).unwrap_or(0);
+                let send = GuardedSend::new(slot, gate, Box::pin(req.send()), remaining)?;
+                send.await?
             }
-        })?;
+            None => req.send().await.map_err(|e| {
+                if e.is_connect() {
+                    Failure::Connect
+                } else {
+                    Failure::Unknown
+                }
+            })?,
+        };
         let status = response.status().as_u16();
         let delay = response
             .headers()
@@ -424,11 +548,11 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
         gate: Option<SendGate<'_>>,
-        revoked: Option<&CancellationToken>,
+        slot: Option<&Arc<PassiveTriggerSlot>>,
     ) -> Result<Response, Failure> {
         tokio::time::timeout(
             Duration::from_millis(self.config.http_timeout_ms),
-            self.request(url, body, token, gate, revoked),
+            self.request(url, body, token, gate, slot),
         )
         .await
         .map_err(|_error| Failure::Unknown)?

@@ -1,20 +1,21 @@
 //! Webhook admission owns a non-evicting slot until the durable decision is resolved.
 use super::{
     ActorSharedContext, BoundedMailbox, ConversationSupervisor, EngineCancelAdapter,
-    IngressDecision, TurnWork, read_now_unix,
+    IngressDecision, PolicySnapshot, TurnWork, policy_snapshot_current, read_now_unix,
 };
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::ports::{
     ConversationRecord, DedupStatus, DeferredEnrichment, EnrichmentRequest,
-    InboundAdmissionOutcome as Outcome, InboundEnrichmentPort, InboundMessage, VisionCapability,
+    InboundAdmissionOutcome as Outcome, InboundEnrichmentPort, VisionCapability,
     WebhookAdmissionRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio_util::sync::CancellationToken;
 
 const TURN_BYTES: u32 = 8_388_608;
 type Enricher = (Arc<dyn InboundEnrichmentPort>, Duration);
@@ -128,19 +129,23 @@ impl ConversationSupervisor {
         mut request: WebhookAdmissionRequest,
     ) -> Result<Outcome, SolenError> {
         let admission = self.admissions.clone().read_owned().await;
-        if !self.accepting.load(Ordering::Acquire) {
+        if !self.accepting.load(Ordering::Acquire) || self.shared.admission_cancel.is_cancelled() {
             return Ok(Outcome::Closing);
         }
         let msg = &request.message;
-        let root_cancel = self.shared.root_cancel.clone();
-        let access = match tokio::select! {
-            biased;
-            () = root_cancel.cancelled() => return Ok(Outcome::Closing),
-            result = self.guard.authorize(msg) => result,
-        } {
+        let admission_cancel = self.shared.admission_cancel.clone();
+        let access = match self
+            .guard
+            .authorize_cancellable(msg, &admission_cancel)
+            .await
+        {
+            Err(SolenError::Cancelled { .. }) => return Ok(Outcome::Closing),
             Err(SolenError::PolicyDenied { reason, .. }) => return Ok(Outcome::Ignored { reason }),
             other => other?,
         };
+        if admission_cancel.is_cancelled() {
+            return Ok(Outcome::Closing);
+        }
         if msg.blocks.iter().any(|b| {
             matches!(
                 b,
@@ -252,6 +257,7 @@ impl ConversationSupervisor {
                 spec: request.enrichment,
                 _pending: pending,
             }),
+            enrichment: Vec::new(),
         };
         if self.accepting.load(Ordering::Acquire)
             && reservation.commit_reserved(work, || {
@@ -274,28 +280,172 @@ fn omitted(reason: &str) -> ContentBlock {
         text: format!("[image omitted: {reason}]"),
     }
 }
+pub(super) enum EnrichmentResult {
+    Complete { media: Option<OwnedSemaphorePermit> },
+    PolicyStale { media: Option<OwnedSemaphorePermit> },
+}
+
+fn spec_has_operation(spec: &DeferredEnrichment) -> bool {
+    spec.quote_message_id.is_some() || !spec.image_locators.is_empty()
+}
+
+// After a policy change stops enrichment, surviving items still record their dropped deferred
+// sources without launching new downloads.
+pub(super) fn mark_remaining_enrichment_omitted(batch: &mut [TurnWork]) {
+    for item in batch {
+        let Some(webhook) = item.webhook.as_mut() else {
+            continue;
+        };
+        let Some(spec) = webhook.spec.take() else {
+            continue;
+        };
+        if spec_has_operation(&spec) {
+            item.enrichment.push(omitted("policy_changed"));
+        }
+    }
+}
+
+struct EnrichState<'a> {
+    shared: &'a ActorSharedContext,
+    vision: VisionCapability,
+    remaining: usize,
+    snapshot: &'a PolicySnapshot,
+    conversation_key: &'a ConversationKey,
+    cancel: &'a CancellationToken,
+    started: tokio::time::Instant,
+}
+
+async fn enrich_item(state: &mut EnrichState<'_>, item: &mut TurnWork) -> Result<bool, SolenError> {
+    let has_pending = item
+        .webhook
+        .as_ref()
+        .and_then(|webhook| webhook.spec.as_ref())
+        .is_some_and(spec_has_operation);
+    if !has_pending {
+        return Ok(false);
+    }
+    if state.cancel.is_cancelled() {
+        return Err(SolenError::Cancelled {
+            component: "engine",
+        });
+    }
+    if !policy_snapshot_current(
+        state.shared,
+        state.conversation_key,
+        state.snapshot,
+        state.cancel,
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    let Some(mut spec) = item
+        .webhook
+        .as_mut()
+        .and_then(|webhook| webhook.spec.take())
+    else {
+        return Ok(false);
+    };
+    let mut blocks = Vec::new();
+    if state.remaining == 0 && !spec.image_locators.is_empty() {
+        let reason = if state.vision == VisionCapability::Supported {
+            "media_budget_exhausted"
+        } else {
+            "model_no_vision"
+        };
+        blocks.extend(spec.image_locators.drain(..).map(|_| omitted(reason)));
+    }
+    if spec.quote_message_id.is_none() && spec.image_locators.is_empty() {
+        item.enrichment.extend(blocks);
+        return Ok(false);
+    }
+    let Some((port, timeout)) = state
+        .shared
+        .enrichment
+        .ports
+        .lock()
+        .ok()
+        .and_then(|ports| ports.get(&spec.channel).cloned())
+    else {
+        blocks.push(omitted("unavailable"));
+        item.enrichment.extend(blocks);
+        return Ok(false);
+    };
+    let req = EnrichmentRequest {
+        spec,
+        vision: state.vision,
+        max_total_media_bytes: state.remaining,
+    };
+    let adapter = EngineCancelAdapter {
+        token: state.cancel.clone(),
+    };
+    let cancel = state.cancel.clone();
+    let deadline = state.started.checked_add(timeout).unwrap_or(state.started);
+    let result = tokio::select! {biased;
+    ()=cancel.cancelled()=>return Err(SolenError::Cancelled{component:"engine"}),
+    ()=tokio::time::sleep_until(deadline)=>None,
+    result=port.enrich(req,Some(&adapter))=>result.ok(),};
+    let Some(output) = result else {
+        blocks.push(omitted("unavailable"));
+        item.enrichment.extend(blocks);
+        return Ok(false);
+    };
+    if let Some(quote @ ContentBlock::QuoteRef { .. }) = output.quote {
+        blocks.push(quote);
+    }
+    for block in output.image_blocks {
+        match block {
+            ContentBlock::Image { ref image }
+                if state.vision == VisionCapability::Supported
+                    && image.bytes().len() <= state.remaining =>
+            {
+                state.remaining = state.remaining.saturating_sub(image.bytes().len());
+                blocks.push(block);
+            }
+            ContentBlock::Text { .. } => blocks.push(block),
+            ContentBlock::Image { .. }
+            | ContentBlock::ImageRef { .. }
+            | ContentBlock::QuoteRef { .. } => {
+                blocks.push(omitted("media_budget_exhausted"));
+            }
+        }
+    }
+    item.enrichment.extend(blocks);
+    Ok(false)
+}
+
 pub(super) async fn enrich_batch(
     shared: &ActorSharedContext,
-    batch: &[TurnWork],
-    head: &TurnWork,
+    batch: &mut [TurnWork],
+    anchor_alias: Option<&str>,
     conversation: Option<&ConversationRecord>,
-    merged: &mut InboundMessage,
-) -> Result<Option<OwnedSemaphorePermit>, SolenError> {
-    let specs = batch
-        .iter()
-        .filter_map(|w| w.webhook.as_ref()?.spec.as_ref());
-    if specs.clone().next().is_none() {
-        return Ok(None);
+    snapshot: &PolicySnapshot,
+    conversation_key: &ConversationKey,
+    cancel: &CancellationToken,
+) -> Result<EnrichmentResult, SolenError> {
+    let mut has_operation = false;
+    let mut needs_media = false;
+    for item in batch.iter() {
+        let Some(spec) = item
+            .webhook
+            .as_ref()
+            .and_then(|webhook| webhook.spec.as_ref())
+        else {
+            continue;
+        };
+        if spec_has_operation(spec) {
+            has_operation = true;
+            needs_media |= !spec.image_locators.is_empty();
+        }
     }
-    let alias = merged
-        .model_alias
-        .as_deref()
+    if !has_operation {
+        return Ok(EnrichmentResult::Complete { media: None });
+    }
+    let alias = anchor_alias
         .or_else(|| conversation.and_then(|c| c.model_override.as_deref()))
         .unwrap_or("default");
     let vision = shared.ports.llm.supports_vision_for_alias(alias);
-    let media = if vision == VisionCapability::Supported
-        && specs.clone().any(|s| !s.image_locators.is_empty())
-    {
+    let media = if vision == VisionCapability::Supported && needs_media {
         shared
             .enrichment
             .media
@@ -305,69 +455,19 @@ pub(super) async fn enrich_batch(
     } else {
         None
     };
-    let mut remaining = media.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
-    let adapter = EngineCancelAdapter {
-        token: head.turn_cancel.clone(),
+    let mut state = EnrichState {
+        shared,
+        vision,
+        remaining: media.as_ref().map_or(0, OwnedSemaphorePermit::num_permits),
+        snapshot,
+        conversation_key,
+        cancel,
+        started: tokio::time::Instant::now(),
     };
-    let started = tokio::time::Instant::now();
-    for spec in specs {
-        let mut spec = spec.clone();
-        if remaining == 0 && !spec.image_locators.is_empty() {
-            let reason = if vision == VisionCapability::Supported {
-                "media_budget_exhausted"
-            } else {
-                "model_no_vision"
-            };
-            merged
-                .blocks
-                .extend(spec.image_locators.drain(..).map(|_| omitted(reason)));
-        }
-        if spec.quote_message_id.is_none() && spec.image_locators.is_empty() {
-            continue;
-        }
-        let Some((port, timeout)) = shared
-            .enrichment
-            .ports
-            .lock()
-            .ok()
-            .and_then(|ports| ports.get(&spec.channel).cloned())
-        else {
-            merged.blocks.push(omitted("unavailable"));
-            continue;
-        };
-        let req = EnrichmentRequest {
-            spec,
-            vision,
-            max_total_media_bytes: remaining,
-        };
-        let result = tokio::select! {biased;
-        ()=head.turn_cancel.cancelled()=>return Err(SolenError::Cancelled{component:"engine"}),
-        ()=tokio::time::sleep_until(started.checked_add(timeout).unwrap_or(started))=>None,
-        result=port.enrich(req,Some(&adapter))=>result.ok(),};
-        let Some(output) = result else {
-            merged.blocks.push(omitted("unavailable"));
-            continue;
-        };
-        if let Some(quote @ ContentBlock::QuoteRef { .. }) = output.quote {
-            merged.blocks.push(quote);
-        }
-        for block in output.image_blocks {
-            match block {
-                ContentBlock::Image { ref image }
-                    if vision == VisionCapability::Supported
-                        && image.bytes().len() <= remaining =>
-                {
-                    remaining = remaining.saturating_sub(image.bytes().len());
-                    merged.blocks.push(block);
-                }
-                ContentBlock::Text { .. } => merged.blocks.push(block),
-                ContentBlock::Image { .. }
-                | ContentBlock::ImageRef { .. }
-                | ContentBlock::QuoteRef { .. } => {
-                    merged.blocks.push(omitted("media_budget_exhausted"));
-                }
-            }
+    for item in batch.iter_mut() {
+        if enrich_item(&mut state, item).await? {
+            return Ok(EnrichmentResult::PolicyStale { media });
         }
     }
-    Ok(media)
+    Ok(EnrichmentResult::Complete { media })
 }

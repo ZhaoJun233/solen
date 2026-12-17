@@ -22,7 +22,7 @@ use solen_core::ports::{
     ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
 };
 use solen_core::redaction::redact_text_shape;
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -123,6 +123,7 @@ struct TurnWork {
     sink: Option<Arc<dyn LlmStreamSink>>,
     turn_cancel: CancellationToken,
     reply_tx: oneshot::Sender<Result<TurnOutcome, SolenError>>,
+    enrichment: Vec<ContentBlock>,
 }
 
 impl TurnWork {
@@ -294,6 +295,8 @@ struct ActorSharedContext {
     summary_semaphore: Arc<Semaphore>,
     summary_inflight: SummaryFlights,
     root_cancel: CancellationToken,
+    // Wakes suspended first-permission reads during shutdown without cancelling active turns.
+    admission_cancel: CancellationToken,
     trace_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -343,6 +346,7 @@ impl ConversationSupervisor {
         let semaphore = guard.inflight_semaphore();
         let summary_permits = settings.summary_max_concurrency.clamp(1, 8);
         let root_cancel = CancellationToken::new();
+        let admission_cancel = root_cancel.child_token();
         let reaper_cancel = root_cancel.child_token();
         let dedup_prune_cancel = root_cancel.child_token();
         let shared = Arc::new(ActorSharedContext {
@@ -358,6 +362,7 @@ impl ConversationSupervisor {
             cooldowns: Mutex::default(),
             summary_gate: Arc::default(),
             root_cancel,
+            admission_cancel,
             trace_seq: Arc::new(AtomicU64::new(1)),
             background_tasks: Arc::new(Mutex::new(Vec::new())),
         });
@@ -490,21 +495,39 @@ impl ConversationSupervisor {
         turn_cancel: Option<CancellationToken>,
     ) -> Result<oneshot::Receiver<Result<TurnOutcome, SolenError>>, SolenError> {
         let _admission = self.admissions.read().await;
-        if !self.accepting.load(Ordering::Acquire) {
+        if !self.accepting.load(Ordering::Acquire) || self.shared.admission_cancel.is_cancelled() {
+            return Err(SolenError::Cancelled {
+                component: "engine",
+            });
+        }
+        if turn_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             return Err(SolenError::Cancelled {
                 component: "engine",
             });
         }
         let now_unix = read_now_unix(&*self.shared.ports.time_source);
+        let linked_cancel = turn_cancel
+            .as_ref()
+            .map(|caller| link_cancellation(&self.shared.admission_cancel, caller.clone()));
+        let check_cancel = linked_cancel
+            .as_ref()
+            .unwrap_or(&self.shared.admission_cancel);
         let decision = self
             .guard
             .check_with_ttl_cancellable(
                 &inbound,
                 now_unix,
                 self.shared.settings.inbound_dedup_ttl_secs,
-                turn_cancel.as_ref(),
+                Some(check_cancel),
             )
-            .await?;
+            .await;
+        if let Some(token) = linked_cancel {
+            token.cancel();
+        }
+        let decision = decision?;
         let (role, direct_allowlisted, allowed_tools) = match decision {
             IngressDecision::Duplicate => {
                 let (tx, rx) = oneshot::channel();
@@ -515,7 +538,17 @@ impl ConversationSupervisor {
                 role,
                 direct_allowlisted,
                 allowed_tools,
-            } => (role, direct_allowlisted, allowed_tools),
+            } => {
+                if self.shared.admission_cancel.is_cancelled() {
+                    // The permission read crossed dedup accounting; compensate so a closing
+                    // runtime never accepts a request suspended at admission.
+                    self.guard.release_event(&inbound, now_unix).await?;
+                    return Err(SolenError::Cancelled {
+                        component: "engine",
+                    });
+                }
+                (role, direct_allowlisted, allowed_tools)
+            }
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -533,6 +566,7 @@ impl ConversationSupervisor {
             seen_unix: now_unix,
             turn_cancel: child_cancel,
             reply_tx,
+            enrichment: Vec::new(),
         };
 
         if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, now_unix, work) {
@@ -615,6 +649,9 @@ impl ConversationSupervisor {
     /// Deterministically drains all active turns within `grace`, cancels stragglers, and joins all
     /// actor, idle-reaper, and background compaction tasks (zero leaked tasks).
     pub async fn shutdown(&self, grace: Duration) {
+        // Wake suspended read-only admission reads before waiting for the write lock; the grace
+        // period below still governs active turns via root_cancel.
+        self.shared.admission_cancel.cancel();
         // Drain admissions before closing the map: no reserved key may be left without an actor.
         let admission = self.admissions.write().await;
         self.accepting.store(false, Ordering::Release);
@@ -970,47 +1007,52 @@ async fn collect_debounced_group_batch(
 }
 
 fn build_merged_inbound(batch: &[TurnWork], anchor: &TurnWork) -> InboundMessage {
-    if batch.len() == 1 {
-        return anchor.inbound.clone();
-    }
-    let mut merged_lines = Vec::with_capacity(batch.len());
-    let mut extra_blocks = Vec::new();
-    for item in batch {
-        let mut text_parts = Vec::new();
-        for block in &item.inbound.blocks {
-            match block {
-                ContentBlock::Text { text } => {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        text_parts.push(trimmed.to_owned());
+    let mut merged = if batch.len() == 1 {
+        anchor.inbound.clone()
+    } else {
+        let mut merged_lines = Vec::with_capacity(batch.len());
+        let mut extra_blocks = Vec::new();
+        for item in batch {
+            let mut text_parts = Vec::new();
+            for block in &item.inbound.blocks {
+                match block {
+                    ContentBlock::Text { text } => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            text_parts.push(trimmed.to_owned());
+                        }
+                    }
+                    ContentBlock::QuoteRef { .. }
+                    | ContentBlock::ImageRef { .. }
+                    | ContentBlock::Image { .. } => {
+                        extra_blocks.push(block.clone());
                     }
                 }
-                ContentBlock::QuoteRef { .. }
-                | ContentBlock::ImageRef { .. }
-                | ContentBlock::Image { .. } => {
-                    extra_blocks.push(block.clone());
-                }
+            }
+            if !text_parts.is_empty() {
+                merged_lines.push(format!(
+                    "[{}]: {}",
+                    item.inbound.sender_name,
+                    text_parts.join(" ")
+                ));
             }
         }
-        if !text_parts.is_empty() {
-            merged_lines.push(format!(
-                "[{}]: {}",
-                item.inbound.sender_name,
-                text_parts.join(" ")
-            ));
+
+        let mut blocks = Vec::with_capacity(extra_blocks.len().saturating_add(1));
+        if !merged_lines.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: merged_lines.join("\n"),
+            });
         }
-    }
+        blocks.extend(extra_blocks);
 
-    let mut blocks = Vec::with_capacity(extra_blocks.len().saturating_add(1));
-    if !merged_lines.is_empty() {
-        blocks.push(ContentBlock::Text {
-            text: merged_lines.join("\n"),
-        });
+        let mut merged = anchor.inbound.clone();
+        merged.blocks = blocks;
+        merged
+    };
+    for item in batch {
+        merged.blocks.extend(item.enrichment.iter().cloned());
     }
-    blocks.extend(extra_blocks);
-
-    let mut merged = anchor.inbound.clone();
-    merged.blocks = blocks;
     merged
 }
 
@@ -1118,8 +1160,8 @@ impl ConversationView {
     }
 }
 
-async fn load_conversation_view(
-    shared: &ActorSharedContext,
+async fn load_conversation_view_with(
+    conversations: &dyn ConversationRepo,
     key: &ConversationKey,
     cancel: Option<&CancellationToken>,
 ) -> Result<ConversationView, SolenError> {
@@ -1127,25 +1169,27 @@ async fn load_conversation_view(
         Some(token) => tokio::select! {
             biased;
             () = token.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
-            record = shared.ports.conversations.get(key) => record?,
+            record = conversations.get(key) => record?,
         },
-        None => shared.ports.conversations.get(key).await?,
+        None => conversations.get(key).await?,
     };
     let revision = match cancel {
         Some(token) => tokio::select! {
             biased;
             () = token.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
-            revision = shared.ports.conversations.conversation_revision(key) => revision?,
+            revision = conversations.conversation_revision(key) => revision?,
         },
-        None => {
-            shared
-                .ports
-                .conversations
-                .conversation_revision(key)
-                .await?
-        }
+        None => conversations.conversation_revision(key).await?,
     };
     Ok(ConversationView { record, revision })
+}
+
+async fn load_conversation_view(
+    shared: &ActorSharedContext,
+    key: &ConversationKey,
+    cancel: Option<&CancellationToken>,
+) -> Result<ConversationView, SolenError> {
+    load_conversation_view_with(&*shared.ports.conversations, key, cancel).await
 }
 
 async fn load_conversation_cancellable(
@@ -1158,18 +1202,66 @@ async fn load_conversation_cancellable(
         .record)
 }
 
+async fn policy_snapshot_current_parts(
+    ingress: &IngressGuard,
+    conversations: &dyn ConversationRepo,
+    key: &ConversationKey,
+    snapshot: &PolicySnapshot,
+    cancel: &CancellationToken,
+) -> Result<bool, SolenError> {
+    let access_revision = ingress.access_revision(Some(cancel)).await?;
+    if access_revision != snapshot.access_revision {
+        return Ok(false);
+    }
+    let view = load_conversation_view_with(conversations, key, Some(cancel)).await?;
+    Ok(view.revision == snapshot.conversation_revision && view.policy() == snapshot.conversation)
+}
+
 async fn policy_snapshot_current(
     shared: &ActorSharedContext,
     key: &ConversationKey,
     snapshot: &PolicySnapshot,
     cancel: &CancellationToken,
 ) -> Result<bool, SolenError> {
-    let access_revision = shared.ingress.access_revision(Some(cancel)).await?;
-    if access_revision != snapshot.access_revision {
-        return Ok(false);
+    policy_snapshot_current_parts(
+        &shared.ingress,
+        &*shared.ports.conversations,
+        key,
+        snapshot,
+        cancel,
+    )
+    .await
+}
+
+#[derive(Clone)]
+struct PolicyGuard {
+    ingress: Arc<IngressGuard>,
+    conversations: Arc<dyn ConversationRepo>,
+    key: ConversationKey,
+    snapshot: PolicySnapshot,
+    cancel: CancellationToken,
+}
+
+impl PolicyGuard {
+    fn from_exec(exec: &ToolExec<'_>) -> Self {
+        Self {
+            ingress: Arc::clone(&exec.shared.ingress),
+            conversations: Arc::clone(&exec.shared.ports.conversations),
+            key: exec.work.inbound.conversation_key.clone(),
+            snapshot: exec.policy.clone(),
+            cancel: exec.cancel.clone(),
+        }
     }
-    let view = load_conversation_view(shared, key, Some(cancel)).await?;
-    Ok(view.revision == snapshot.conversation_revision && view.policy() == snapshot.conversation)
+    async fn current(&self) -> Result<bool, SolenError> {
+        policy_snapshot_current_parts(
+            &self.ingress,
+            &*self.conversations,
+            &self.key,
+            &self.snapshot,
+            &self.cancel,
+        )
+        .await
+    }
 }
 
 #[derive(Clone)]
@@ -1250,12 +1342,14 @@ fn visible_tools_for_turn(
 }
 
 // Attribute authorization, enrichment and the outbound reply to the same explicit trigger.
-fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {
+fn trigger_index(batch: &[TurnWork]) -> Option<usize> {
     batch
         .iter()
-        .rev()
-        .find(|w| w.inbound.mentions_bot)
-        .or_else(|| batch.last())
+        .rposition(|w| w.inbound.mentions_bot)
+        .or_else(|| batch.len().checked_sub(1))
+}
+fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {
+    trigger_index(batch).and_then(|index| batch.get(index))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RevalidateOutcome {
@@ -1538,7 +1632,8 @@ async fn execute_batch_turn(
         pacing_state,
         previous_pacing: &previous_pacing,
         batch,
-        snapshot: &snapshot,
+        key: &conversation_key,
+        snapshot,
         existing_conv,
         final_reservation,
         cancel_token: &cancel_token,
@@ -1548,112 +1643,197 @@ async fn execute_batch_turn(
     result
 }
 
+enum EnrichFreshness {
+    Fresh,
+    Stale,
+}
+
 struct PreparedTurn<'a> {
     shared: &'a ActorSharedContext,
     pacing_state: &'a mut ReplyPacingState,
     previous_pacing: &'a ReplyPacingState,
-    batch: &'a [TurnWork],
-    snapshot: &'a PolicySnapshot,
+    batch: &'a mut Vec<TurnWork>,
+    key: &'a ConversationKey,
+    snapshot: PolicySnapshot,
     existing_conv: Option<ConversationRecord>,
     final_reservation: Option<i64>,
     cancel_token: &'a CancellationToken,
 }
 
-async fn run_prepared_turn(turn: PreparedTurn<'_>) -> Result<TurnOutcome, SolenError> {
-    let PreparedTurn {
-        shared,
-        pacing_state,
-        previous_pacing,
-        batch,
-        snapshot,
-        existing_conv,
-        final_reservation,
-        cancel_token,
-    } = turn;
-    let Some(head) = trigger(batch) else {
+impl PreparedTurn<'_> {
+    fn rollback(&mut self) {
+        rollback_pacing(
+            self.shared,
+            self.pacing_state,
+            self.previous_pacing,
+            self.key,
+            self.final_reservation,
+        );
+    }
+
+    async fn enrich(
+        &mut self,
+        trigger_idx: usize,
+    ) -> Result<(Option<OwnedSemaphorePermit>, EnrichFreshness), SolenError> {
+        let (anchor_alias, enrich_cancel) = match self.batch.get(trigger_idx) {
+            Some(anchor) => (
+                anchor.inbound.model_alias.clone(),
+                anchor.turn_cancel.clone(),
+            ),
+            None => return Ok((None, EnrichFreshness::Fresh)),
+        };
+        let enrichment = webhook::enrich_batch(
+            self.shared,
+            self.batch,
+            anchor_alias.as_deref(),
+            self.existing_conv.as_ref(),
+            &self.snapshot,
+            self.key,
+            &enrich_cancel,
+        )
+        .await;
+        match enrichment {
+            Ok(webhook::EnrichmentResult::Complete { media }) => {
+                Ok((media, EnrichFreshness::Fresh))
+            }
+            Ok(webhook::EnrichmentResult::PolicyStale { media }) => {
+                Ok((media, EnrichFreshness::Stale))
+            }
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    async fn policy_is_current(&mut self) -> Result<bool, SolenError> {
+        match policy_snapshot_current(self.shared, self.key, &self.snapshot, self.cancel_token)
+            .await
+        {
+            Ok(current) => Ok(current),
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    async fn refresh_stale(&mut self) -> Result<Option<TurnOutcome>, SolenError> {
+        self.rollback();
+        let outcome = match prepare_batch(
+            self.shared,
+            self.pacing_state,
+            self.batch,
+            self.key,
+            self.previous_pacing,
+            self.cancel_token,
+        )
+        .await
+        {
+            Ok(BatchPreparation::Ready {
+                snapshot,
+                conversation,
+                reservation,
+            }) => {
+                self.snapshot = snapshot;
+                self.existing_conv = conversation;
+                self.final_reservation = reservation;
+                None
+            }
+            Ok(BatchPreparation::Outcome(outcome)) => Some(outcome),
+            Err(err) if err.kind() == ErrorKind::Cancelled => Some(TurnOutcome::Cancelled),
+            Err(err) => return Err(err),
+        };
+        if outcome.is_none() {
+            webhook::mark_remaining_enrichment_omitted(self.batch);
+        }
+        Ok(outcome)
+    }
+
+    async fn finish(
+        mut self,
+        trigger_idx: usize,
+        media: Option<OwnedSemaphorePermit>,
+    ) -> Result<TurnOutcome, SolenError> {
+        let Some(head) = self.batch.get(trigger_idx) else {
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        };
+        let auth = batch_auth(head, self.batch);
+        let merged_inbound = build_merged_inbound(self.batch, head);
+        let (snapshot_version, visible_tools) =
+            visible_tools_for_turn(self.shared, &auth, &merged_inbound);
+        let assembled = assemble_context(
+            &self.shared.settings,
+            self.existing_conv.as_ref(),
+            &merged_inbound,
+            visible_tools,
+            &*self.shared.ports.conversations,
+            &*self.shared.ports.memory,
+        )
+        .await?;
+        let muted_now =
+            match load_conversation_cancellable(self.shared, self.key, self.cancel_token).await {
+                Ok(record) => record.is_some_and(|item| item.muted),
+                Err(err) => {
+                    self.rollback();
+                    return Err(err);
+                }
+            };
+        if muted_now {
+            self.rollback();
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
+        }
+        let Some(head) = self.batch.get(trigger_idx) else {
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        };
+        let llm_result = run_llm_and_tool_loop(
+            self.shared,
+            head,
+            &auth,
+            assembled.request,
+            snapshot_version,
+            &self.snapshot,
+            head.sink.as_deref(),
+        )
+        .await;
+        let mut merged_inbound = merged_inbound;
+        merged_inbound
+            .blocks
+            .retain(|b| !matches!(b, ContentBlock::Image { .. }));
+        drop(media);
+        finalize_turn(
+            &head.turn_cancel,
+            self.shared,
+            &merged_inbound,
+            self.batch,
+            assembled.summary_covered_until_id,
+            llm_result,
+        )
+        .await
+    }
+}
+
+async fn run_prepared_turn(mut turn: PreparedTurn<'_>) -> Result<TurnOutcome, SolenError> {
+    let Some(mut trigger_idx) = trigger_index(turn.batch) else {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
     };
-    let conversation_key = head.inbound.conversation_key.clone();
-    let auth = batch_auth(head, batch);
-    let mut merged_inbound = build_merged_inbound(batch, head);
-    let media = match webhook::enrich_batch(
-        shared,
-        batch,
-        head,
-        existing_conv.as_ref(),
-        &mut merged_inbound,
-    )
-    .await
-    {
-        Ok(media) => media,
-        Err(err) => {
-            rollback_pacing(
-                shared,
-                pacing_state,
-                previous_pacing,
-                &conversation_key,
-                final_reservation,
-            );
-            return Err(err);
-        }
+    let (media, freshness) = turn.enrich(trigger_idx).await?;
+    let stale = match freshness {
+        EnrichFreshness::Stale => true,
+        EnrichFreshness::Fresh => !turn.policy_is_current().await?,
     };
-    let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, &auth, &merged_inbound);
-    let assembled = assemble_context(
-        &shared.settings,
-        existing_conv.as_ref(),
-        &merged_inbound,
-        visible_tools,
-        &*shared.ports.conversations,
-        &*shared.ports.memory,
-    )
-    .await?;
-    let muted_now =
-        match load_conversation_cancellable(shared, &conversation_key, cancel_token).await {
-            Ok(record) => record.is_some_and(|item| item.muted),
-            Err(err) => {
-                rollback_pacing(
-                    shared,
-                    pacing_state,
-                    previous_pacing,
-                    &conversation_key,
-                    final_reservation,
-                );
-                return Err(err);
-            }
+    if stale {
+        if let Some(outcome) = turn.refresh_stale().await? {
+            drop(media);
+            return Ok(outcome);
+        }
+        let Some(index) = trigger_index(turn.batch) else {
+            drop(media);
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
         };
-    if muted_now {
-        rollback_pacing(
-            shared,
-            pacing_state,
-            previous_pacing,
-            &conversation_key,
-            final_reservation,
-        );
-        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
+        trigger_idx = index;
     }
-    let llm_result = run_llm_and_tool_loop(
-        shared,
-        head,
-        &auth,
-        assembled.request,
-        snapshot_version,
-        snapshot,
-        head.sink.as_deref(),
-    )
-    .await;
-    merged_inbound
-        .blocks
-        .retain(|b| !matches!(b, ContentBlock::Image { .. }));
-    drop(media);
-    finalize_turn(
-        &head.turn_cancel,
-        shared,
-        &merged_inbound,
-        batch,
-        assembled.summary_covered_until_id,
-        llm_result,
-    )
-    .await
+    turn.finish(trigger_idx, media).await
 }
 
 async fn finalize_turn(
@@ -1936,6 +2116,13 @@ async fn execute_tool_round(
                     &mut ordered_results,
                 )
                 .await?;
+                // The read wave may outlive the snapshot; recheck after it drains.
+                if !exec.policy_current().await? {
+                    if let Some(slot) = ordered_results.get_mut(index) {
+                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                    }
+                    continue;
+                }
                 let text =
                     invoke_single_tool(registry, work, turn_auth, &call, auth, exec.cancel).await?;
                 if let Some(slot) = ordered_results.get_mut(index) {
@@ -1991,10 +2178,12 @@ async fn flush_read_wave(
     }
 
     let limiter = Arc::new(Semaphore::new(read_concurrency.max(1)));
+    let policy_guard = PolicyGuard::from_exec(exec);
     let mut join_set: JoinSet<Result<(usize, String), SolenError>> = JoinSet::new();
     for (index, call, auth) in batch {
         let reg = Arc::clone(registry);
         let sem = Arc::clone(&limiter);
+        let guard = policy_guard.clone();
         let conv_key = exec.work.inbound.conversation_key.clone();
         let role = exec.auth.role;
         let caller_id = exec.work.inbound.sender_id.clone();
@@ -2008,6 +2197,10 @@ async fn flush_read_wave(
                     Err(_closed) => return Err(SolenError::Cancelled { component: "engine" }),
                 },
             };
+            // Waiting for a read permit can outlive the snapshot; recheck before side effects.
+            if !guard.current().await? {
+                return Ok((index, TOOL_DENIED_TEXT.to_owned()));
+            }
             let ctx = ToolCallContext {
                 authorization: Some(auth),
                 conversation_key: conv_key,

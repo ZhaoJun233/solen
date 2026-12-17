@@ -399,7 +399,12 @@ pub trait SecretStore: Send + Sync {
     /// Lists stored secret names in deterministic sorted order (never exposes plaintext values).
     fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>>;
 
-    /// Monotonic credential commit revision advanced synchronously on every `put`/`delete`.
+    /// Monotonic credential commit revision advanced when a `put`/`delete` transaction commits.
+    ///
+    /// The revision must not advance for queued, failed, or cancelled writes that never commit.
+    /// Stores with asynchronous `resolve` must expose value and revision from the same commit
+    /// boundary (for example by reading both in one snapshot and updating the cached revision)
+    /// so caches bracketing `resolve` with revision reads never accept stale pre-commit state.
     ///
     /// `None` means the store does not track commits; token caches then fall back to value
     /// fingerprinting, which cannot observe delete-then-restore of the same value.

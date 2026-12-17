@@ -1383,4 +1383,136 @@ format = "text"
         assert!(conv_0 < conv_1 && conv_1 < conv_2 && conv_2 < conv_3);
         storage.checkpoint_and_close().await.expect("close");
     }
+
+    #[tokio::test]
+    async fn queued_secret_writes_advance_commit_revision_only_on_commit() {
+        use aster_forge_db::transaction::{begin_write, rollback};
+        use std::task::{Context, Poll, Waker};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+        let initial = SecretValue::new("initial");
+        storage.put("fixture", &initial, 10).await.expect("put");
+        let revision_1 = storage.credential_revision().expect("tracked");
+
+        let mut context = Context::from_waker(Waker::noop());
+        let hold = begin_write(storage.writer()).await.expect("hold writer");
+        let mut queued_put = Box::pin(storage.put("fixture", &initial, 11));
+        assert!(matches!(
+            std::future::Future::poll(queued_put.as_mut(), &mut context),
+            Poll::Pending
+        ));
+        // Queued writes are not commits: reads still see the old value and the old revision.
+        assert_eq!(storage.credential_revision(), Some(revision_1));
+        assert!(
+            storage
+                .resolve("fixture")
+                .await
+                .expect("resolve")
+                .is_some_and(|value| value.expose() == "initial")
+        );
+        let never = SecretValue::new("never");
+        let mut dropped_put = Box::pin(storage.put("fixture", &never, 12));
+        assert!(matches!(
+            std::future::Future::poll(dropped_put.as_mut(), &mut context),
+            Poll::Pending
+        ));
+        drop(dropped_put);
+        assert_eq!(storage.credential_revision(), Some(revision_1));
+
+        rollback(hold).await.expect("release writer");
+        queued_put.await.expect("same-value put");
+        assert!(
+            storage
+                .resolve("fixture")
+                .await
+                .expect("resolve")
+                .is_some_and(|value| value.expose() == "initial")
+        );
+        let revision_2 = storage.credential_revision().expect("tracked");
+        assert!(revision_2 > revision_1);
+
+        let hold = begin_write(storage.writer()).await.expect("hold writer");
+        let mut queued_delete = Box::pin(storage.delete("fixture"));
+        assert!(matches!(
+            std::future::Future::poll(queued_delete.as_mut(), &mut context),
+            Poll::Pending
+        ));
+        assert_eq!(storage.credential_revision(), Some(revision_2));
+        assert!(
+            storage
+                .resolve("fixture")
+                .await
+                .expect("resolve")
+                .is_some_and(|value| value.expose() == "initial")
+        );
+        rollback(hold).await.expect("release writer");
+        queued_delete.await.expect("delete");
+        assert!(storage.resolve("fixture").await.expect("resolve").is_none());
+        let revision_3 = storage.credential_revision().expect("tracked");
+        assert!(revision_3 > revision_2);
+
+        // Restoring the original value still advances the commit revision.
+        storage.put("fixture", &initial, 12).await.expect("restore");
+        assert!(
+            storage
+                .resolve("fixture")
+                .await
+                .expect("resolve")
+                .is_some_and(|value| value.expose() == "initial")
+        );
+        let revision_4 = storage.credential_revision().expect("tracked");
+        assert!(revision_4 > revision_3);
+
+        // Rejected writes leave the committed revision untouched.
+        assert!(storage.put("invalid name ", &initial, 13).await.is_err());
+        assert!(storage.delete("${INVALID}").await.is_err());
+        assert_eq!(storage.credential_revision(), Some(revision_4));
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn credential_revision_survives_reopen() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let open = || {
+            SolenStorage::open_with_options(
+                &cfg,
+                Arc::new(SystemClock),
+                StorageOpenOptions {
+                    master_key: MasterKeySource::Explicit(test_master_key()),
+                    ..StorageOpenOptions::default()
+                },
+            )
+        };
+        let storage = open().await.expect("open solen storage");
+        let value = SecretValue::new("initial");
+        storage.put("fixture", &value, 10).await.expect("put");
+        let committed = storage.credential_revision().expect("tracked");
+        assert!(committed > 0);
+        storage.checkpoint_and_close().await.expect("close");
+
+        let reopened = open().await.expect("reopen solen storage");
+        assert_eq!(reopened.credential_revision(), Some(committed));
+        reopened
+            .put("fixture", &value, 11)
+            .await
+            .expect("same-value put");
+        let advanced = reopened.credential_revision().expect("tracked");
+        assert!(advanced > committed);
+        reopened.checkpoint_and_close().await.expect("close");
+    }
 }
