@@ -567,6 +567,16 @@ mod tests {
                 .unwrap_or(0);
             Box::pin(async move { Ok(Some(revision)) })
         }
+        fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+            let revision = self
+                .policy_epochs
+                .lock()
+                .expect("lock")
+                .get(key.as_str())
+                .copied()
+                .unwrap_or(0);
+            Some(revision)
+        }
     }
 
     impl MemoryRepo for InMemoryRepos {
@@ -744,6 +754,10 @@ mod tests {
         }
         fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
             Box::pin(async move { Ok(self.rules.lock().expect("lock").clone()) })
+        }
+        fn sync_access_revision(&self) -> Option<u64> {
+            let rules = self.rules.lock().expect("lock");
+            Some(solen_core::ports::access_rules_fingerprint(&rules))
         }
     }
 

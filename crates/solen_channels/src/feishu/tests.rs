@@ -793,3 +793,220 @@ async fn enrichment_rechecks_policy_before_each_quote_and_image_fetch() {
         }
     }
 }
+#[derive(Debug)]
+struct PolicyGate {
+    allow: std::sync::atomic::AtomicBool,
+    checks: AtomicUsize,
+}
+impl PolicyGate {
+    fn new() -> Self {
+        Self {
+            allow: std::sync::atomic::AtomicBool::new(true),
+            checks: AtomicUsize::default(),
+        }
+    }
+    fn set(&self, allow: PolicyState) {
+        self.allow
+            .store(matches!(allow, PolicyState::Current), SeqCst);
+    }
+}
+#[derive(Clone, Copy)]
+enum PolicyState {
+    Current,
+    Stale,
+}
+impl EnrichmentPolicyPort for PolicyGate {
+    fn is_current(&self) -> BoxFuture<'_, Result<bool, SolenError>> {
+        Box::pin(async move {
+            self.checks.fetch_add(1, SeqCst);
+            Ok(self.allow.load(SeqCst))
+        })
+    }
+}
+struct TokenGatePlatform {
+    mode: &'static str,
+    policy: Arc<PolicyGate>,
+    hits: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+    tokens: AtomicUsize,
+    quotes: AtomicUsize,
+    images: AtomicUsize,
+}
+impl TokenGatePlatform {
+    fn new(mode: &'static str, policy: Arc<PolicyGate>) -> Self {
+        Self {
+            mode,
+            policy,
+            hits: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+            tokens: AtomicUsize::default(),
+            quotes: AtomicUsize::default(),
+            images: AtomicUsize::default(),
+        }
+    }
+}
+impl ImageFetchPort for TokenGatePlatform {
+    fn fetch_image<'a>(
+        &'a self,
+        _url: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async { Err(ImageFetchError::UnsupportedMime) })
+    }
+    fn fetch_image_with_bearer<'a>(
+        &'a self,
+        _url: &'a str,
+        _origin: &'a str,
+        _token: &'a SecretValue,
+        _limit: usize,
+        _cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async move {
+            let attempt = self.images.fetch_add(1, SeqCst);
+            if self.mode == "retry" && attempt == 0 {
+                self.hits.notify_one();
+                self.go.notified().await;
+                return Err(ImageFetchError::HttpStatus { status: 401 });
+            }
+            Ok(
+                BoundedImage::new("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec())
+                    .expect("image"),
+            )
+        })
+    }
+}
+impl SyntheticApi for TokenGatePlatform {
+    fn respond<'a>(
+        &'a self,
+        path: &'a str,
+        _body: Option<&'a Value>,
+        _token: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<(http::StatusCode, Value), SolenError>> {
+        Box::pin(async move {
+            if path.ends_with("/tenant_access_token/internal") {
+                let token_call = self.tokens.fetch_add(1, SeqCst);
+                if self.mode == "cold" && token_call == 0 {
+                    self.hits.notify_one();
+                    self.go.notified().await;
+                }
+                return Ok((
+                    http::StatusCode::OK,
+                    json!({"code":0,"tenant_access_token":"synthetic","expire":600}),
+                ));
+            }
+            let quote_call = self.quotes.fetch_add(1, SeqCst);
+            if matches!(self.mode, "quote401" | "quote401only") && quote_call == 0 {
+                if self.mode == "quote401" {
+                    self.policy.set(PolicyState::Stale);
+                }
+                return Ok((http::StatusCode::UNAUTHORIZED, Value::Null));
+            }
+            Ok((
+                http::StatusCode::OK,
+                json!({"code":0,"data":{"items":[{"message_id":"om0","chat_id":"oc1","body":{"content":"{\"text\":\"quote\"}"}}]}}),
+            ))
+        })
+    }
+}
+async fn gated_channel(platform: Arc<TokenGatePlatform>, quote: QuoteFetch) -> FeishuChannel {
+    let (mut ch, _) = setup();
+    ch.receive(signed(BUSINESS, EVENT_SIG))
+        .await
+        .expect("admitted");
+    ch.config.fetch_quote_context = matches!(quote, QuoteFetch::On);
+    ch.use_synthetic_api(platform);
+    ch
+}
+#[derive(Clone, Copy)]
+enum QuoteFetch {
+    Off,
+    On,
+}
+fn gated_request(policy: Arc<PolicyGate>, images: &[&str]) -> EnrichmentRequest {
+    use solen_core::ports::DeferredEnrichment;
+    EnrichmentRequest {
+        spec: DeferredEnrichment {
+            channel: ChannelKind::Feishu,
+            conversation_key: ConversationKey::parse("feishu:group:oc1").expect("key"),
+            platform_msg_id: "om1".into(),
+            quote_message_id: Some("om0".into()),
+            image_locators: images.iter().map(|key| (*key).to_owned()).collect(),
+        },
+        vision: VisionCapability::Supported,
+        max_total_media_bytes: 64,
+        policy: Some(policy),
+    }
+}
+#[tokio::test]
+async fn cold_token_wait_rechecks_policy_before_first_image_download() {
+    let policy = Arc::new(PolicyGate::new());
+    let platform = Arc::new(TokenGatePlatform::new("cold", policy.clone()));
+    let ch = gated_channel(platform.clone(), QuoteFetch::Off).await;
+    let request = gated_request(policy.clone(), &["img1"]);
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(1), platform.hits.notified())
+            .await
+            .expect("token wait");
+        assert_eq!(platform.images.load(SeqCst), 0);
+        policy.set(PolicyState::Stale);
+        platform.go.notify_one();
+    };
+    let (result, ()) = tokio::join!(ch.enrich(request, None), release);
+    assert!(matches!(result, Err(SolenError::Cancelled { .. })));
+    assert_eq!(platform.tokens.load(SeqCst), 1);
+    assert_eq!(platform.images.load(SeqCst), 0);
+    assert_eq!(policy.checks.load(SeqCst), 1);
+}
+#[tokio::test]
+async fn retry_after_401_rechecks_policy_before_second_download() {
+    for allow_after in [PolicyState::Stale, PolicyState::Current] {
+        let policy = Arc::new(PolicyGate::new());
+        let platform = Arc::new(TokenGatePlatform::new("retry", policy.clone()));
+        let ch = gated_channel(platform.clone(), QuoteFetch::Off).await;
+        let request = gated_request(policy.clone(), &["img1"]);
+        let release = async {
+            tokio::time::timeout(Duration::from_secs(1), platform.hits.notified())
+                .await
+                .expect("first download");
+            assert_eq!(platform.images.load(SeqCst), 1);
+            policy.set(allow_after);
+            platform.go.notify_one();
+        };
+        let (result, ()) = tokio::join!(ch.enrich(request, None), release);
+        assert_eq!(platform.tokens.load(SeqCst), 2);
+        assert_eq!(policy.checks.load(SeqCst), 2);
+        if matches!(allow_after, PolicyState::Current) {
+            let outcome = result.expect("second download succeeds");
+            assert!(matches!(
+                outcome.image_blocks.first(),
+                Some(ContentBlock::Image { .. })
+            ));
+            assert_eq!(platform.images.load(SeqCst), 2);
+        } else {
+            assert!(matches!(result, Err(SolenError::Cancelled { .. })));
+            assert_eq!(platform.images.load(SeqCst), 1);
+        }
+    }
+}
+#[tokio::test]
+async fn quote_retry_rechecks_policy_before_second_http_attempt() {
+    for (mode, expect_quote) in [("quote401", false), ("quote401only", true)] {
+        let policy = Arc::new(PolicyGate::new());
+        let platform = Arc::new(TokenGatePlatform::new(mode, policy.clone()));
+        let ch = gated_channel(platform.clone(), QuoteFetch::On).await;
+        let request = gated_request(policy.clone(), &[]);
+        let result = ch.enrich(request, None).await;
+        assert_eq!(platform.tokens.load(SeqCst), 2, "mode={mode}");
+        assert_eq!(platform.images.load(SeqCst), 0, "mode={mode}");
+        if expect_quote {
+            let outcome = result.expect("retry quote succeeds");
+            assert!(outcome.quote.is_some());
+            assert_eq!(platform.quotes.load(SeqCst), 2, "mode={mode}");
+            assert_eq!(policy.checks.load(SeqCst), 2, "mode={mode}");
+        } else {
+            assert!(matches!(result, Err(SolenError::Cancelled { .. })));
+            assert_eq!(platform.quotes.load(SeqCst), 1, "mode={mode}");
+            assert_eq!(policy.checks.load(SeqCst), 2, "mode={mode}");
+        }
+    }
+}

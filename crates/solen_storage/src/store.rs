@@ -142,6 +142,9 @@ pub enum StorageError {
     /// Clock returned an unstorable timestamp.
     #[error("invalid wall clock reading: {0}")]
     Clock(#[from] aster_forge_utils::time::TimestampProblem),
+    /// Storage operation refused because shutdown has begun and the instance is closed.
+    #[error("storage is closed")]
+    Closed,
 }
 
 #[derive(Clone)]
@@ -165,12 +168,17 @@ impl StorageHandles {
     }
 
     async fn close(self) -> Result<(), StorageError> {
-        let reader_res = if self.split_reader {
-            self.reader.close().await.map_err(driver_close_error)
-        } else {
-            Ok(())
+        // Close both pools concurrently so one stuck lease cannot keep the other pool accepting
+        // new operations; each pool rejects new acquisitions as soon as its close starts.
+        let reader_fut = async move {
+            if self.split_reader {
+                self.reader.close().await.map_err(driver_close_error)
+            } else {
+                Ok(())
+            }
         };
-        let writer_res = self.writer.close().await.map_err(driver_close_error);
+        let writer_fut = async move { self.writer.close().await.map_err(driver_close_error) };
+        let (reader_res, writer_res) = tokio::join!(reader_fut, writer_fut);
         reader_res?;
         writer_res
     }
@@ -187,6 +195,10 @@ pub struct SolenStorage {
     ready: Arc<AtomicBool>,
     // In-process monotonic commit revisions so caches can reject stale credentials and policies.
     secret_revision: Arc<AtomicU64>,
+    // In-flight credential commits whose outcome has not yet been applied to `secret_revision`.
+    credential_commits_pending: Arc<AtomicU64>,
+    // Irreversible shutdown gate: once set, every operation on any clone fails closed.
+    closed: Arc<AtomicBool>,
     access_epoch: Arc<AtomicU64>,
     conversation_epochs: Arc<Mutex<BTreeMap<String, u64>>>,
     #[cfg(test)]
@@ -324,6 +336,8 @@ impl SolenStorage {
             _instance_lock: instance_lock,
             ready: Arc::new(AtomicBool::new(true)),
             secret_revision: Arc::new(AtomicU64::new(initial_secret_revision)),
+            credential_commits_pending: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
             access_epoch: Arc::new(AtomicU64::new(0)),
             conversation_epochs: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
@@ -371,6 +385,34 @@ impl SolenStorage {
         self.secret_revision.fetch_max(revision, Ordering::AcqRel);
     }
 
+    /// Irreversibly closes the storage gate and marks readiness false.
+    ///
+    /// Safe to call repeatedly; after the first call every operation on any clone fails closed.
+    pub fn close_gate(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+    }
+
+    fn ensure_open(&self) -> Result<(), SolenError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SolenError::Permanent {
+                component: "storage",
+                detail: "storage_closed".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn begin_credential_commit(&self) {
+        self.credential_commits_pending
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn end_credential_commit(&self) {
+        self.credential_commits_pending
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+
     fn bump_conversation_revision(&self, key: &str) {
         if let Ok(mut epochs) = self.conversation_epochs.lock() {
             let entry = epochs.entry(key.to_owned()).or_insert(0);
@@ -386,6 +428,9 @@ impl SolenStorage {
     /// # Errors
     /// Returns [`StorageError`] on invalid destination path or `SQLite` backup failure.
     pub async fn backup_to(&self, target: &Path) -> Result<PathBuf, StorageError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StorageError::Closed);
+        }
         let validated = validate_backup_target(self.layout.database_path(), target)?;
         if let Some(parent) = validated.parent()
             && !parent.as_os_str().is_empty()
@@ -412,12 +457,15 @@ impl SolenStorage {
         Ok(validated)
     }
 
-    /// Runs `PRAGMA wal_checkpoint(PASSIVE)` on shutdown and closes both writer and reader pools.
+    /// Closes the storage gate, checkpoints `WAL`, and closes both writer and reader pools.
+    ///
+    /// The gate is engaged before any await so surviving clones reject new reads and writes
+    /// immediately even when an outstanding lease delays pool closure past the caller's bound.
     ///
     /// # Errors
     /// Returns [`StorageError`] if checkpointing or closing either pool fails.
     pub async fn checkpoint_and_close(self) -> Result<(), StorageError> {
-        self.ready.store(false, Ordering::Release);
+        self.close_gate();
         let checkpoint_res = self
             .handles
             .writer()
@@ -465,6 +513,7 @@ impl ConversationRepo for SolenStorage {
         key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let row = self
                 .handles
                 .reader()
@@ -486,6 +535,7 @@ impl ConversationRepo for SolenStorage {
         record: &'a ConversationRecord,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if !record
                 .conversation_key
                 .matches_channel_trust_domain(record.channel_kind)
@@ -547,6 +597,7 @@ impl ConversationRepo for SolenStorage {
         state: solen_core::ports::MuteState,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .writer()
@@ -579,6 +630,7 @@ impl ConversationRepo for SolenStorage {
         now: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if !key.matches_channel_trust_domain(channel) {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
@@ -602,6 +654,7 @@ impl ConversationRepo for SolenStorage {
         platform_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             self.handles
                 .reader()
                 .query_one_raw(Statement::from_sql_and_values(
@@ -620,6 +673,7 @@ impl ConversationRepo for SolenStorage {
         message: &'a StoredMessage,
     ) -> BoxFuture<'a, Result<i64, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let message = message.clone();
             with_transaction_retrying(
                 self.handles.writer(),
@@ -671,6 +725,7 @@ impl ConversationRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if limit == 0 {
                 return Ok(Vec::new());
             }
@@ -703,6 +758,7 @@ impl ConversationRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if limit == 0 {
                 return Ok(Vec::new());
             }
@@ -731,12 +787,23 @@ impl ConversationRepo for SolenStorage {
         &self,
         key: &ConversationKey,
     ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+        let open = self.ensure_open();
         let revision = self
             .conversation_epochs
             .lock()
             .ok()
             .map(|epochs| epochs.get(key.as_str()).copied().unwrap_or(0));
-        Box::pin(async move { Ok(revision) })
+        Box::pin(async move {
+            open?;
+            Ok(revision)
+        })
+    }
+    fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+        self.ensure_open().ok()?;
+        self.conversation_epochs
+            .lock()
+            .ok()
+            .map(|epochs| epochs.get(key.as_str()).copied().unwrap_or(0))
     }
 }
 
@@ -747,6 +814,7 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if scope_key.is_official() {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
@@ -764,6 +832,7 @@ impl MemoryRepo for SolenStorage {
         key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<Option<ConversationSummary>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let row = self
                 .handles
                 .reader()
@@ -801,6 +870,7 @@ impl MemoryRepo for SolenStorage {
         summary: &'a ConversationSummary,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let summary = summary.clone();
             with_transaction_retrying(
                 self.handles.writer(),
@@ -842,6 +912,7 @@ impl MemoryRepo for SolenStorage {
         key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let key_str = key.as_str().to_owned();
             with_transaction_retrying(
                 self.handles.writer(),
@@ -868,6 +939,7 @@ impl MemoryRepo for SolenStorage {
 
     fn write_fact<'a>(&'a self, fact: &'a MemoryFact) -> BoxFuture<'a, Result<i64, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if fact.scope_key.is_official() {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
@@ -922,6 +994,7 @@ impl MemoryRepo for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MemoryFact>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if scope_key.is_official() {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
@@ -992,6 +1065,7 @@ impl DedupRepo for SolenStorage {
         seen_unix: i64,
     ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let keys = keys
                 .iter()
                 .cloned()
@@ -1022,6 +1096,7 @@ impl DedupRepo for SolenStorage {
         seen_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let keys = keys.to_vec();
             with_transaction_retrying(self.handles.writer(), &RetryConfig::deadlock(), |Attempt{txn,..}| {
  let keys=keys.clone();
@@ -1041,6 +1116,7 @@ impl DedupRepo for SolenStorage {
         seen_unix: i64,
     ) -> BoxFuture<'a, Result<DedupStatus, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let event_key = event_key.to_owned();
             let inserted = with_transaction_retrying(
                 self.handles.writer(),
@@ -1079,6 +1155,7 @@ impl DedupRepo for SolenStorage {
         seen_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             self.handles.writer().execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "DELETE FROM inbound_dedup WHERE channel_kind = ? AND event_key = ? AND seen_unix = ?",
@@ -1090,6 +1167,7 @@ impl DedupRepo for SolenStorage {
 
     fn prune_before(&self, cutoff_unix: i64) -> BoxFuture<'_, Result<u64, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
@@ -1120,6 +1198,7 @@ pub(crate) const REVOCATION_SCOPE: &str = "channel_revocations";
 impl RevocationStore for SolenStorage {
     fn load_revocations(&self) -> BoxFuture<'_, Result<Vec<(String, i64)>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .reader()
@@ -1151,6 +1230,7 @@ impl RevocationStore for SolenStorage {
         event_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let conversation_key = conversation_key.to_owned();
             let value_json = format!("{event_unix}");
             with_transaction_retrying(
@@ -1196,6 +1276,7 @@ impl ConfigRepo for SolenStorage {
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<JsonValue>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let row = self
                 .handles
                 .reader()
@@ -1227,6 +1308,7 @@ impl ConfigRepo for SolenStorage {
         updated_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let serialized = serde_json::to_string(value).map_err(|err| SolenError::Permanent {
                 component: "storage",
                 detail: format!("failed to serialize setting JSON: {err}"),
@@ -1272,6 +1354,10 @@ impl ConfigRepo for SolenStorage {
 /// the same `SQLite` transaction as the secret write so snapshots observe value and revision together.
 const SECRET_REVISION_SCOPE: &str = "credential_revisions";
 const SECRET_REVISION_KEY: &str = "revision";
+
+/// Revision value exposed while a credential commit is in flight before its outcome is applied
+/// to memory. Token caches must treat this as unstable and refuse to publish refresh results.
+pub(crate) const CREDENTIAL_REVISION_UNSTABLE: u64 = u64::MAX;
 
 fn corrupt_secret_revision() -> SolenError {
     SolenError::Internal {
@@ -1330,10 +1416,13 @@ pub(super) async fn advance_secret_revision(
                     kind: DatabaseErrorKind::IntegrityConstraint,
                     what: "corrupt credential revision",
                 })?;
-            current.checked_add(1).ok_or_else(|| DbError::Inferred {
-                kind: DatabaseErrorKind::IntegrityConstraint,
-                what: "credential revision overflow",
-            })?
+            current
+                .checked_add(1)
+                .filter(|next| *next != CREDENTIAL_REVISION_UNSTABLE)
+                .ok_or_else(|| DbError::Inferred {
+                    kind: DatabaseErrorKind::IntegrityConstraint,
+                    what: "credential revision overflow",
+                })?
         }
         None => 1,
     };
@@ -1365,15 +1454,54 @@ const SECRET_DELETE_SQL: &str = "DELETE FROM secrets WHERE name = ?";
 
 type SecretWriteFuture = Pin<Box<dyn Future<Output = Result<u64, SolenError>> + Send>>;
 
+/// RAII bracket around the credential commit window: armed right before the transaction
+/// callback returns `Ok` (so the boundary's `commit()` is covered) and disarmed once the
+/// outcome and any new revision have been applied to memory. Dropping an unarmed or armed
+/// ticket always clears the in-flight mark so a cancelled attempt can never wedge readers.
+struct CredentialCommitPending {
+    storage: SolenStorage,
+    armed: bool,
+}
+
+impl CredentialCommitPending {
+    const fn new(storage: SolenStorage) -> Self {
+        Self {
+            storage,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        if !self.armed {
+            self.armed = true;
+            self.storage.begin_credential_commit();
+        }
+    }
+
+    fn disarm(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.storage.end_credential_commit();
+        }
+    }
+}
+
+impl Drop for CredentialCommitPending {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 /// Applies the revision from inside the transaction boundary so outcomes that did not commit
 /// (rollback or unknown) never advance the in-memory revision.
 struct SecretCommitEffects {
     storage: SolenStorage,
     revision: Option<u64>,
+    pending: CredentialCommitPending,
 }
 
 impl TransactionEffects for SecretCommitEffects {
-    async fn finish(self, outcome: TransactionOutcome) {
+    async fn finish(mut self, outcome: TransactionOutcome) {
         if outcome.is_committed()
             && let Some(revision) = self.revision
         {
@@ -1385,11 +1513,15 @@ impl TransactionEffects for SecretCommitEffects {
                 gate.hold().await;
             }
             self.storage.apply_secret_revision_value(revision);
+            // Clear only after applying the committed revision so readers never observe a
+            // stable revision that predates an acknowledged commit.
+            self.pending.disarm();
             #[cfg(test)]
             if let Some(gate) = gate.as_ref() {
                 gate.complete();
             }
         }
+        self.pending.disarm();
     }
 }
 
@@ -1501,6 +1633,7 @@ impl SolenStorage {
         args: Vec<SeaValue>,
         updated_unix: i64,
     ) -> Result<u64, SolenError> {
+        self.ensure_open()?;
         let committing = Arc::new(AtomicBool::new(false));
         let database = self.handles.writer().clone();
         let effects_storage = self.clone();
@@ -1512,6 +1645,7 @@ impl SolenStorage {
                 move || SecretCommitEffects {
                     storage: effects_storage.clone(),
                     revision: None,
+                    pending: CredentialCommitPending::new(effects_storage.clone()),
                 },
                 move |Attempt { txn, effects, .. }| {
                     let args = args.clone();
@@ -1528,6 +1662,9 @@ impl SolenStorage {
                             .map_err(driver_db_err)?;
                         let revision = advance_secret_revision(txn, updated_unix).await?;
                         effects.revision = Some(revision);
+                        // Register the in-flight commit before returning Ok so the boundary's
+                        // commit() call is always covered by the unstable marker.
+                        effects.pending.arm();
                         committing.store(true, Ordering::Release);
                         Ok(result.rows_affected())
                     })
@@ -1552,6 +1689,7 @@ impl SecretStore for SolenStorage {
         secret_ref: &'a str,
     ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let parsed = SecretCipher::parse_env_reference(secret_ref).map_err(map_secret_err)?;
             if let Some(env_var) = parsed {
                 return Ok(self.cipher.lookup_env(env_var));
@@ -1598,6 +1736,7 @@ impl SecretStore for SolenStorage {
         updated_unix: i64,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let valid_name = SecretCipher::validate_secret_name(name)
                 .map_err(map_secret_err)?
                 .to_owned();
@@ -1616,11 +1755,15 @@ impl SecretStore for SolenStorage {
     }
 
     fn delete<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
-        Box::pin(async move { self.delete_secret_checked(name).await.map(|_| ()) })
+        Box::pin(async move {
+            self.ensure_open()?;
+            self.delete_secret_checked(name).await.map(|_| ())
+        })
     }
 
     fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .reader()
@@ -1639,6 +1782,10 @@ impl SecretStore for SolenStorage {
     }
 
     fn credential_revision(&self) -> Option<u64> {
+        let pending = self.credential_commits_pending.load(Ordering::Acquire);
+        if pending != 0 {
+            return Some(CREDENTIAL_REVISION_UNSTABLE);
+        }
         Some(self.secret_revision.load(Ordering::Acquire))
     }
 }
@@ -1650,6 +1797,7 @@ impl AccessRuleRepo for SolenStorage {
         principal_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let result = self
                 .writer()
                 .execute_raw(Statement::from_sql_and_values(
@@ -1672,6 +1820,7 @@ impl AccessRuleRepo for SolenStorage {
         principal_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             // Deterministic precedence: exact (scope, principal) > (scope, *) > (*, principal) > (*, *).
             let row = self
                 .handles
@@ -1701,6 +1850,7 @@ impl AccessRuleRepo for SolenStorage {
 
     fn upsert_rule<'a>(&'a self, rule: &'a AccessRule) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let tools_json = serde_json::to_string(&rule.allowed_tools).map_err(|err| {
                 SolenError::Permanent {
                     component: "storage",
@@ -1752,6 +1902,7 @@ impl AccessRuleRepo for SolenStorage {
 
     fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .reader()
@@ -1772,11 +1923,17 @@ impl AccessRuleRepo for SolenStorage {
 
     fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rules = self.list_rules().await?;
             let fingerprint = solen_core::ports::access_rules_fingerprint(&rules);
             let epoch = self.access_epoch.load(Ordering::Acquire);
             Ok(fingerprint ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         })
+    }
+
+    fn sync_access_revision(&self) -> Option<u64> {
+        self.ensure_open().ok()?;
+        Some(self.access_epoch.load(Ordering::Acquire))
     }
 }
 
@@ -1786,6 +1943,7 @@ impl ModelProviderRepo for SolenStorage {
         provider: &'a ModelProviderRecord,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let provider = provider.clone();
             with_transaction_retrying(
                 self.handles.writer(),
@@ -1838,6 +1996,7 @@ impl ModelProviderRepo for SolenStorage {
         &self,
     ) -> BoxFuture<'_, Result<Vec<ModelProviderRecord>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .reader()
@@ -1889,6 +2048,7 @@ impl ReminderStorePort for SolenStorage {
         job: &'a NewScheduledJob,
     ) -> BoxFuture<'a, Result<ScheduledJob, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if job.conversation_key.is_official() {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
@@ -1964,6 +2124,7 @@ impl ReminderStorePort for SolenStorage {
         conversation_key: &'a ConversationKey,
     ) -> BoxFuture<'a, Result<Vec<ScheduledJob>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let rows = self
                 .handles
                 .reader()
@@ -1993,6 +2154,7 @@ impl ReminderStorePort for SolenStorage {
         now_unix: i64,
     ) -> BoxFuture<'a, Result<bool, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             let conv = conversation_key.as_str().to_owned();
             let id = job_id.to_owned();
             with_transaction_retrying(
@@ -2028,6 +2190,7 @@ impl ReminderStorePort for SolenStorage {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<ScheduledJob>, SolenError>> {
         Box::pin(async move {
+            self.ensure_open()?;
             if limit == 0 {
                 return Ok(Vec::new());
             }

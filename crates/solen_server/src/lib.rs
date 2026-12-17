@@ -275,9 +275,10 @@ impl PreparedServer {
 
         self.engine.shutdown(self.shutdown_grace).await;
         self.tool_registry.shutdown().await;
-        // The pools are marked closed as soon as close starts; after draining all owned leases and
-        // tasks only external checked-out readers can still block it, so bound the wait by the
-        // remaining shutdown grace instead of holding the daemon open indefinitely.
+        // Engage the irreversible storage gate before awaiting shutdown so surviving clones
+        // reject new reads and writes even if an external lease outlives the grace window. The
+        // remaining grace only bounds how long the daemon waits for pool closure.
+        self.storage.close_gate();
         let remaining_grace = self
             .shutdown_grace
             .saturating_sub(shutdown_started.elapsed());
@@ -290,7 +291,7 @@ impl PreparedServer {
             Ok(result) => result,
             Err(_elapsed) => {
                 aster_forge_logging::warn!(
-                    "storage close exceeded shutdown grace with outstanding readers"
+                    "storage close incomplete within shutdown grace; close gate engaged, outstanding leases still hold pool closure"
                 );
                 Ok(())
             }

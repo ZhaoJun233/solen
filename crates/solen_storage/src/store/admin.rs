@@ -61,6 +61,7 @@ pub(super) async fn page(
     storage: &SolenStorage,
     query: &ConversationListQuery,
 ) -> Result<ConversationPage, SolenError> {
+    storage.ensure_open()?;
     let limit = page_limit(query.limit)?;
     let mut sql = String::from(
         "SELECT conversation_key, channel_kind, title_masked, persona_id, model_override, pacing_json, muted, last_active_unix FROM conversations WHERE 1=1",
@@ -119,6 +120,7 @@ pub(super) async fn patch(
     key: &ConversationKey,
     patch: &ConversationPatch,
 ) -> Result<Option<ConversationRecord>, SolenError> {
+    storage.ensure_open()?;
     patch.validate(key)?;
     let mut columns = Vec::new();
     let mut args: Vec<Value> = Vec::new();
@@ -176,6 +178,7 @@ impl SolenStorage {
     /// # Errors
     /// Returns a validation or storage failure.
     pub async fn delete_secret_checked(&self, name: &str) -> Result<bool, SolenError> {
+        self.ensure_open()?;
         let name = SecretCipher::validate_secret_name(name)
             .map_err(map_secret_err)?
             .to_owned();

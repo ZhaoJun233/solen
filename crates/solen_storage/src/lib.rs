@@ -1622,6 +1622,131 @@ format = "text"
     }
 
     #[tokio::test]
+    async fn credential_commit_window_exposes_unstable_revision_until_applied() {
+        use crate::store::CREDENTIAL_REVISION_UNSTABLE;
+        use crate::store::test_support::CommitGate;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let mut storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+        let original = SecretValue::new("original");
+        storage.put("fixture", &original, 10).await.expect("seed");
+        let stable = storage.credential_revision().expect("tracked");
+        assert_ne!(stable, CREDENTIAL_REVISION_UNSTABLE);
+
+        let gate = CommitGate::new();
+        storage.set_commit_gate(Some(Arc::clone(&gate)));
+        let mut put = Box::pin(storage.put("fixture", &original, 11));
+        poll_until_commit_gate(put.as_mut(), &gate).await;
+        let durable = durable_credential_revision(&storage).await;
+        assert_eq!(durable, stable + 1);
+        // Durable revision is visible while the in-memory revision is still behind; the
+        // unstable marker must prevent caches from trusting pre-commit observations.
+        assert_eq!(
+            storage.credential_revision(),
+            Some(CREDENTIAL_REVISION_UNSTABLE)
+        );
+        drop(put);
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_completed())
+            .await
+            .expect("commit gate completion");
+        storage.set_commit_gate(None);
+        assert_eq!(storage.credential_revision(), Some(durable));
+
+        // Rejected transactions roll back without exposing or advancing the revision.
+        storage
+            .writer()
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "CREATE TRIGGER fail_rev BEFORE UPDATE ON settings \
+                 WHEN OLD.scope_key='credential_revisions' \
+                 BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+            ))
+            .await
+            .expect("trigger");
+        assert!(storage.put("fixture", &original, 12).await.is_err());
+        assert!(storage.delete("fixture").await.is_err());
+        assert_eq!(storage.credential_revision(), Some(durable));
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn close_gate_rejects_new_operations_before_pool_shutdown_completes() {
+        use aster_forge_db::transaction::{begin_write, rollback};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+        let survivor = storage.clone();
+        let rule = AccessRule {
+            scope_key: "feishu:group:room".to_owned(),
+            principal_id: "*".to_owned(),
+            role: PrincipalRole::Member,
+            direct_allowlisted: false,
+            allowed_tools: Vec::new(),
+            updated_unix: 100,
+        };
+        survivor.upsert_rule(&rule).await.expect("seed rule");
+        assert_eq!(survivor.list_rules().await.expect("read rules").len(), 1);
+
+        // Hold the sole writer connection so close blocks after engaging the gate.
+        let held = begin_write(storage.writer()).await.expect("hold writer");
+        let closer = storage.clone();
+        let close_task = tokio::spawn(async move { closer.checkpoint_and_close().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while survivor.list_rules().await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("close gate engaged while writer lease is held");
+        assert!(survivor.list_rules().await.is_err());
+        let write = AccessRule {
+            principal_id: "ou_other".to_owned(),
+            ..rule.clone()
+        };
+        assert!(survivor.upsert_rule(&write).await.is_err());
+        assert!(survivor.resolve("fixture").await.is_err());
+        assert!(!survivor.is_ready());
+
+        rollback(held).await.expect("release writer");
+        tokio::time::timeout(std::time::Duration::from_secs(5), close_task)
+            .await
+            .expect("close bounded")
+            .expect("close join")
+            .expect("close result");
+        assert!(survivor.upsert_rule(&write).await.is_err());
+        assert!(survivor.list_rules().await.is_err());
+        assert!(matches!(
+            survivor
+                .backup_to(&tmp.path().join("rejected-backup.db"))
+                .await,
+            Err(StorageError::Closed)
+        ));
+    }
+
+    #[tokio::test]
     async fn credential_revision_survives_reopen() {
         let tmp = TempDir::new().expect("tempdir");
         let cfg = StorageConfig {

@@ -2292,3 +2292,399 @@ mod r7_shutdown_admission {
         engine.shutdown(Duration::from_millis(10)).await;
     }
 }
+
+mod r8_sync_policy_gate {
+    use super::*;
+    use solen_core::policy::ToolMutability;
+    use solen_core::ports::{
+        AccessRule, AccessRuleRepo, ConversationRecord, LlmToolCall, MuteState, StoredMessage,
+        ToolCallContext, ToolName, ToolOutput, ToolSpec,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::time::timeout;
+
+    struct SyncAccess {
+        repos: Arc<InMemoryRepos>,
+        armed: AtomicBool,
+        count: AtomicUsize,
+        hit: Notify,
+        go: Notify,
+    }
+    impl AccessRuleRepo for SyncAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            self.repos.resolve_access(key, principal)
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert_rule(rule)
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            self.repos.list_rules()
+        }
+        fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
+            Box::pin(async move {
+                if self.armed.load(SeqCst) && self.count.fetch_add(1, SeqCst) == 2 {
+                    self.armed.store(false, SeqCst);
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                self.repos.access_revision().await
+            })
+        }
+        fn sync_access_revision(&self) -> Option<u64> {
+            self.repos.sync_access_revision()
+        }
+    }
+
+    struct SyncConversations {
+        repos: Arc<InMemoryRepos>,
+    }
+    impl ConversationRepo for SyncConversations {
+        fn get<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+            self.repos.get(key)
+        }
+        fn upsert<'a>(
+            &'a self,
+            record: &'a ConversationRecord,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert(record)
+        }
+        fn set_muted<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            state: MuteState,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.set_muted(key, state)
+        }
+        fn touch<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            channel: ChannelKind,
+            title: String,
+            now: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.touch(key, channel, title, now)
+        }
+        fn has_platform_message<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            self.repos.has_platform_message(key, platform_id)
+        }
+        fn append_message<'a>(
+            &'a self,
+            message: &'a StoredMessage,
+        ) -> BoxFuture<'a, Result<i64, SolenError>> {
+            self.repos.append_message(message)
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.repos.recent_messages(key, limit)
+        }
+        fn messages_after<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            after_id: i64,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.repos.messages_after(key, after_id, limit)
+        }
+        fn conversation_revision(
+            &self,
+            key: &ConversationKey,
+        ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+            self.repos.conversation_revision(key)
+        }
+        fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+            self.repos.sync_conversation_revision(key)
+        }
+    }
+
+    struct PausingTools {
+        reads: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+        hit: Notify,
+        go: Notify,
+    }
+    impl ToolRegistryPort for PausingTools {
+        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
+            vec![
+                ToolSpec {
+                    name: ToolName::parse("read_secret").expect("valid tool"),
+                    description: "Read-only synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::ReadOnly,
+                    timeout_ms: 5_000,
+                },
+                ToolSpec {
+                    name: ToolName::parse("mutate_secret").expect("valid tool"),
+                    description: "Mutating synthetic tool".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    mutability: ToolMutability::Mutating,
+                    timeout_ms: 5_000,
+                },
+            ]
+        }
+        fn list_for_scope_versioned(
+            &self,
+            key: &ConversationKey,
+            role: PrincipalRole,
+        ) -> (u64, Vec<ToolSpec>) {
+            (23, self.list_for_scope(key, role))
+        }
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            tool_name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            Box::pin(async move {
+                self.calls.lock().expect("calls").push(tool_name.to_owned());
+                if tool_name == "read_secret" && self.reads.fetch_add(1, SeqCst) == 0 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                Ok(ToolOutput {
+                    content: format!("ran:{tool_name}"),
+                    is_error: false,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    struct TwoToolLlm {
+        calls: AtomicUsize,
+        write: bool,
+    }
+    impl LlmProviderPort for TwoToolLlm {
+        fn provider_id(&self) -> &'static str {
+            "r8-two-tool"
+        }
+        fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+            VisionCapability::Supported
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                let turn = self.calls.fetch_add(1, SeqCst);
+                let tool_calls = if turn == 0 {
+                    let names: &[&str] = if self.write {
+                        &["read_secret", "mutate_secret"]
+                    } else {
+                        &["read_secret", "read_secret"]
+                    };
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| LlmToolCall {
+                            call_id: format!("c{index}"),
+                            tool_name: (*name).to_owned(),
+                            arguments: serde_json::json!({}),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(LlmResponse {
+                    provider_id: "r8-two-tool".to_owned(),
+                    model: request.model_alias.clone(),
+                    text: "answer".to_owned(),
+                    tool_calls,
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ToolMode {
+        Read,
+        Write,
+    }
+
+    struct Harness {
+        repos: Arc<InMemoryRepos>,
+        key: ConversationKey,
+        access: Arc<SyncAccess>,
+        registry: Arc<PausingTools>,
+        llm: Arc<TwoToolLlm>,
+        engine: EngineRuntime,
+    }
+
+    async fn harness(mode: ToolMode) -> Harness {
+        let repos = Arc::new(InMemoryRepos::default());
+        let key = ConversationKey::parse(BATCH_SCOPE).expect("key");
+        repos
+            .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+            .await
+            .expect("touch");
+        replace_rules(
+            &repos,
+            vec![batch_rule(
+                "user-a",
+                PrincipalRole::Admin,
+                vec!["read_secret", "mutate_secret"],
+            )],
+        );
+        let access = Arc::new(SyncAccess {
+            repos: repos.clone(),
+            armed: AtomicBool::new(false),
+            count: AtomicUsize::default(),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let conversations = Arc::new(SyncConversations {
+            repos: repos.clone(),
+        });
+        let registry = Arc::new(PausingTools {
+            reads: AtomicUsize::default(),
+            calls: Mutex::new(Vec::new()),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let llm = Arc::new(TwoToolLlm {
+            calls: AtomicUsize::default(),
+            write: matches!(mode, ToolMode::Write),
+        });
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            access.clone(),
+            repos.clone(),
+        ));
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            max_read_tool_concurrency: 1,
+            ..EngineSettings::default()
+        };
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let tools: Arc<dyn ToolRegistryPort> = registry.clone();
+        let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
+        let conversations_port: Arc<dyn ConversationRepo> = conversations.clone();
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard,
+            Arc::new(EnginePorts {
+                conversations: conversations_port,
+                memory: repos.clone(),
+                llm: llm_port,
+                channels: BTreeMap::from([(
+                    ChannelKind::Local,
+                    repos.clone() as Arc<dyn ChannelOutboundPort>,
+                )]),
+                tools: Some(tools),
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        Harness {
+            repos,
+            key,
+            access,
+            registry,
+            llm,
+            engine,
+        }
+    }
+
+    async fn run(mode: ToolMode, change: &str) {
+        let h = harness(mode).await;
+        assert_eq!(
+            h.engine
+                .admit_webhook(batch_request(
+                    "a",
+                    "user-a",
+                    "prompt_a",
+                    MentionKind::Addressed,
+                    Attachment::None,
+                ))
+                .await
+                .expect("admit"),
+            Outcome::Accepted
+        );
+        timeout(Duration::from_secs(2), h.registry.hit.notified())
+            .await
+            .expect("first read started");
+        h.access.armed.store(true, SeqCst);
+        h.registry.go.notify_one();
+        timeout(Duration::from_secs(2), h.access.hit.notified())
+            .await
+            .expect("last policy read started");
+        match change {
+            "mute" => h
+                .repos
+                .set_muted(&h.key, MuteState::Muted)
+                .await
+                .expect("mute"),
+            "deny" => replace_rules(
+                &h.repos,
+                vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+            ),
+            _ => {}
+        }
+        h.access.go.notify_one();
+        timeout(Duration::from_secs(2), async {
+            while h.llm.calls.load(SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tool loop finished");
+        timeout(
+            Duration::from_secs(2),
+            h.engine.shutdown(Duration::from_secs(2)),
+        )
+        .await
+        .expect("shutdown");
+        let calls = h.registry.calls.lock().expect("calls").clone();
+        let expected: &[&str] = match (matches!(mode, ToolMode::Write), change) {
+            (true, "control") => &["read_secret", "mutate_secret"],
+            (false, "control") => &["read_secret", "read_secret"],
+            _ => &["read_secret"],
+        };
+        assert_eq!(calls, expected, "change={change}");
+        assert_eq!(h.engine.active_actor_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_gate_blocks_read_after_last_access_read() {
+        run(ToolMode::Read, "control").await;
+        run(ToolMode::Read, "mute").await;
+        run(ToolMode::Read, "deny").await;
+    }
+    #[tokio::test]
+    async fn sync_gate_blocks_write_after_last_access_read() {
+        run(ToolMode::Write, "control").await;
+        run(ToolMode::Write, "mute").await;
+        run(ToolMode::Write, "deny").await;
+    }
+}

@@ -1168,10 +1168,17 @@ impl ConversationPolicy {
 }
 
 #[derive(Clone)]
+struct SyncTokens {
+    access: Option<u64>,
+    conversation: Option<u64>,
+}
+
+#[derive(Clone)]
 struct PolicySnapshot {
     access_revision: u64,
     conversation_revision: Option<u64>,
     conversation: ConversationPolicy,
+    sync: Option<Box<SyncTokens>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1254,7 +1261,55 @@ async fn policy_snapshot_current_parts(
         return Ok(false);
     }
     let access_after = ingress.access_revision(Some(cancel)).await?;
-    Ok(access_after == snapshot.access_revision)
+    if access_after != snapshot.access_revision {
+        return Ok(false);
+    }
+    // Repositories without a zero-await conversation token must re-read the view after the last
+    // async await so a mute committed while that access read was suspended cannot be missed.
+    if snapshot
+        .sync
+        .as_deref()
+        .is_none_or(|sync| sync.conversation.is_none())
+    {
+        let view_final = load_conversation_view_with(conversations, key, Some(cancel)).await?;
+        if !view_matches_snapshot(&view_final, snapshot) {
+            return Ok(false);
+        }
+    }
+    Ok(policy_sync_revisions_current(
+        ingress,
+        conversations,
+        key,
+        snapshot,
+    ))
+}
+
+/// Zero-await policy gate: double-read both repositories' sync revisions so a commit on the
+/// other repository during any earlier await cannot be accepted as a consistent snapshot.
+/// Repositories without a sync token fall back to the final conversation view re-read above.
+fn policy_sync_revisions_current(
+    ingress: &IngressGuard,
+    conversations: &dyn ConversationRepo,
+    key: &ConversationKey,
+    snapshot: &PolicySnapshot,
+) -> bool {
+    let Some(sync) = snapshot.sync.as_deref() else {
+        return true;
+    };
+    let access_before = ingress.sync_access_revision();
+    let conversation_before = conversations.sync_conversation_revision(key);
+    let access_after = ingress.sync_access_revision();
+    let conversation_after = conversations.sync_conversation_revision(key);
+    sync_token_matches(sync.access, access_before, access_after)
+        && sync_token_matches(sync.conversation, conversation_before, conversation_after)
+}
+
+fn sync_token_matches(expected: Option<u64>, before: Option<u64>, after: Option<u64>) -> bool {
+    match (expected, before, after) {
+        (Some(expected), Some(before), Some(after)) => before == expected && after == expected,
+        (Some(_), _, _) => false,
+        (None, _, _) => true,
+    }
 }
 
 fn view_matches_snapshot(view: &ConversationView, snapshot: &PolicySnapshot) -> bool {
@@ -1528,6 +1583,8 @@ async fn consistent_policy_snapshot(
     cancel: &CancellationToken,
 ) -> Result<Option<(ConversationView, PolicySnapshot)>, SolenError> {
     for _ in 0..MAX_POLICY_ATTEMPTS {
+        let sync_access_before = shared.ingress.sync_access_revision();
+        let sync_conversation_before = shared.ports.conversations.sync_conversation_revision(key);
         let before_view = load_conversation_view(shared, key, Some(cancel)).await?;
         let access_before = shared.ingress.access_revision(Some(cancel)).await?;
         if revalidate_batch(shared, batch).await? == RevalidateOutcome::Cancelled {
@@ -1540,10 +1597,24 @@ async fn consistent_policy_snapshot(
         if access_before != access_after || before_view != after_view {
             continue;
         }
+        let sync_access_after = shared.ingress.sync_access_revision();
+        let sync_conversation_after = shared.ports.conversations.sync_conversation_revision(key);
+        // Snapshot tokens are only adopted when neither repository mutated across the async reads.
+        if sync_access_before != sync_access_after
+            || sync_conversation_before != sync_conversation_after
+        {
+            continue;
+        }
         let snapshot = PolicySnapshot {
             access_revision: access_after,
             conversation_revision: after_view.revision,
             conversation: after_view.policy(),
+            sync: (sync_access_after.is_some() || sync_conversation_after.is_some()).then(|| {
+                Box::new(SyncTokens {
+                    access: sync_access_after,
+                    conversation: sync_conversation_after,
+                })
+            }),
         };
         return Ok(Some((after_view, snapshot)));
     }

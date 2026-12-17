@@ -22,11 +22,13 @@ use solen_core::{
 };
 use std::{
     future::Future,
+    io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
+use tokio_tungstenite::tungstenite::Bytes;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -350,6 +352,51 @@ impl Response {
     }
 }
 pub(super) type SendGate<'a> = &'a (dyn Fn() -> Result<(), SolenError> + Send + Sync);
+// Request payload is only released to hyper's connection task after a synchronous
+// revocation/deadline check inside `poll_frame`, which runs before headers are flushed.
+struct GatedBody {
+    payload: Option<Bytes>,
+    len: u64,
+    slot: Arc<PassiveTriggerSlot>,
+    clock: Arc<dyn TimeSource>,
+}
+impl GatedBody {
+    fn new(payload: Vec<u8>, slot: Arc<PassiveTriggerSlot>, clock: Arc<dyn TimeSource>) -> Self {
+        Self {
+            len: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            payload: Some(Bytes::from(payload)),
+            slot,
+            clock,
+        }
+    }
+}
+impl http_body::Body for GatedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let Some(payload) = self.payload.take() else {
+            return Poll::Ready(None);
+        };
+        let now = crate::read_now_unix(self.clock.as_ref());
+        if self.slot.revoked_token().is_cancelled() || now >= self.slot.deadline() {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "trigger_inactive",
+            ))));
+        }
+        Poll::Ready(Some(Ok(http_body::Frame::data(payload))))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.payload.is_none()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        let len = if self.payload.is_some() { self.len } else { 0 };
+        http_body::SizeHint::with_exact(len)
+    }
+}
 /// Parks the request future in its slot so revocation can drop it synchronously before the
 /// connection task polls the response callback, linearizing authorization with the first write.
 struct GuardedSend<'a> {
@@ -511,7 +558,19 @@ impl QqOfficialChannel {
         if let Some(check) = gate {
             check().map_err(Failure::Denied)?;
         }
-        let mut req = client.post(url.as_str()).json(body);
+        let mut req = if let Some(slot) = slot {
+            let payload = serde_json::to_vec(body).map_err(|_error| Failure::Denied(failed()))?;
+            client
+                .post(url.as_str())
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(reqwest::Body::wrap(GatedBody::new(
+                    payload,
+                    Arc::clone(slot),
+                    Arc::clone(&self.deps.clock),
+                )))
+        } else {
+            client.post(url.as_str()).json(body)
+        };
         if let Some(t) = token {
             req = req.header(http::header::AUTHORIZATION, format!("QQBot {}", t.expose()));
         }

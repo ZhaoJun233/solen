@@ -280,6 +280,10 @@ impl IngressGuard {
             None => revision.await,
         }
     }
+
+    pub(crate) fn sync_access_revision(&self) -> Option<u64> {
+        self.access_repo.sync_access_revision()
+    }
     pub(crate) fn memory_dedup_contains(
         &self,
         channel: ChannelKind,

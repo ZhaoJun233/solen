@@ -1631,3 +1631,152 @@ mod r7_queued_deadline {
         }
     }
 }
+
+mod first_write_gate {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    struct LoopbackDns;
+    impl crate::ImageDnsResolver for LoopbackDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<std::net::SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move {
+                Ok(vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))])
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum OutcomeMode {
+        Valid,
+        Expire,
+        Revoke,
+    }
+
+    async fn prepared(key: &str) -> (QqOfficialChannel, Arc<Fixture>, TcpListener) {
+        let (mut ch, f) = setup();
+        ack(&ch, &event(key, "a", NOW), 0).await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 7200)) })
+            .await
+            .unwrap();
+        (ch, f, listener)
+    }
+
+    fn outbound(key: &str) -> OutboundMessage {
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(key).unwrap();
+        message
+    }
+
+    // Keeps a valid slot at 3599s, arms the queued request inside the hyper connection task, then
+    // changes slot state without ever calling `slot.check`. The peer observes whether the first
+    // write still reaches the loopback socket.
+    async fn exchange(key: &str, mode: OutcomeMode) -> (usize, Option<DeliveryStatus>) {
+        let (ch, f, listener) = prepared(key).await;
+        f.now.store(NOW + 3599, SeqCst);
+        let message = outbound(key);
+        let mut tx = ch.send_with_receipt(&message, None);
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        let mut buf = [0_u8; 4096];
+        assert!(
+            timeout(Duration::from_millis(20), io.peek(&mut buf))
+                .await
+                .is_err()
+        );
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        assert!(matches!(
+            io.try_read(&mut buf),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        match mode {
+            OutcomeMode::Valid => {}
+            OutcomeMode::Expire => f.now.store(NOW + 3600, SeqCst),
+            OutcomeMode::Revoke => {
+                let kind = if key == DM {
+                    "FRIEND_DEL"
+                } else {
+                    "GROUP_DEL_ROBOT"
+                };
+                ack(
+                    &ch,
+                    &json!({"op":0,"t":kind,"d":{"timestamp":NOW+1,"openid":"u","group_openid":"g"}}),
+                    0,
+                )
+                .await;
+            }
+        }
+        let stdio = io.into_std().unwrap();
+        stdio.set_nonblocking(false).unwrap();
+        stdio
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(matches!(
+            stdio.peek(&mut buf),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        ));
+        stdio.set_nonblocking(true).unwrap();
+        let mut io = tokio::net::TcpStream::from_std(stdio).unwrap();
+        tokio::task::yield_now().await;
+        let wire = async {
+            let n = io.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return 0;
+            }
+            assert!(buf.get(..n).unwrap().starts_with(b"POST "));
+            io.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}",
+            )
+            .await
+            .unwrap();
+            1
+        };
+        let (reply, posts) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+            .await
+            .unwrap();
+        (posts, reply.ok().map(|receipt| receipt.status))
+    }
+
+    #[tokio::test]
+    async fn queued_send_denied_at_first_write_without_slot_check() {
+        for key in [DM, GROUP] {
+            for mode in [OutcomeMode::Expire, OutcomeMode::Revoke] {
+                let (posts, status) = exchange(key, mode).await;
+                assert_eq!(posts, 0);
+                assert_eq!(status, Some(DeliveryStatus::Uncertain));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_send_before_deadline_delivers_at_first_write() {
+        for key in [DM, GROUP] {
+            let (posts, status) = exchange(key, OutcomeMode::Valid).await;
+            assert_eq!(posts, 1);
+            assert_eq!(status, Some(DeliveryStatus::Delivered));
+        }
+    }
+}

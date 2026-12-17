@@ -17,6 +17,12 @@ pub(crate) struct IssuedToken {
     pub generation: u64,
 }
 type Output = Result<IssuedToken, SolenError>;
+/// Storage exposes this sentinel revision while a credential commit is in flight and its
+/// outcome has not been applied to memory. It must never be cached, matched, or published.
+const CREDENTIAL_REVISION_UNSTABLE: u64 = u64::MAX;
+fn is_unstable_revision(revision: Option<u64>) -> bool {
+    revision == Some(CREDENTIAL_REVISION_UNSTABLE)
+}
 /// Result published to waiters bound to the credential fingerprint and hard expiry of the flight.
 #[derive(Clone)]
 struct FlightResult {
@@ -136,9 +142,14 @@ impl SingleflightTokenCache {
             // Re-read under the state lock so a revision that advanced after the bracketing read
             // cannot be recorded as observed with a stale snapshot.
             let rev_locked = self.store_revision();
-            if rev_before != rev_after || rev_after != rev_locked {
-                // A credential commit raced with this read; drop any cached identity state and
-                // re-read instead of trusting a possibly pre-commit snapshot.
+            if is_unstable_revision(rev_before)
+                || is_unstable_revision(rev_after)
+                || is_unstable_revision(rev_locked)
+                || rev_before != rev_after
+                || rev_after != rev_locked
+            {
+                // A credential commit is in flight or raced with this read; drop any cached
+                // identity state and re-read instead of trusting a possibly pre-commit snapshot.
                 if inner.fingerprint.is_some() || inner.credential_revision.is_some() {
                     inner.credential_epoch = inner.credential_epoch.saturating_add(1);
                 }
@@ -184,9 +195,12 @@ impl SingleflightTokenCache {
             let election = {
                 let mut inner = self.lock();
                 let now = read_now_unix(self.clock.as_ref());
-                let revision_current = self.store_revision() == inner.credential_revision;
+                let store_revision = self.store_revision();
+                let revision_current = store_revision == inner.credential_revision
+                    && !is_unstable_revision(store_revision);
                 if !revision_current
-                    && matches!(&inner.state, State::Cached(..) | State::Backoff(..))
+                    && (is_unstable_revision(store_revision)
+                        || matches!(&inner.state, State::Cached(..) | State::Backoff(..)))
                 {
                     // The store advanced past the state this observation produced; do not serve
                     // it, re-observe under a fresh synchronous revision instead.
@@ -275,6 +289,7 @@ impl SingleflightTokenCache {
             && generation == inner.generation
             && inner.credential_epoch == expected_epoch
             && inner.credential_revision == expected_revision
+            && !is_unstable_revision(store_revision)
             && store_revision == expected_revision
             && fingerprint_matches
     }
@@ -318,6 +333,10 @@ impl SingleflightTokenCache {
     ) -> Output {
         let mut inner = self.lock();
         let store_revision = self.store_revision();
+        if is_unstable_revision(store_revision) {
+            inner.state = State::Empty;
+            return Err(denied());
+        }
         if !matches!(&inner.state,State::InFlight(tx) if tx.same_channel(&leader.tx)) {
             return Err(denied());
         }
@@ -356,8 +375,10 @@ impl SingleflightTokenCache {
             inner.state = State::Backoff(now.saturating_add(2), error.clone());
         }
         // Publication permission: the revision must still be the committed one at the moment the
-        // flight result becomes visible, so waiters never receive a token across a commit.
-        if self.store_revision() != credential_revision {
+        // flight result becomes visible, so waiters never receive a token across a commit or while
+        // a commit is in flight.
+        let publish_revision = self.store_revision();
+        if is_unstable_revision(publish_revision) || publish_revision != credential_revision {
             inner.state = State::Empty;
             return Err(denied());
         }
@@ -1068,6 +1089,114 @@ mod credential_revision_tests {
         assert_eq!(token.generation, 1);
         assert_eq!(token.value.expose(), "fresh");
         assert_eq!(refreshes.load(SeqCst), 1);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
+
+    struct UnstableRevision {
+        value: Mutex<Option<String>>,
+        version: AtomicU64,
+        unstable: AtomicBool,
+    }
+    impl UnstableRevision {
+        fn new(value: &str) -> Arc<Self> {
+            Arc::new(Self {
+                value: Mutex::new(Some(value.to_owned())),
+                version: AtomicU64::new(1),
+                unstable: AtomicBool::new(false),
+            })
+        }
+    }
+    impl TimeSource for UnstableRevision {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(0, 0).unwrap()
+        }
+    }
+    impl SecretStore for UnstableRevision {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+            Box::pin(async move { Ok(self.value.lock().unwrap().clone().map(SecretValue::new)) })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a SecretValue,
+            _: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn credential_revision(&self) -> Option<u64> {
+            if self.unstable.load(SeqCst) {
+                Some(u64::MAX)
+            } else {
+                Some(self.version.load(SeqCst))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unstable_commit_marker_rejects_inflight_result_until_revision_stable() {
+        let source = UnstableRevision::new("original");
+        let cache = SingleflightTokenCache::new(
+            (
+                ChannelKind::Feishu,
+                "app".into(),
+                "https://example.com".into(),
+            ),
+            "k".into(),
+            source.clone(),
+            source.clone(),
+        );
+        let gate = Notify::new();
+        let mut leader = Box::pin(cache.get(|_, _| async {
+            gate.notified().await;
+            Ok((SecretValue::new("stale"), 500))
+        }));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        // Commit is durably visible (new value and revision) but its outcome is not applied yet.
+        source.unstable.store(true, SeqCst);
+        source.value.lock().unwrap().replace("rotated".into());
+        source.version.store(2, SeqCst);
+        gate.notify_one();
+        let rejected = timeout(LIMIT, &mut leader).await.expect("bounded");
+        assert!(rejected.is_err());
+        assert!(matches!(cache.lock().state, State::Empty));
+
+        // A caller starting while the commit is unstable is denied without running refresh.
+        let fresh_refreshes = AtomicUsize::new(0);
+        let blocked = timeout(
+            LIMIT,
+            cache.get(|_, _| {
+                fresh_refreshes.fetch_add(1, SeqCst);
+                async { Ok((SecretValue::new("fresh"), 500)) }
+            }),
+        )
+        .await
+        .expect("bounded");
+        assert!(blocked.is_err());
+        assert_eq!(fresh_refreshes.load(SeqCst), 0);
+
+        // Once the outcome is applied to memory, a fresh observation sees the new revision.
+        source.unstable.store(false, SeqCst);
+        let token = timeout(
+            LIMIT,
+            cache.get(|_, secret| async move {
+                assert_eq!(secret.expose(), "rotated");
+                Ok((SecretValue::new("fresh"), 500))
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("fresh token after commit settles");
+        assert_eq!(token.value.expose(), "fresh");
+        assert_eq!(token.generation, 1);
         assert!(!matches!(cache.lock().state, State::InFlight(_)));
     }
 }

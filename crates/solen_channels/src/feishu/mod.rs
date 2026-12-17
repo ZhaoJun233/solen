@@ -19,7 +19,7 @@ use solen_core::{
     channel::ChannelKind,
     config::FeishuConfig,
     content::{BoundedImage, ContentBlock},
-    error::SolenError,
+    error::{ErrorKind, SolenError},
     ports::{
         AdmissionCommitHook, BoxFuture, CancelTokenPort, ChannelOutboundPort, DeliveryStatus,
         EnrichmentOutcome, EnrichmentPolicyPort, EnrichmentRequest,
@@ -110,6 +110,21 @@ async fn enrichment_policy_current(
         Some(policy) => policy.is_current().await,
         None => Ok(true),
     }
+}
+// Every authenticated HTTP attempt is preceded by this check after token acquisition so a
+// policy change committed while waiting for a token or between retries aborts before side effects.
+async fn ensure_enrichment_policy_current(
+    policy: Option<&dyn EnrichmentPolicyPort>,
+) -> Result<(), SolenError> {
+    if enrichment_policy_current(policy).await? {
+        Ok(())
+    } else {
+        Err(stopped())
+    }
+}
+enum FetchFailure {
+    Unavailable(&'static str),
+    Aborted(SolenError),
 }
 fn ok(msg: &str) -> WebhookResponse {
     WebhookResponse {
@@ -451,10 +466,19 @@ impl FeishuChannel {
             .await
     }
     async fn api(&self, path: &str, body: Option<&Value>) -> Result<Value, SolenError> {
+        self.api_with_policy(path, body, None).await
+    }
+    async fn api_with_policy(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        policy: Option<&dyn EnrichmentPolicyPort>,
+    ) -> Result<Value, SolenError> {
         let mut refreshed = false;
         let mut retried = false;
         loop {
             let token = self.token().await?;
+            ensure_enrichment_policy_current(policy).await?;
             let (status, v) = self.http(path, body, Some(&token.value)).await?;
             let code = v.get("code").and_then(Value::as_i64);
             if !refreshed
@@ -505,11 +529,20 @@ impl FeishuChannel {
         key: &str,
         limit: usize,
         cancel: Option<&dyn CancelTokenPort>,
-    ) -> Result<BoundedImage, &'static str> {
+        policy: Option<&dyn EnrichmentPolicyPort>,
+    ) -> Result<BoundedImage, FetchFailure> {
         let base = self.endpoint.base();
         let url = format!("{base}/open-apis/im/v1/messages/{mid}/resources/{key}?type=image");
         for attempt in 0..=1 {
-            let token = self.token().await.map_err(|_error| "unavailable")?;
+            let token = self
+                .token()
+                .await
+                .map_err(|_error| FetchFailure::Unavailable("unavailable"))?;
+            // Recheck after every token acquisition, including the 401 retry, so a policy change
+            // committed while waiting for a token blocks the download before it starts.
+            ensure_enrichment_policy_current(policy)
+                .await
+                .map_err(FetchFailure::Aborted)?;
             match self
                 .deps
                 .images
@@ -519,11 +552,13 @@ impl FeishuChannel {
                 Err(ImageFetchError::HttpStatus { status: 401 }) if attempt == 0 => {
                     self.tokens.invalidate_generation(token.generation);
                 }
-                Err(error) => return Err(error.safe_degrade_reason()),
+                Err(error) => {
+                    return Err(FetchFailure::Unavailable(error.safe_degrade_reason()));
+                }
                 Ok(image) => return Ok(image),
             }
         }
-        Err("unavailable")
+        Err(FetchFailure::Unavailable("unavailable"))
     }
     async fn enrich_inner(
         &self,
@@ -547,13 +582,18 @@ impl FeishuChannel {
         let mut out = EnrichmentOutcome::default();
         if let Some(parent) = spec.quote_message_id {
             let preview = if self.config.fetch_quote_context {
-                if !enrichment_policy_current(policy.as_deref()).await? {
-                    return Err(stopped());
-                }
-                self.api(&format!("/open-apis/im/v1/messages/{parent}"), None)
+                match self
+                    .api_with_policy(
+                        &format!("/open-apis/im/v1/messages/{parent}"),
+                        None,
+                        policy.as_deref(),
+                    )
                     .await
-                    .ok()
-                    .and_then(|v| protocol::preview(&v, &parent, &binding.chat))
+                {
+                    Ok(v) => protocol::preview(&v, &parent, &binding.chat),
+                    Err(err) if err.kind() == ErrorKind::Cancelled => return Err(err),
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -564,14 +604,15 @@ impl FeishuChannel {
         }
         let mut lease = self.deps.budget.begin_turn(max_total_media_bytes);
         for key in spec.image_locators {
-            // Each download is a separate side effect: policy may have changed since the last one.
-            if !enrichment_policy_current(policy.as_deref()).await? {
-                return Err(stopped());
-            }
+            // Each download is a separate side effect; fetch rechecks policy after every token
+            // acquisition, so a stale policy aborts the whole enrichment before downloading.
             let reason = if vision != VisionCapability::Supported {
                 "model_no_vision"
             } else if let Some(reservation) = lease.reserve(self.config.max_image_bytes) {
-                match self.fetch(mid, &key, reservation.limit(), cancel).await {
+                match self
+                    .fetch(mid, &key, reservation.limit(), cancel, policy.as_deref())
+                    .await
+                {
                     Ok(image) => {
                         let len = image.bytes().len();
                         reservation.commit(len).ok_or_else(denied)?;
@@ -579,7 +620,8 @@ impl FeishuChannel {
                         out.image_blocks.push(ContentBlock::Image { image });
                         continue;
                     }
-                    Err(reason) => reason,
+                    Err(FetchFailure::Aborted(err)) => return Err(err),
+                    Err(FetchFailure::Unavailable(reason)) => reason,
                 }
             } else {
                 "media_budget_exhausted"

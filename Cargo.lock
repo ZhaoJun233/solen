@@ -3365,6 +3365,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "http-body",
  "reqwest",
  "serde",
  "serde_json",

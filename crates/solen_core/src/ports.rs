@@ -117,6 +117,15 @@ pub trait ConversationRepo: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Zero-await revision token for last-moment policy gates paired with the async revision.
+    ///
+    /// Returns `None` when the repository cannot expose an atomic in-memory token; callers must
+    /// then rely on the asynchronous revision alone. Implementations must return a token that
+    /// changes on every committed metadata mutation observed by this repository instance.
+    fn sync_conversation_revision(&self, _key: &ConversationKey) -> Option<u64> {
+        None
+    }
+
     /// Loads a conversation record if present.
     fn get<'a>(
         &'a self,
@@ -501,6 +510,16 @@ pub trait AccessRuleRepo: Send + Sync {
             let rules = self.list_rules().await?;
             Ok(access_rules_fingerprint(&rules))
         })
+    }
+
+    /// Zero-await revision token for last-moment policy gates paired with the async revision.
+    ///
+    /// Returns `None` when the repository cannot expose an atomic in-memory token; callers must
+    /// then rely on the asynchronous revision alone. Tokens are opaque and only compared for
+    /// equality against an earlier token from the same instance; every committed rule mutation
+    /// must advance them.
+    fn sync_access_revision(&self) -> Option<u64> {
+        None
     }
 }
 
