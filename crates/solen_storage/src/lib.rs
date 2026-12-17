@@ -1488,14 +1488,28 @@ format = "text"
             self.0.notify_one();
         }
     }
-    async fn poll_pending_step<F: std::future::Future + ?Sized>(future: std::pin::Pin<&mut F>) {
+    async fn poll_until_commit_gate<F: std::future::Future + ?Sized>(
+        mut future: std::pin::Pin<&mut F>,
+        gate: &crate::store::test_support::CommitGate,
+    ) {
         let notify = Arc::new(WriteWakeup(tokio::sync::Notify::new()));
-        {
-            let waker = std::task::Waker::from(notify.clone());
-            let mut context = std::task::Context::from_waker(&waker);
-            assert!(future.poll(&mut context).is_pending());
+        loop {
+            {
+                let waker = std::task::Waker::from(Arc::clone(&notify));
+                let mut context = std::task::Context::from_waker(&waker);
+                assert!(
+                    std::future::Future::poll(future.as_mut(), &mut context).is_pending(),
+                    "credential write completed before the commit gate released"
+                );
+            }
+            if gate.entered() {
+                return;
+            }
+            tokio::select! {
+                () = notify.0.notified() => {}
+                () = gate.wait_entered() => {}
+            }
         }
-        notify.0.notified().await;
     }
     async fn durable_credential_revision(storage: &SolenStorage) -> u64 {
         storage
@@ -1512,8 +1526,10 @@ format = "text"
         use std::future::Future;
         use std::task::{Context, Poll};
 
+        use crate::store::test_support::CommitGate;
+
         let tmp = TempDir::new().expect("tempdir");
-        let storage = SolenStorage::open_with_options(
+        let mut storage = SolenStorage::open_with_options(
             &StorageConfig {
                 data_dir: tmp.path().to_path_buf(),
             },
@@ -1529,18 +1545,20 @@ format = "text"
         storage.put("fixture", &original, 10).await.expect("seed");
         let initial = durable_credential_revision(&storage).await;
 
-        // Same-value write driven until the reader observes the commit, then dropped before the
-        // write future is polled again.
+        // Same-value write driven until the commit is durable and paused before its in-memory
+        // revision update, then dropped without polling the write future again.
+        let gate = CommitGate::new();
+        storage.set_commit_gate(Some(Arc::clone(&gate)));
         let mut put = Box::pin(storage.put("fixture", &original, 11));
-        loop {
-            poll_pending_step(put.as_mut()).await;
-            if durable_credential_revision(&storage).await > initial {
-                break;
-            }
-        }
-        drop(put);
+        poll_until_commit_gate(put.as_mut(), &gate).await;
         let after_same = durable_credential_revision(&storage).await;
         assert_eq!(after_same, initial + 1);
+        drop(put);
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_completed())
+            .await
+            .expect("commit gate completion");
+        storage.set_commit_gate(None);
         assert_eq!(storage.credential_revision(), Some(after_same));
         assert!(
             storage
@@ -1569,16 +1587,18 @@ format = "text"
         assert!(storage.resolve("fixture").await.expect("resolve").is_some());
 
         // Delete committed through the same dropped-acknowledgement path still becomes visible.
+        let gate = CommitGate::new();
+        storage.set_commit_gate(Some(Arc::clone(&gate)));
         let mut delete = Box::pin(storage.delete("fixture"));
-        loop {
-            poll_pending_step(delete.as_mut()).await;
-            if durable_credential_revision(&storage).await > after_same {
-                break;
-            }
-        }
-        drop(delete);
+        poll_until_commit_gate(delete.as_mut(), &gate).await;
         let after_delete = durable_credential_revision(&storage).await;
         assert_eq!(after_delete, after_same + 1);
+        drop(delete);
+        gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_completed())
+            .await
+            .expect("commit gate completion");
+        storage.set_commit_gate(None);
         assert_eq!(storage.credential_revision(), Some(after_delete));
         assert!(storage.resolve("fixture").await.expect("resolve").is_none());
 

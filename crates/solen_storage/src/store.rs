@@ -189,6 +189,8 @@ pub struct SolenStorage {
     secret_revision: Arc<AtomicU64>,
     access_epoch: Arc<AtomicU64>,
     conversation_epochs: Arc<Mutex<BTreeMap<String, u64>>>,
+    #[cfg(test)]
+    commit_gate: Option<Arc<test_support::CommitGate>>,
 }
 
 impl std::fmt::Debug for SolenStorage {
@@ -324,6 +326,8 @@ impl SolenStorage {
             secret_revision: Arc::new(AtomicU64::new(initial_secret_revision)),
             access_epoch: Arc::new(AtomicU64::new(0)),
             conversation_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            commit_gate: None,
         })
     }
 
@@ -1373,7 +1377,18 @@ impl TransactionEffects for SecretCommitEffects {
         if outcome.is_committed()
             && let Some(revision) = self.revision
         {
+            // Test-only: pause a durable commit before its in-memory revision lands.
+            #[cfg(test)]
+            let gate = self.storage.commit_gate.clone();
+            #[cfg(test)]
+            if let Some(gate) = gate.as_ref() {
+                gate.hold().await;
+            }
             self.storage.apply_secret_revision_value(revision);
+            #[cfg(test)]
+            if let Some(gate) = gate.as_ref() {
+                gate.complete();
+            }
         }
     }
 }
@@ -1475,6 +1490,11 @@ impl Drop for SecretWriteTask {
 }
 
 impl SolenStorage {
+    #[cfg(test)]
+    pub(crate) fn set_commit_gate(&mut self, gate: Option<Arc<test_support::CommitGate>>) {
+        self.commit_gate = gate;
+    }
+
     async fn commit_secret_mutation(
         &self,
         sql: &'static str,
@@ -2399,5 +2419,79 @@ fn map_secret_err(err: SecretEnvelopeError) -> SolenError {
             component: "storage",
             detail: err.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GateState {
+        Armed,
+        Entered,
+        Released,
+        Completed,
+    }
+
+    /// Test-only pause between a durable credential commit and its in-memory revision update.
+    ///
+    /// Lets the dropped-future regression hold a write pending at the commit boundary
+    /// deterministically instead of depending on `SQLite` worker thread scheduling.
+    pub(crate) struct CommitGate {
+        state: watch::Sender<GateState>,
+        receiver: watch::Receiver<GateState>,
+    }
+
+    impl CommitGate {
+        pub(crate) fn new() -> Arc<Self> {
+            let (state, receiver) = watch::channel(GateState::Armed);
+            Arc::new(Self { state, receiver })
+        }
+
+        pub(crate) fn entered(&self) -> bool {
+            !matches!(*self.receiver.borrow(), GateState::Armed)
+        }
+
+        pub(crate) async fn wait_entered(&self) {
+            let mut receiver = self.receiver.clone();
+            drop(
+                receiver
+                    .wait_for(|state| !matches!(*state, GateState::Armed))
+                    .await
+                    .expect("commit gate channel closed"),
+            );
+        }
+
+        pub(crate) fn release(&self) {
+            self.state.send_replace(GateState::Released);
+        }
+
+        pub(crate) async fn wait_completed(&self) {
+            let mut receiver = self.receiver.clone();
+            drop(
+                receiver
+                    .wait_for(|state| *state == GateState::Completed)
+                    .await
+                    .expect("commit gate channel closed"),
+            );
+        }
+
+        pub(super) async fn hold(&self) {
+            self.state.send_replace(GateState::Entered);
+            let mut receiver = self.receiver.clone();
+            drop(
+                receiver
+                    .wait_for(|state| matches!(*state, GateState::Released | GateState::Completed))
+                    .await
+                    .expect("commit gate channel closed"),
+            );
+        }
+
+        pub(super) fn complete(&self) {
+            self.state.send_replace(GateState::Completed);
+        }
     }
 }
