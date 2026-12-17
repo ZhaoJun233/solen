@@ -498,10 +498,11 @@ impl ConversationSupervisor {
         let now_unix = read_now_unix(&*self.shared.ports.time_source);
         let decision = self
             .guard
-            .check_with_ttl(
+            .check_with_ttl_cancellable(
                 &inbound,
                 now_unix,
                 self.shared.settings.inbound_dedup_ttl_secs,
+                turn_cancel.as_ref(),
             )
             .await?;
         let (role, direct_allowlisted, allowed_tools) = match decision {
@@ -1077,19 +1078,98 @@ impl PacingCheckpoint<'_> {
     }
 }
 
-async fn is_muted(shared: &ActorSharedContext, key: &ConversationKey) -> Result<bool, SolenError> {
-    Ok(shared
-        .ports
-        .conversations
-        .get(key)
-        .await?
-        .is_some_and(|record| record.muted))
+// Policy-relevant slice of a conversation record; activity timestamps are excluded so routine
+// touch() writes do not invalidate an in-flight turn snapshot.
+#[derive(Clone, PartialEq, Eq)]
+struct ConversationPolicy {
+    muted: bool,
+    pacing_json: Option<String>,
+    model_override: Option<String>,
+    persona_id: Option<String>,
 }
-async fn load_conversation(
+
+impl ConversationPolicy {
+    fn from_record(record: Option<&ConversationRecord>) -> Self {
+        Self {
+            muted: record.is_some_and(|item| item.muted),
+            pacing_json: record.and_then(|item| item.pacing_json.clone()),
+            model_override: record.and_then(|item| item.model_override.clone()),
+            persona_id: record.and_then(|item| item.persona_id.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PolicySnapshot {
+    access_revision: u64,
+    conversation_revision: Option<u64>,
+    conversation: ConversationPolicy,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConversationView {
+    record: Option<ConversationRecord>,
+    revision: Option<u64>,
+}
+
+impl ConversationView {
+    fn policy(&self) -> ConversationPolicy {
+        ConversationPolicy::from_record(self.record.as_ref())
+    }
+}
+
+async fn load_conversation_view(
     shared: &ActorSharedContext,
     key: &ConversationKey,
+    cancel: Option<&CancellationToken>,
+) -> Result<ConversationView, SolenError> {
+    let record = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
+            record = shared.ports.conversations.get(key) => record?,
+        },
+        None => shared.ports.conversations.get(key).await?,
+    };
+    let revision = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
+            revision = shared.ports.conversations.conversation_revision(key) => revision?,
+        },
+        None => {
+            shared
+                .ports
+                .conversations
+                .conversation_revision(key)
+                .await?
+        }
+    };
+    Ok(ConversationView { record, revision })
+}
+
+async fn load_conversation_cancellable(
+    shared: &ActorSharedContext,
+    key: &ConversationKey,
+    cancel: &CancellationToken,
 ) -> Result<Option<ConversationRecord>, SolenError> {
-    shared.ports.conversations.get(key).await
+    Ok(load_conversation_view(shared, key, Some(cancel))
+        .await?
+        .record)
+}
+
+async fn policy_snapshot_current(
+    shared: &ActorSharedContext,
+    key: &ConversationKey,
+    snapshot: &PolicySnapshot,
+    cancel: &CancellationToken,
+) -> Result<bool, SolenError> {
+    let access_revision = shared.ingress.access_revision(Some(cancel)).await?;
+    if access_revision != snapshot.access_revision {
+        return Ok(false);
+    }
+    let view = load_conversation_view(shared, key, Some(cancel)).await?;
+    Ok(view.revision == snapshot.conversation_revision && view.policy() == snapshot.conversation)
 }
 
 #[derive(Clone)]
@@ -1177,10 +1257,24 @@ fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {
         .find(|w| w.inbound.mentions_bot)
         .or_else(|| batch.last())
 }
-async fn revalidate_batch(shared: &ActorSharedContext, batch: &mut Vec<TurnWork>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevalidateOutcome {
+    Ready,
+    Cancelled,
+}
+
+async fn revalidate_batch(
+    shared: &ActorSharedContext,
+    batch: &mut Vec<TurnWork>,
+) -> Result<RevalidateOutcome, SolenError> {
     let mut active = Vec::with_capacity(batch.len());
-    for mut item in std::mem::take(batch) {
-        match shared.ingress.authorize(&item.inbound).await {
+    let mut items = std::mem::take(batch).into_iter();
+    while let Some(mut item) = items.next() {
+        match shared
+            .ingress
+            .authorize_cancellable(&item.inbound, &item.turn_cancel)
+            .await
+        {
             Ok(IngressDecision::Admitted {
                 role,
                 direct_allowlisted,
@@ -1195,6 +1289,12 @@ async fn revalidate_batch(shared: &ActorSharedContext, batch: &mut Vec<TurnWork>
                 item.turn_cancel.cancel();
                 drop(item.reply_tx.send(Ok(TurnOutcome::Duplicate)));
             }
+            Err(err) if err.kind() == ErrorKind::Cancelled => {
+                active.push(item);
+                active.extend(items);
+                *batch = active;
+                return Ok(RevalidateOutcome::Cancelled);
+            }
             Err(err) => {
                 item.turn_cancel.cancel();
                 drop(item.reply_tx.send(Err(err)));
@@ -1202,6 +1302,7 @@ async fn revalidate_batch(shared: &ActorSharedContext, batch: &mut Vec<TurnWork>
         }
     }
     *batch = active;
+    Ok(RevalidateOutcome::Ready)
 }
 fn check_batch_pacing(
     shared: &ActorSharedContext,
@@ -1254,6 +1355,115 @@ fn check_batch_pacing(
     }
     Ok(None)
 }
+const MAX_POLICY_ATTEMPTS: usize = 4;
+
+enum BatchPreparation {
+    Ready {
+        snapshot: PolicySnapshot,
+        conversation: Option<ConversationRecord>,
+        reservation: Option<i64>,
+    },
+    Outcome(TurnOutcome),
+}
+
+async fn acquire_turn_permit(
+    shared: &ActorSharedContext,
+    cancel: &CancellationToken,
+    pacing_state: &mut ReplyPacingState,
+    checkpoint: &PacingCheckpoint<'_>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        acquired = Arc::clone(&shared.semaphore).acquire_owned() => acquired.ok(),
+    };
+    checkpoint.rollback(pacing_state);
+    permit
+}
+
+// Brackets per-member revalidation with conversation and access-rule revisions so every member
+// in the batch is authorized from one consistent committed policy snapshot.
+async fn consistent_policy_snapshot(
+    shared: &ActorSharedContext,
+    batch: &mut Vec<TurnWork>,
+    key: &ConversationKey,
+    cancel: &CancellationToken,
+) -> Result<Option<(ConversationView, PolicySnapshot)>, SolenError> {
+    for _ in 0..MAX_POLICY_ATTEMPTS {
+        let before_view = load_conversation_view(shared, key, Some(cancel)).await?;
+        let access_before = shared.ingress.access_revision(Some(cancel)).await?;
+        if revalidate_batch(shared, batch).await? == RevalidateOutcome::Cancelled {
+            return Err(SolenError::Cancelled {
+                component: "engine",
+            });
+        }
+        let after_view = load_conversation_view(shared, key, Some(cancel)).await?;
+        let access_after = shared.ingress.access_revision(Some(cancel)).await?;
+        if access_before != access_after || before_view != after_view {
+            continue;
+        }
+        let snapshot = PolicySnapshot {
+            access_revision: access_after,
+            conversation_revision: after_view.revision,
+            conversation: after_view.policy(),
+        };
+        return Ok(Some((after_view, snapshot)));
+    }
+    Ok(None)
+}
+
+async fn prepare_batch(
+    shared: &ActorSharedContext,
+    pacing_state: &mut ReplyPacingState,
+    batch: &mut Vec<TurnWork>,
+    key: &ConversationKey,
+    previous_pacing: &ReplyPacingState,
+    cancel: &CancellationToken,
+) -> Result<BatchPreparation, SolenError> {
+    for _ in 0..MAX_POLICY_ATTEMPTS {
+        let Some((view, snapshot)) = consistent_policy_snapshot(shared, batch, key, cancel).await?
+        else {
+            return Ok(BatchPreparation::Outcome(TurnOutcome::Suppressed(
+                PacingDecision::SuppressedPacing,
+            )));
+        };
+        if view.record.as_ref().is_some_and(|record| record.muted) {
+            return Ok(BatchPreparation::Outcome(TurnOutcome::Suppressed(
+                PacingDecision::SuppressedMuted,
+            )));
+        }
+        let Some(head) = trigger(batch) else {
+            return Ok(BatchPreparation::Outcome(TurnOutcome::Suppressed(
+                PacingDecision::SuppressedPacing,
+            )));
+        };
+        let reservation =
+            match check_batch_pacing(shared, pacing_state, batch, head, view.record.as_ref()) {
+                Ok(until) => until,
+                Err(outcome) => return Ok(BatchPreparation::Outcome(outcome)),
+            };
+        match policy_snapshot_current(shared, key, &snapshot, cancel).await {
+            Ok(true) => {
+                return Ok(BatchPreparation::Ready {
+                    snapshot,
+                    conversation: view.record,
+                    reservation,
+                });
+            }
+            Ok(false) => {
+                rollback_pacing(shared, pacing_state, previous_pacing, key, reservation);
+            }
+            Err(err) => {
+                rollback_pacing(shared, pacing_state, previous_pacing, key, reservation);
+                return Err(err);
+            }
+        }
+    }
+    Ok(BatchPreparation::Outcome(TurnOutcome::Suppressed(
+        PacingDecision::SuppressedPacing,
+    )))
+}
+
 async fn execute_batch_turn(
     shared: &ActorSharedContext,
     pacing_state: &mut ReplyPacingState,
@@ -1262,8 +1472,16 @@ async fn execute_batch_turn(
     let Some(initial_head) = trigger(batch) else {
         return Ok(TurnOutcome::Cancelled);
     };
+    let initial_cancel = initial_head.turn_cancel.clone();
     let conversation_key = initial_head.inbound.conversation_key.clone();
-    let initial = load_conversation(shared, &conversation_key).await?;
+    let initial =
+        match load_conversation_cancellable(shared, &conversation_key, &initial_cancel).await {
+            Ok(conversation) => conversation,
+            Err(err) if err.kind() == ErrorKind::Cancelled => {
+                return Ok(TurnOutcome::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
     let previous_pacing = pacing_state.clone();
     let initial_reservation =
         match check_batch_pacing(shared, pacing_state, batch, initial_head, initial.as_ref()) {
@@ -1273,67 +1491,144 @@ async fn execute_batch_turn(
     let checkpoint = PacingCheckpoint {
         shared,
         key: &conversation_key,
-        previous: previous_pacing,
+        previous: previous_pacing.clone(),
         reserved_until: initial_reservation,
     };
-    let permit = tokio::select! {
-        biased;
-        () = initial_head.turn_cancel.cancelled() => {
-            checkpoint.rollback(pacing_state);
-            return Ok(TurnOutcome::Cancelled);
-        },
-        acquired = Arc::clone(&shared.semaphore).acquire_owned() => {
-            match acquired {
-                Ok(p) => p,
-                Err(_closed) => {
-                    checkpoint.rollback(pacing_state);
-                    return Ok(TurnOutcome::Cancelled);
-                }
-            }
-        }
+    let Some(permit) =
+        acquire_turn_permit(shared, &initial_cancel, pacing_state, &checkpoint).await
+    else {
+        return Ok(TurnOutcome::Cancelled);
     };
-
-    // Re-read after waiting: mute or model routing may have changed while this turn queued.
-    let latest = match load_conversation(shared, &conversation_key).await {
-        Ok(conversation) => conversation,
+    // Batch-scoped cancellation token: individual items may be rejected/removed during
+    // revalidation without cancelling the remaining batch.
+    let cancel_token = shared.root_cancel.child_token();
+    let prepared = match prepare_batch(
+        shared,
+        pacing_state,
+        batch,
+        &conversation_key,
+        &previous_pacing,
+        &cancel_token,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(err) if err.kind() == ErrorKind::Cancelled => {
+            drop(permit);
+            return Ok(TurnOutcome::Cancelled);
+        }
         Err(err) => {
-            checkpoint.rollback(pacing_state);
+            drop(permit);
             return Err(err);
         }
     };
-    let existing_conv = latest.as_ref();
-    if existing_conv.is_some_and(|c| c.muted) {
-        checkpoint.rollback(pacing_state);
-        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
-    }
-    // Re-check current access rules after waiting so sources blocked while queued are
-    // rejected before any enrichment, model call, or outbound send.
-    revalidate_batch(shared, batch).await;
-    // Re-confirm reply eligibility on the final batch exactly once; rolling back the provisional
-    // pacing decision prevents double consumption and suppresses a batch whose sole mention left.
-    checkpoint.rollback(pacing_state);
+    let (snapshot, existing_conv, final_reservation) = match prepared {
+        BatchPreparation::Ready {
+            snapshot,
+            conversation,
+            reservation,
+        } => (snapshot, conversation, reservation),
+        BatchPreparation::Outcome(outcome) => {
+            drop(permit);
+            return Ok(outcome);
+        }
+    };
+    let result = run_prepared_turn(PreparedTurn {
+        shared,
+        pacing_state,
+        previous_pacing: &previous_pacing,
+        batch,
+        snapshot: &snapshot,
+        existing_conv,
+        final_reservation,
+        cancel_token: &cancel_token,
+    })
+    .await;
+    drop(permit);
+    result
+}
+
+struct PreparedTurn<'a> {
+    shared: &'a ActorSharedContext,
+    pacing_state: &'a mut ReplyPacingState,
+    previous_pacing: &'a ReplyPacingState,
+    batch: &'a [TurnWork],
+    snapshot: &'a PolicySnapshot,
+    existing_conv: Option<ConversationRecord>,
+    final_reservation: Option<i64>,
+    cancel_token: &'a CancellationToken,
+}
+
+async fn run_prepared_turn(turn: PreparedTurn<'_>) -> Result<TurnOutcome, SolenError> {
+    let PreparedTurn {
+        shared,
+        pacing_state,
+        previous_pacing,
+        batch,
+        snapshot,
+        existing_conv,
+        final_reservation,
+        cancel_token,
+    } = turn;
     let Some(head) = trigger(batch) else {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
     };
-    if let Err(outcome) = check_batch_pacing(shared, pacing_state, batch, head, existing_conv) {
-        return Ok(outcome);
-    }
+    let conversation_key = head.inbound.conversation_key.clone();
     let auth = batch_auth(head, batch);
     let mut merged_inbound = build_merged_inbound(batch, head);
-    let media =
-        webhook::enrich_batch(shared, batch, head, existing_conv, &mut merged_inbound).await?;
+    let media = match webhook::enrich_batch(
+        shared,
+        batch,
+        head,
+        existing_conv.as_ref(),
+        &mut merged_inbound,
+    )
+    .await
+    {
+        Ok(media) => media,
+        Err(err) => {
+            rollback_pacing(
+                shared,
+                pacing_state,
+                previous_pacing,
+                &conversation_key,
+                final_reservation,
+            );
+            return Err(err);
+        }
+    };
     let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, &auth, &merged_inbound);
     let assembled = assemble_context(
         &shared.settings,
-        existing_conv,
+        existing_conv.as_ref(),
         &merged_inbound,
         visible_tools,
         &*shared.ports.conversations,
         &*shared.ports.memory,
     )
     .await?;
-
-    if is_muted(shared, &merged_inbound.conversation_key).await? {
+    let muted_now =
+        match load_conversation_cancellable(shared, &conversation_key, cancel_token).await {
+            Ok(record) => record.is_some_and(|item| item.muted),
+            Err(err) => {
+                rollback_pacing(
+                    shared,
+                    pacing_state,
+                    previous_pacing,
+                    &conversation_key,
+                    final_reservation,
+                );
+                return Err(err);
+            }
+        };
+    if muted_now {
+        rollback_pacing(
+            shared,
+            pacing_state,
+            previous_pacing,
+            &conversation_key,
+            final_reservation,
+        );
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
     }
     let llm_result = run_llm_and_tool_loop(
@@ -1342,10 +1637,10 @@ async fn execute_batch_turn(
         &auth,
         assembled.request,
         snapshot_version,
+        snapshot,
         head.sink.as_deref(),
     )
     .await;
-    drop(permit);
     merged_inbound
         .blocks
         .retain(|b| !matches!(b, ContentBlock::Image { .. }));
@@ -1373,7 +1668,15 @@ async fn finalize_turn(
     {
         return Ok(TurnOutcome::Cancelled);
     }
-    if is_muted(shared, &inbound.conversation_key).await? {
+    let muted = match load_conversation_cancellable(shared, &inbound.conversation_key, cancel).await
+    {
+        Ok(record) => record.is_some_and(|item| item.muted),
+        Err(err) if err.kind() == ErrorKind::Cancelled => {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        Err(err) => return Err(err),
+    };
+    if muted {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
     }
     match llm_result {
@@ -1429,6 +1732,7 @@ async fn run_llm_and_tool_loop(
     turn_auth: &TurnAuth,
     mut request: solen_core::ports::LlmRequest,
     snapshot_version: u64,
+    policy: &PolicySnapshot,
     sink: Option<&dyn LlmStreamSink>,
 ) -> Result<LlmResponse, SolenError> {
     let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
@@ -1462,15 +1766,20 @@ async fn run_llm_and_tool_loop(
             let Some(registry) = shared.ports.tools.as_ref() else {
                 return Ok(response);
             };
+            let exec = ToolExec {
+                shared,
+                work,
+                auth: turn_auth,
+                policy,
+                cancel: &budget_token,
+            };
             let tool_outputs = execute_tool_round(
                 registry,
-                work,
-                turn_auth,
+                &exec,
                 &request.tools,
                 snapshot_version,
                 &response.tool_calls,
                 read_concurrency,
-                &budget_token,
             )
             .await?;
 
@@ -1522,20 +1831,38 @@ async fn run_llm_and_tool_loop(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tool round threads explicit conversation work, merged turn authorization and cancellation"
-)]
+const TOOL_DENIED_TEXT: &str = "Tool invocation denied by access policy.";
+
+struct ToolExec<'a> {
+    shared: &'a ActorSharedContext,
+    work: &'a TurnWork,
+    auth: &'a TurnAuth,
+    policy: &'a PolicySnapshot,
+    cancel: &'a CancellationToken,
+}
+
+impl ToolExec<'_> {
+    async fn policy_current(&self) -> Result<bool, SolenError> {
+        policy_snapshot_current(
+            self.shared,
+            &self.work.inbound.conversation_key,
+            self.policy,
+            self.cancel,
+        )
+        .await
+    }
+}
+
 async fn execute_tool_round(
     registry: &Arc<dyn ToolRegistryPort>,
-    work: &TurnWork,
-    turn_auth: &TurnAuth,
+    exec: &ToolExec<'_>,
     available: &[ToolSpec],
     snapshot_version: u64,
     calls: &[LlmToolCall],
     read_concurrency: usize,
-    cancel_token: &CancellationToken,
 ) -> Result<Vec<String>, SolenError> {
+    let turn_auth = exec.auth;
+    let work = exec.work;
     let direct_allowlist = if turn_auth.direct_allowlisted {
         DirectAllowlist::Allowlisted
     } else {
@@ -1584,28 +1911,33 @@ async fn execute_tool_round(
         match item {
             ClassifiedToolCall::Denied(index) => {
                 if let Some(slot) = ordered_results.get_mut(index) {
-                    *slot = Some("Tool invocation denied by access policy.".to_owned());
+                    *slot = Some(TOOL_DENIED_TEXT.to_owned());
                 }
             }
-            ClassifiedToolCall::Allowed { index, call, auth }
-                if auth.expected_mutability == ToolMutability::ReadOnly =>
-            {
-                pending_reads.push((index, call, auth));
-            }
             ClassifiedToolCall::Allowed { index, call, auth } => {
+                // Re-verify the policy snapshot at the tool invocation boundary; a stale snapshot
+                // fails closed instead of executing with authorization from another point in time.
+                if !exec.policy_current().await? {
+                    if let Some(slot) = ordered_results.get_mut(index) {
+                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                    }
+                    continue;
+                }
+                if auth.expected_mutability == ToolMutability::ReadOnly {
+                    pending_reads.push((index, call, auth));
+                    continue;
+                }
                 // Flush preceding read-only wave before executing any mutating tool serially.
                 flush_read_wave(
                     registry,
-                    work,
-                    turn_auth,
+                    exec,
                     &mut pending_reads,
                     read_concurrency,
-                    cancel_token,
                     &mut ordered_results,
                 )
                 .await?;
-                let text = invoke_single_tool(registry, work, turn_auth, &call, auth, cancel_token)
-                    .await?;
+                let text =
+                    invoke_single_tool(registry, work, turn_auth, &call, auth, exec.cancel).await?;
                 if let Some(slot) = ordered_results.get_mut(index) {
                     *slot = Some(text);
                 }
@@ -1615,11 +1947,9 @@ async fn execute_tool_round(
 
     flush_read_wave(
         registry,
-        work,
-        turn_auth,
+        exec,
         &mut pending_reads,
         read_concurrency,
-        cancel_token,
         &mut ordered_results,
     )
     .await?;
@@ -1632,21 +1962,27 @@ async fn execute_tool_round(
 
 async fn flush_read_wave(
     registry: &Arc<dyn ToolRegistryPort>,
-    work: &TurnWork,
-    turn_auth: &TurnAuth,
+    exec: &ToolExec<'_>,
     pending_reads: &mut Vec<(usize, LlmToolCall, ToolAuthorizationContext)>,
     read_concurrency: usize,
-    cancel_token: &CancellationToken,
     ordered_results: &mut [Option<String>],
 ) -> Result<(), SolenError> {
     if pending_reads.is_empty() {
         return Ok(());
     }
     let batch = std::mem::take(pending_reads);
+    if !exec.policy_current().await? {
+        for (index, _, _) in batch {
+            if let Some(slot) = ordered_results.get_mut(index) {
+                *slot = Some(TOOL_DENIED_TEXT.to_owned());
+            }
+        }
+        return Ok(());
+    }
     if batch.len() == 1 {
         if let Some((index, call, auth)) = batch.into_iter().next() {
-            let text =
-                invoke_single_tool(registry, work, turn_auth, &call, auth, cancel_token).await?;
+            let text = invoke_single_tool(registry, exec.work, exec.auth, &call, auth, exec.cancel)
+                .await?;
             if let Some(slot) = ordered_results.get_mut(index) {
                 *slot = Some(text);
             }
@@ -1659,10 +1995,10 @@ async fn flush_read_wave(
     for (index, call, auth) in batch {
         let reg = Arc::clone(registry);
         let sem = Arc::clone(&limiter);
-        let conv_key = work.inbound.conversation_key.clone();
-        let role = turn_auth.role;
-        let caller_id = work.inbound.sender_id.clone();
-        let tok = cancel_token.clone();
+        let conv_key = exec.work.inbound.conversation_key.clone();
+        let role = exec.auth.role;
+        let caller_id = exec.work.inbound.sender_id.clone();
+        let tok = exec.cancel.clone();
         join_set.spawn(async move {
             let permit = tokio::select! {
                 biased;

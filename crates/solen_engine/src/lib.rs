@@ -404,6 +404,15 @@ mod tests {
         sent_outbound: Mutex<Vec<OutboundMessage>>,
         next_msg_id: AtomicI64,
         get_count: AtomicUsize,
+        policy_epochs: Mutex<BTreeMap<String, u64>>,
+    }
+
+    impl InMemoryRepos {
+        fn bump_policy_epoch(&self, key: &str) {
+            let mut epochs = self.policy_epochs.lock().expect("lock");
+            let entry = epochs.entry(key.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
     }
 
     impl ConversationRepo for InMemoryRepos {
@@ -426,6 +435,7 @@ mod tests {
                     .lock()
                     .expect("lock")
                     .insert(record.conversation_key.as_str().to_owned(), record.clone());
+                self.bump_policy_epoch(record.conversation_key.as_str());
                 Ok(())
             })
         }
@@ -441,6 +451,8 @@ mod tests {
                     detail: "conversation missing".to_owned(),
                 })?;
                 record.muted = state == solen_core::ports::MuteState::Muted;
+                drop(convs);
+                self.bump_policy_epoch(key.as_str());
                 Ok(())
             })
         }
@@ -467,6 +479,7 @@ mod tests {
                         last_active_unix: now,
                     })
                     .last_active_unix = now;
+                self.bump_policy_epoch(key.as_str());
                 Ok(())
             })
         }
@@ -532,6 +545,19 @@ mod tests {
                     .collect();
                 Ok(filtered)
             })
+        }
+        fn conversation_revision(
+            &self,
+            key: &ConversationKey,
+        ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+            let revision = self
+                .policy_epochs
+                .lock()
+                .expect("lock")
+                .get(key.as_str())
+                .copied()
+                .unwrap_or(0);
+            Box::pin(async move { Ok(Some(revision)) })
         }
     }
 

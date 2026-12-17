@@ -3,9 +3,10 @@
 mod admin;
 use admin::{decode_conversation, decode_facts, page_limit};
 use solen_core::ports::{ConversationListQuery, ConversationPage, ConversationPatch};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use aster_forge_db::clock::{Clock, WaitBound};
 use aster_forge_db::retry::RetryConfig;
@@ -178,6 +179,10 @@ pub struct SolenStorage {
     pub(crate) cipher: SecretCipher,
     _instance_lock: Arc<InstanceLock>,
     ready: Arc<AtomicBool>,
+    // In-process monotonic commit revisions so caches can reject stale credentials and policies.
+    secret_revision: Arc<AtomicU64>,
+    access_epoch: Arc<AtomicU64>,
+    conversation_epochs: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl std::fmt::Debug for SolenStorage {
@@ -302,6 +307,9 @@ impl SolenStorage {
             cipher,
             _instance_lock: instance_lock,
             ready: Arc::new(AtomicBool::new(true)),
+            secret_revision: Arc::new(AtomicU64::new(0)),
+            access_epoch: Arc::new(AtomicU64::new(0)),
+            conversation_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -333,6 +341,17 @@ impl SolenStorage {
     #[must_use]
     pub const fn clock(&self) -> &Clock {
         &self.clock
+    }
+
+    pub(crate) fn bump_secret_revision(&self) {
+        self.secret_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn bump_conversation_revision(&self, key: &str) {
+        if let Ok(mut epochs) = self.conversation_epochs.lock() {
+            let entry = epochs.entry(key.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
     }
 
     /// Creates an atomic online hot backup at `target` via `VACUUM INTO ?`.
@@ -492,7 +511,9 @@ impl ConversationRepo for SolenStorage {
                 DbError::is_retryable,
             )
             .await
-            .map_err(|err| map_db_err(&err))
+            .map_err(|err| map_db_err(&err))?;
+            self.bump_conversation_revision(record.conversation_key.as_str());
+            Ok(())
         })
     }
 
@@ -521,6 +542,7 @@ impl ConversationRepo for SolenStorage {
                     detail: "conversation not found".to_owned(),
                 });
             }
+            self.bump_conversation_revision(key.as_str());
             Ok(())
         })
     }
@@ -545,6 +567,7 @@ impl ConversationRepo for SolenStorage {
                  ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
                 vec![key.as_str().into(),channel.as_str().into(), title.into(), now.into()],
             )).await.map_err(map_sea_err)?;
+            self.bump_conversation_revision(key.as_str());
             Ok(())
         })
     }
@@ -679,6 +702,17 @@ impl ConversationRepo for SolenStorage {
             }
             Ok(result)
         })
+    }
+    fn conversation_revision(
+        &self,
+        key: &ConversationKey,
+    ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+        let revision = self
+            .conversation_epochs
+            .lock()
+            .ok()
+            .map(|epochs| epochs.get(key.as_str()).copied().unwrap_or(0));
+        Box::pin(async move { Ok(revision) })
     }
 }
 
@@ -1254,6 +1288,7 @@ impl SecretStore for SolenStorage {
                 .cipher
                 .seal(&valid_name, value)
                 .map_err(map_secret_err)?;
+            self.bump_secret_revision();
             with_transaction_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
@@ -1303,6 +1338,10 @@ impl SecretStore for SolenStorage {
             Ok(names)
         })
     }
+
+    fn credential_revision(&self) -> Option<u64> {
+        Some(self.secret_revision.load(Ordering::Acquire))
+    }
 }
 
 impl AccessRuleRepo for SolenStorage {
@@ -1321,7 +1360,11 @@ impl AccessRuleRepo for SolenStorage {
                 ))
                 .await
                 .map_err(map_sea_err)?;
-            Ok(result.rows_affected() > 0)
+            let removed = result.rows_affected() > 0;
+            if removed {
+                self.access_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(removed)
         })
     }
     fn resolve_access<'a>(
@@ -1402,7 +1445,9 @@ impl AccessRuleRepo for SolenStorage {
                 DbError::is_retryable,
             )
             .await
-            .map_err(|err| map_db_err(&err))
+            .map_err(|err| map_db_err(&err))?;
+            self.access_epoch.fetch_add(1, Ordering::AcqRel);
+            Ok(())
         })
     }
 
@@ -1423,6 +1468,15 @@ impl AccessRuleRepo for SolenStorage {
                 rules.push(decode_access_rule(&row)?);
             }
             Ok(rules)
+        })
+    }
+
+    fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
+        Box::pin(async move {
+            let rules = self.list_rules().await?;
+            let fingerprint = solen_core::ports::access_rules_fingerprint(&rules);
+            let epoch = self.access_epoch.load(Ordering::Acquire);
+            Ok(fingerprint ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         })
     }
 }

@@ -1294,4 +1294,93 @@ format = "text"
         );
         reopened.checkpoint_and_close().await.expect("close");
     }
+
+    #[tokio::test]
+    async fn commit_revisions_advance_for_secrets_rules_and_conversations() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = StorageConfig {
+            data_dir: tmp.path().to_path_buf(),
+        };
+        let storage = SolenStorage::open_with_options(
+            &cfg,
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+
+        let secret_0 = storage.credential_revision().expect("tracked");
+        storage
+            .put("revFixture", &SecretValue::new("original"), 1)
+            .await
+            .expect("put");
+        let secret_1 = storage.credential_revision().expect("tracked");
+        storage.delete("revFixture").await.expect("delete");
+        let secret_2 = storage.credential_revision().expect("tracked");
+        storage
+            .put("revFixture", &SecretValue::new("original"), 2)
+            .await
+            .expect("restore");
+        let secret_3 = storage.credential_revision().expect("tracked");
+        assert!(secret_0 < secret_1 && secret_1 < secret_2 && secret_2 < secret_3);
+
+        let key = ConversationKey::parse("local:rev-10001").expect("key");
+        let access_0 = storage.access_revision().await.expect("access revision");
+        let rule = AccessRule {
+            scope_key: key.as_str().to_owned(),
+            principal_id: "*".into(),
+            role: PrincipalRole::Member,
+            direct_allowlisted: false,
+            allowed_tools: vec![],
+            updated_unix: 1,
+        };
+        storage.upsert_rule(&rule).await.expect("upsert rule");
+        let access_1 = storage.access_revision().await.expect("access revision");
+        assert_ne!(access_0, access_1);
+        assert!(
+            storage
+                .delete_rule(key.as_str(), "*")
+                .await
+                .expect("delete rule")
+        );
+        let access_2 = storage.access_revision().await.expect("access revision");
+        assert_ne!(access_1, access_2);
+
+        let conv_0 = storage
+            .conversation_revision(&key)
+            .await
+            .expect("revision")
+            .expect("tracked");
+        storage
+            .touch(&key, ChannelKind::Local, "fixture".into(), 10)
+            .await
+            .expect("touch");
+        let conv_1 = storage
+            .conversation_revision(&key)
+            .await
+            .expect("revision")
+            .expect("tracked");
+        let mut record = storage.get(&key).await.expect("get").expect("record");
+        record.pacing_json = Some("{}".into());
+        storage.upsert(&record).await.expect("upsert");
+        let conv_2 = storage
+            .conversation_revision(&key)
+            .await
+            .expect("revision")
+            .expect("tracked");
+        storage
+            .set_muted(&key, solen_core::ports::MuteState::Muted)
+            .await
+            .expect("mute");
+        let conv_3 = storage
+            .conversation_revision(&key)
+            .await
+            .expect("revision")
+            .expect("tracked");
+        assert!(conv_0 < conv_1 && conv_1 < conv_2 && conv_2 < conv_3);
+        storage.checkpoint_and_close().await.expect("close");
+    }
 }

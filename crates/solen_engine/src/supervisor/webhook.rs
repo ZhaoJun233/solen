@@ -132,7 +132,12 @@ impl ConversationSupervisor {
             return Ok(Outcome::Closing);
         }
         let msg = &request.message;
-        let access = match self.guard.authorize(msg).await {
+        let root_cancel = self.shared.root_cancel.clone();
+        let access = match tokio::select! {
+            biased;
+            () = root_cancel.cancelled() => return Ok(Outcome::Closing),
+            result = self.guard.authorize(msg) => result,
+        } {
             Err(SolenError::PolicyDenied { reason, .. }) => return Ok(Outcome::Ignored { reason }),
             other => other?,
         };

@@ -925,3 +925,331 @@ async fn blocked_mention_removal_still_replies_to_remaining_addressed_member() {
     assert!(prompt.contains("prompt_a"));
     assert!(!prompt.contains("prompt_b"));
 }
+
+mod r5_policy_consistency {
+    use super::*;
+    use solen_core::channel::ConversationKey;
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::{AccessRule, AccessRuleRepo, LlmToolCall};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    struct PausingAccess {
+        repos: Arc<InMemoryRepos>,
+        b_reads: AtomicUsize,
+        hit: Notify,
+        go: Notify,
+    }
+    impl AccessRuleRepo for PausingAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            Box::pin(async move {
+                if principal == "user-b" && self.b_reads.fetch_add(1, SeqCst) == 1 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                self.repos.resolve_access(key, principal).await
+            })
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert_rule(rule)
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            self.repos.list_rules()
+        }
+    }
+    fn pausing_engine(
+        repos: &Arc<InMemoryRepos>,
+        enricher: Arc<EnrichCounter>,
+        llm: Arc<dyn LlmProviderPort>,
+        tools: Option<Arc<dyn ToolRegistryPort>>,
+    ) -> (EngineRuntime, Arc<IngressGuard>, Arc<PausingAccess>) {
+        let access = Arc::new(PausingAccess {
+            repos: repos.clone(),
+            b_reads: AtomicUsize::default(),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            access.clone(),
+            repos.clone(),
+        ));
+        let settings = EngineSettings {
+            group_debounce_ms: 500,
+            group_debounce_max_messages: 2,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard.clone(),
+            Arc::new(EnginePorts {
+                conversations: repos.clone(),
+                memory: repos.clone(),
+                llm,
+                channels: BTreeMap::from([(
+                    ChannelKind::Local,
+                    repos.clone() as Arc<dyn ChannelOutboundPort>,
+                )]),
+                tools,
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        engine.register_enricher(enricher, Duration::from_secs(1));
+        (engine, guard, access)
+    }
+    async fn admit_pair(engine: &EngineRuntime, attachment: Attachment) {
+        for request in [
+            batch_request("a", "user-a", "prompt_a", MentionKind::Ambient, attachment),
+            batch_request(
+                "b",
+                "user-b",
+                "prompt_b",
+                MentionKind::Addressed,
+                Attachment::None,
+            ),
+        ] {
+            assert_eq!(
+                engine.admit_webhook(request).await.expect("admit"),
+                Outcome::Accepted
+            );
+        }
+    }
+    #[tokio::test]
+    async fn batch_revalidation_retries_to_consistent_policy_snapshot() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(
+            &repos,
+            vec![
+                batch_rule("user-a", PrincipalRole::Member, vec![]),
+                batch_rule("user-b", PrincipalRole::Member, vec![]),
+            ],
+        );
+        let llm = Arc::new(CaptureLlm::default());
+        let enricher = Arc::new(EnrichCounter::default());
+        let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
+        let (engine, guard, access) = pausing_engine(&repos, enricher.clone(), llm_port, None);
+        let held = guard
+            .inflight_semaphore()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        admit_pair(&engine, Attachment::Image).await;
+        wait_queued_turn(&repos).await;
+        replace_rules(
+            &repos,
+            vec![
+                batch_rule("user-a", PrincipalRole::Member, vec!["read_secret"]),
+                batch_rule("user-b", PrincipalRole::Member, vec![]),
+            ],
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), access.hit.notified())
+            .await
+            .expect("second member read started");
+        replace_rules(
+            &repos,
+            vec![
+                batch_rule("user-a", PrincipalRole::Member, vec![]),
+                batch_rule("user-b", PrincipalRole::Member, vec!["read_secret"]),
+            ],
+        );
+        access.go.notify_one();
+        engine.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(enricher.hits.load(Ordering::Acquire), 1);
+        assert_eq!(llm.calls.load(SeqCst), 1);
+        let tools = llm.tools.lock().expect("tools");
+        assert!(
+            tools.first().is_some_and(Vec::is_empty),
+            "intersection over a consistent snapshot must stay empty: {tools:?}"
+        );
+        let prompts = llm.prompts.lock().expect("prompts");
+        let prompt = prompts.first().expect("prompt");
+        assert!(prompt.contains("prompt_a") && prompt.contains("prompt_b"));
+    }
+    #[tokio::test]
+    async fn mute_during_member_authorization_skips_enrichment_and_model() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(
+            &repos,
+            vec![batch_rule("*", PrincipalRole::Member, vec!["read_secret"])],
+        );
+        let key = ConversationKey::parse(BATCH_SCOPE).expect("key");
+        repos
+            .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+            .await
+            .expect("touch");
+        let llm = Arc::new(CaptureLlm::default());
+        let enricher = Arc::new(EnrichCounter::default());
+        let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
+        let (engine, guard, access) = pausing_engine(&repos, enricher.clone(), llm_port, None);
+        let held = guard
+            .inflight_semaphore()
+            .acquire_owned()
+            .await
+            .expect("permit");
+        admit_pair(&engine, Attachment::Image).await;
+        wait_queued_turn(&repos).await;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), access.hit.notified())
+            .await
+            .expect("second member read started");
+        repos.set_muted(&key, MuteState::Muted).await.expect("mute");
+        assert!(repos.get(&key).await.expect("get").expect("record").muted);
+        access.go.notify_one();
+        engine.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+        assert_eq!(llm.calls.load(SeqCst), 0);
+        assert!(repos.sent_outbound.lock().expect("outbound").is_empty());
+    }
+    #[tokio::test]
+    async fn shutdown_cancels_blocked_member_authorization_and_releases_permits() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(&repos, vec![batch_rule("*", PrincipalRole::Member, vec![])]);
+        let llm = Arc::new(CaptureLlm::default());
+        let enricher = Arc::new(EnrichCounter::default());
+        let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
+        let (engine, guard, access) = pausing_engine(&repos, enricher.clone(), llm_port, None);
+        let sem = guard.inflight_semaphore();
+        let held = Arc::clone(&sem).acquire_owned().await.expect("permit");
+        admit_pair(&engine, Attachment::Image).await;
+        wait_queued_turn(&repos).await;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), access.hit.notified())
+            .await
+            .expect("second member read started");
+        let mut closing = Box::pin(engine.shutdown(Duration::from_millis(10)));
+        let stopped = tokio::time::timeout(Duration::from_millis(500), &mut closing)
+            .await
+            .is_ok();
+        let left = sem.available_permits();
+        access.go.notify_one();
+        if !stopped {
+            tokio::time::timeout(Duration::from_secs(1), closing)
+                .await
+                .expect("fallback shutdown completion");
+        }
+        assert!(stopped, "shutdown must cancel blocked authorization read");
+        assert_eq!(left, 1);
+        assert_eq!(sem.available_permits(), 1);
+        assert_eq!(engine.active_actor_count(), 0);
+        assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+        assert_eq!(llm.calls.load(SeqCst), 0);
+    }
+    struct RevokingLlm {
+        repos: Arc<InMemoryRepos>,
+        calls: AtomicUsize,
+    }
+    impl LlmProviderPort for RevokingLlm {
+        fn provider_id(&self) -> &'static str {
+            "revoking"
+        }
+        fn supports_vision_for_alias(&self, _: &str) -> VisionCapability {
+            VisionCapability::Supported
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _: Option<&'a dyn LlmStreamSink>,
+            _: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, SeqCst);
+                let tool_calls = if call == 0 {
+                    replace_rules(
+                        &self.repos,
+                        vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+                    );
+                    vec![LlmToolCall {
+                        call_id: "c1".into(),
+                        tool_name: "read_secret".into(),
+                        arguments: serde_json::json!({}),
+                    }]
+                } else {
+                    vec![]
+                };
+                Ok(LlmResponse {
+                    provider_id: "revoking".into(),
+                    model: request.model_alias.clone(),
+                    text: if call == 0 {
+                        String::new()
+                    } else {
+                        "done".into()
+                    },
+                    tool_calls,
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+    #[tokio::test]
+    async fn tool_invocation_rechecks_policy_snapshot_after_model_returns() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(
+            &repos,
+            vec![batch_rule(
+                "user-a",
+                PrincipalRole::Member,
+                vec!["read_secret"],
+            )],
+        );
+        let llm = Arc::new(RevokingLlm {
+            repos: repos.clone(),
+            calls: AtomicUsize::default(),
+        });
+        let registry = Arc::new(super::super::MockToolRegistry::default());
+        let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
+        let tools: Arc<dyn ToolRegistryPort> = registry.clone();
+        let (engine, _, _) = pausing_engine(
+            &repos,
+            Arc::new(EnrichCounter::default()),
+            llm_port,
+            Some(tools),
+        );
+        assert_eq!(
+            engine
+                .admit_webhook(batch_request(
+                    "a",
+                    "user-a",
+                    "prompt_a",
+                    MentionKind::Addressed,
+                    Attachment::None,
+                ))
+                .await
+                .expect("admit"),
+            Outcome::Accepted
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while repos.sent_outbound.lock().expect("outbound").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("turn completed");
+        engine.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(llm.calls.load(SeqCst), 2);
+        assert!(
+            registry.invoked_tools.lock().expect("tools").is_empty(),
+            "stale policy snapshot must deny tool provider invocation"
+        );
+    }
+}

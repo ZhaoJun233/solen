@@ -106,6 +106,17 @@ pub trait ConversationRepo: Send + Sync {
         unsupported_admin_operation()
     }
 
+    /// Monotonic per-conversation policy revision advanced on every committed metadata change.
+    ///
+    /// `None` means the repository does not track revisions and callers must compare record
+    /// contents instead.
+    fn conversation_revision(
+        &self,
+        _key: &ConversationKey,
+    ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Loads a conversation record if present.
     fn get<'a>(
         &'a self,
@@ -387,6 +398,14 @@ pub trait SecretStore: Send + Sync {
 
     /// Lists stored secret names in deterministic sorted order (never exposes plaintext values).
     fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>>;
+
+    /// Monotonic credential commit revision advanced synchronously on every `put`/`delete`.
+    ///
+    /// `None` means the store does not track commits; token caches then fall back to value
+    /// fingerprinting, which cannot observe delete-then-restore of the same value.
+    fn credential_revision(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Persisted access control rule binding a principal/scope to a three-tier [`PrincipalRole`].
@@ -404,6 +423,44 @@ pub struct AccessRule {
     pub allowed_tools: Vec<String>,
     /// Unix timestamp (seconds) of last update.
     pub updated_unix: i64,
+}
+
+fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Deterministic fingerprint of the full ordered access-rule table snapshot.
+#[must_use]
+pub fn access_rules_fingerprint(rules: &[AccessRule]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for rule in rules {
+        for part in [
+            rule.scope_key.as_bytes(),
+            b"\x1f",
+            rule.principal_id.as_bytes(),
+            b"\x1f",
+        ] {
+            hash = hash_bytes(hash, part);
+        }
+        let role = match rule.role {
+            PrincipalRole::Owner => 0_u8,
+            PrincipalRole::Admin => 1,
+            PrincipalRole::Member => 2,
+            PrincipalRole::Blocked => 3,
+        };
+        hash = hash_bytes(hash, &[role, u8::from(rule.direct_allowlisted)]);
+        hash = hash_bytes(hash, &rule.updated_unix.to_le_bytes());
+        for tool in &rule.allowed_tools {
+            hash = hash_bytes(hash, &[0x1e]);
+            hash = hash_bytes(hash, tool.as_bytes());
+        }
+        hash = hash_bytes(hash, &[0x1d]);
+    }
+    hash
 }
 
 /// Persistence port for RBAC and allowlist rules (`access_rules` table).
@@ -429,6 +486,17 @@ pub trait AccessRuleRepo: Send + Sync {
 
     /// Lists all configured access rules in deterministic order.
     fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>>;
+
+    /// Revision of the access-rule snapshot used to detect concurrent policy changes.
+    ///
+    /// Defaults to hashing [`Self::list_rules`]; repositories with an atomic write counter should
+    /// mix it in so identical rewrites are still observable.
+    fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
+        Box::pin(async move {
+            let rules = self.list_rules().await?;
+            Ok(access_rules_fingerprint(&rules))
+        })
+    }
 }
 
 /// Persisted LLM provider record (`model_providers` table).

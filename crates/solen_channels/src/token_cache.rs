@@ -25,6 +25,7 @@ struct FlightResult {
     hard_expires_at: Option<i64>,
     // Bind the published result to the credential state observed when it was published.
     credential_epoch: u64,
+    credential_revision: Option<u64>,
 }
 type Flight = watch::Sender<Option<FlightResult>>;
 #[derive(Default)]
@@ -41,6 +42,8 @@ struct Inner {
     // Monotonic version of observed credential transitions (including deletion and same-value
     // restoration), so waiters never accept a token across an ABA identity change.
     credential_epoch: u64,
+    // Last store commit revision observed together with the cached credential state.
+    credential_revision: Option<u64>,
     generation: u64,
     invalidated_up_to: u64,
     state: State,
@@ -58,6 +61,9 @@ pub(crate) struct SingleflightTokenCache {
 struct Leader<'a> {
     cache: &'a SingleflightTokenCache,
     tx: Flight,
+    credential_epoch: u64,
+    credential_revision: Option<u64>,
+    fingerprint: Option<[u8; 32]>,
 }
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
@@ -76,6 +82,13 @@ fn denied() -> SolenError {
 }
 fn usable(secret: &SecretValue) -> bool {
     !secret.expose().trim().is_empty() && !secret.expose().chars().any(char::is_control)
+}
+fn same_fingerprint(left: Option<[u8; 32]>, right: Option<[u8; 32]>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => bool::from(left.as_slice().ct_eq(right.as_slice())),
+        (None, None) => true,
+        _ => false,
+    }
 }
 impl SingleflightTokenCache {
     pub fn new(
@@ -105,33 +118,58 @@ impl SingleflightTokenCache {
             inner.state = State::Empty;
         }
     }
+    fn store_revision(&self) -> Option<u64> {
+        self.secrets.credential_revision()
+    }
     async fn observe(&self) -> Result<SecretValue, SolenError> {
-        let value = self
-            .secrets
-            .resolve(&self.reference)
-            .await
-            .ok()
-            .flatten()
-            .filter(usable);
-        let mut inner = self.lock();
-        let Some(value) = value else {
-            if inner.fingerprint.is_some() {
+        for _attempt in 0..3 {
+            let rev_before = self.store_revision();
+            let value = self
+                .secrets
+                .resolve(&self.reference)
+                .await
+                .ok()
+                .flatten()
+                .filter(usable);
+            let rev_after = self.store_revision();
+            let mut inner = self.lock();
+            if rev_before != rev_after {
+                // A credential commit raced with this read; drop any cached identity state and
+                // re-read instead of trusting a possibly pre-commit snapshot.
+                if inner.fingerprint.is_some() || inner.credential_revision.is_some() {
+                    inner.credential_epoch = inner.credential_epoch.saturating_add(1);
+                }
+                inner.state = State::Empty;
+                continue;
+            }
+            let Some(value) = value else {
+                let changed = inner.fingerprint.is_some() || inner.credential_revision != rev_after;
                 inner.fingerprint = None;
+                inner.credential_revision = rev_after;
+                if changed {
+                    inner.credential_epoch = inner.credential_epoch.saturating_add(1);
+                }
+                inner.state = State::Empty;
+                return Err(denied());
+            };
+            let fingerprint: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
+            let fingerprint_changed = !same_fingerprint(inner.fingerprint, Some(fingerprint));
+            let revision_changed = inner.credential_revision != rev_after;
+            if fingerprint_changed || revision_changed {
+                inner.state = State::Empty;
+                inner.fingerprint = Some(fingerprint);
                 inner.credential_epoch = inner.credential_epoch.saturating_add(1);
             }
-            inner.state = State::Empty;
-            return Err(denied());
-        };
-        let fingerprint: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
-        if !inner
-            .fingerprint
-            .is_some_and(|old| bool::from(old.as_slice().ct_eq(fingerprint.as_slice())))
-        {
-            inner.state = State::Empty;
-            inner.fingerprint = Some(fingerprint);
+            inner.credential_revision = rev_after;
+            return Ok(value);
+        }
+        let mut inner = self.lock();
+        if inner.fingerprint.is_some() || inner.credential_revision.is_some() {
             inner.credential_epoch = inner.credential_epoch.saturating_add(1);
         }
-        Ok(value)
+        inner.fingerprint = None;
+        inner.state = State::Empty;
+        Err(denied())
     }
     pub async fn get<F: Future<Output = Result<(SecretValue, u64), SolenError>> + Send>(
         &self,
@@ -149,8 +187,17 @@ impl SingleflightTokenCache {
                     State::InFlight(tx) => Err(tx.subscribe()),
                     State::Empty | State::Cached(..) | State::Backoff(..) => {
                         let (tx, _) = watch::channel(None);
+                        let credential_epoch = inner.credential_epoch;
+                        let credential_revision = inner.credential_revision;
+                        let fingerprint = inner.fingerprint;
                         inner.state = State::InFlight(tx.clone());
-                        Ok(Leader { cache: self, tx })
+                        Ok(Leader {
+                            cache: self,
+                            tx,
+                            credential_epoch,
+                            credential_revision,
+                            fingerprint,
+                        })
                     }
                 }
             };
@@ -195,7 +242,9 @@ impl SingleflightTokenCache {
         hard_expires_at: i64,
         expected: [u8; 32],
         expected_epoch: u64,
+        expected_revision: Option<u64>,
     ) -> bool {
+        let store_revision = self.store_revision();
         let inner = self.lock();
         let fingerprint_matches = inner
             .fingerprint
@@ -204,6 +253,8 @@ impl SingleflightTokenCache {
             && generation > inner.invalidated_up_to
             && generation == inner.generation
             && inner.credential_epoch == expected_epoch
+            && inner.credential_revision == expected_revision
+            && store_revision == expected_revision
             && fingerprint_matches
     }
     async fn waiter_can_use(&self, published: &FlightResult) -> bool {
@@ -217,17 +268,18 @@ impl SingleflightTokenCache {
             return false;
         };
         let epoch = published.credential_epoch;
-        if !self.waiter_state_valid(token.generation, hard, expected, epoch) {
+        let revision = published.credential_revision;
+        if !self.waiter_state_valid(token.generation, hard, expected, epoch, revision) {
             return false;
         }
         // A single async secret read may return a snapshot captured before a concurrent delete or
         // rotation. Require two consecutive observations to agree with the published credential
-        // and keep the cache epoch unchanged across both awaits.
+        // and keep the cache epoch and store commit revision unchanged across both awaits.
         let Some(first) = self.resolve_fingerprint().await else {
             return false;
         };
         if !bool::from(first.as_slice().ct_eq(expected.as_slice()))
-            || !self.waiter_state_valid(token.generation, hard, expected, epoch)
+            || !self.waiter_state_valid(token.generation, hard, expected, epoch, revision)
         {
             return false;
         }
@@ -235,7 +287,7 @@ impl SingleflightTokenCache {
             return false;
         };
         bool::from(second.as_slice().ct_eq(expected.as_slice()))
-            && self.waiter_state_valid(token.generation, hard, expected, epoch)
+            && self.waiter_state_valid(token.generation, hard, expected, epoch, revision)
     }
     fn finish(
         &self,
@@ -243,13 +295,23 @@ impl SingleflightTokenCache {
         started: i64,
         result: Result<(SecretValue, u64), SolenError>,
     ) -> Output {
+        let store_revision = self.store_revision();
         let mut inner = self.lock();
         if !matches!(&inner.state,State::InFlight(tx) if tx.same_channel(&leader.tx)) {
+            return Err(denied());
+        }
+        if inner.credential_epoch != leader.credential_epoch
+            || inner.credential_revision != leader.credential_revision
+            || store_revision != leader.credential_revision
+            || !same_fingerprint(inner.fingerprint, leader.fingerprint)
+        {
+            inner.state = State::Empty;
             return Err(denied());
         }
         let now = read_now_unix(self.clock.as_ref());
         let fingerprint = inner.fingerprint;
         let credential_epoch = inner.credential_epoch;
+        let credential_revision = inner.credential_revision;
         let mut hard_expires_at = None;
         let output = result.and_then(|(value, ttl)| {
             let ttl = i64::try_from(ttl.min(2_592_000)).map_err(|_error| denied())?;
@@ -277,6 +339,7 @@ impl SingleflightTokenCache {
             fingerprint,
             hard_expires_at,
             credential_epoch,
+            credential_revision,
         }));
         output
     }
@@ -639,5 +702,155 @@ mod r4_tokens {
         ] {
             scenario(mode).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_revision_tests {
+    use super::*;
+    use solen_core::ports::BoxFuture;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_millis(500);
+
+    #[derive(Default)]
+    struct VersionedSource {
+        value: Mutex<Option<String>>,
+        version: AtomicU64,
+        reads: AtomicUsize,
+        pause_at: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+    impl TimeSource for VersionedSource {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(0, 0).unwrap()
+        }
+    }
+    impl SecretStore for VersionedSource {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+            Box::pin(async move {
+                let snapshot = self.value.lock().unwrap().clone();
+                let read = self.reads.fetch_add(1, SeqCst).saturating_add(1);
+                if read == self.pause_at.load(SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(snapshot.map(SecretValue::new))
+            })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            value: &'a SecretValue,
+            _: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                *self.value.lock().unwrap() = Some(value.expose().into());
+                self.version.fetch_add(1, SeqCst);
+                Ok(())
+            })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                *self.value.lock().unwrap() = None;
+                self.version.fetch_add(1, SeqCst);
+                Ok(())
+            })
+        }
+        fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn credential_revision(&self) -> Option<u64> {
+            Some(self.version.load(SeqCst))
+        }
+    }
+    fn cache(source: &Arc<VersionedSource>) -> SingleflightTokenCache {
+        SingleflightTokenCache::new(
+            (
+                ChannelKind::Feishu,
+                "app".into(),
+                "https://example.com".into(),
+            ),
+            "k".into(),
+            source.clone(),
+            source.clone(),
+        )
+    }
+    async fn fresh(cache: &SingleflightTokenCache) -> Option<u64> {
+        timeout(
+            LIMIT,
+            cache.get(|_, _| async { Ok((SecretValue::new("fresh"), 500)) }),
+        )
+        .await
+        .unwrap()
+        .ok()
+        .map(|issued| issued.generation)
+    }
+    #[tokio::test]
+    async fn same_value_restore_rejects_old_refresh_result() {
+        let source = Arc::new(VersionedSource::default());
+        source
+            .put("k", &SecretValue::new("original"), 0)
+            .await
+            .unwrap();
+        let cache = cache(&source);
+        let gate = Notify::new();
+        let mut leader = Box::pin(cache.get(|_, _| async {
+            gate.notified().await;
+            Ok((SecretValue::new("stale"), 500))
+        }));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(fresh(&cache));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        source.delete("k").await.unwrap();
+        source
+            .put("k", &SecretValue::new("original"), 1)
+            .await
+            .unwrap();
+        gate.notify_one();
+        assert!(timeout(LIMIT, &mut leader).await.unwrap().is_err());
+        let served = timeout(LIMIT, waiter).await.unwrap();
+        assert!(served.is_some());
+        assert_eq!(fresh(&cache).await, served);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
+    #[tokio::test]
+    async fn credential_change_during_waiter_final_recheck_rejects_stale_publication() {
+        let source = Arc::new(VersionedSource::default());
+        source
+            .put("k", &SecretValue::new("original"), 0)
+            .await
+            .unwrap();
+        source.pause_at.store(5, SeqCst);
+        let cache = cache(&source);
+        let gate = Notify::new();
+        let mut leader = Box::pin(cache.get(|_, _| async {
+            gate.notified().await;
+            Ok((SecretValue::new("first"), 500))
+        }));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(fresh(&cache));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        gate.notify_one();
+        let first = timeout(LIMIT, leader).await.unwrap().unwrap().generation;
+        assert_eq!(first, 1);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        timeout(LIMIT, source.entered.notified()).await.unwrap();
+        assert_eq!(source.reads.load(SeqCst), 5);
+        source
+            .put("k", &SecretValue::new("rotated"), 2)
+            .await
+            .unwrap();
+        source.release.notify_one();
+        let served = timeout(LIMIT, waiter).await.unwrap().unwrap();
+        assert_ne!(served, first);
+        assert_eq!(fresh(&cache).await, Some(served));
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
     }
 }

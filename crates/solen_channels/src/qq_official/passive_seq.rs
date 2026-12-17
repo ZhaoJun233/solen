@@ -12,6 +12,7 @@ use std::{
     },
 };
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 const MAX_TRACKED_TRIGGERS: usize = 4096;
 #[derive(PartialOrd, Ord, PartialEq, Eq, Clone)]
@@ -48,7 +49,8 @@ pub(super) struct TrackerTables {
 pub(super) struct PassiveSeqTracker(Arc<Mutex<TrackerTables>>);
 pub(super) struct PassiveTriggerSlot {
     deadline: i64,
-    revoked: AtomicBool,
+    // Cancellation token wakes in-flight connects/writes the moment the slot is revoked.
+    revoked: CancellationToken,
     pub send: AsyncMutex<TriggerSendState>,
 }
 pub(super) struct TriggerSendState {
@@ -79,10 +81,13 @@ impl PassiveTriggerSlot {
         if cancel.is_some_and(CancelTokenPort::is_cancelled) {
             return Err(super::stopped());
         }
-        if self.revoked.load(Ordering::Acquire) || now >= self.deadline {
+        if self.revoked.is_cancelled() || now >= self.deadline {
             return Err(denied("trigger_inactive"));
         }
         Ok(())
+    }
+    pub fn revoked_token(&self) -> &CancellationToken {
+        &self.revoked
     }
 }
 struct Reservation {
@@ -112,7 +117,7 @@ impl AdmissionCommitHook for Reservation {
             t.slots.entry(self.key.clone()).or_insert_with(|| {
                 Arc::new(PassiveTriggerSlot {
                     deadline: self.deadline,
-                    revoked: AtomicBool::new(false),
+                    revoked: CancellationToken::new(),
                     send: AsyncMutex::new(TriggerSendState {
                         max: self.max,
                         used: 0,
@@ -196,7 +201,7 @@ impl PassiveSeqTracker {
         let mut t = self.tables();
         for (k, s) in &t.slots {
             if k.conversation_key == conversation {
-                s.revoked.store(true, Ordering::Release);
+                s.revoked.cancel();
             }
         }
         t.record_watermark(conversation, event, now);

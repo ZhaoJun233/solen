@@ -17,6 +17,7 @@ use solen_core::{
     },
 };
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub(super) fn endpoints(c: &QqOfficialConfig) -> Result<(Endpoint, Endpoint), SolenError> {
@@ -299,6 +300,8 @@ pub(super) enum Failure {
     Connect,
     Unknown,
     Denied(SolenError),
+    // Slot was revoked while the request future was in flight (bytes may or may not be written).
+    Revoked,
 }
 impl Response {
     pub fn code(&self) -> Option<i64> {
@@ -344,7 +347,11 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
         gate: Option<SendGate<'_>>,
+        revoked: Option<&CancellationToken>,
     ) -> Result<Response, Failure> {
+        if revoked.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Failure::Revoked);
+        }
         if let Some(api) = &self.synthetic {
             if let Some(check) = gate {
                 check().map_err(Failure::Denied)?;
@@ -370,7 +377,18 @@ impl QqOfficialChannel {
         if let Some(t) = token {
             req = req.header(http::header::AUTHORIZATION, format!("QQBot {}", t.expose()));
         }
-        let response = req.send().await.map_err(|e| {
+        let sent = req.send();
+        let response = match revoked {
+            // Revocation can arrive after the synchronous gate but before the first byte is
+            // written; cancel the exchange instead of letting connect/write outlive the slot.
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(Failure::Revoked),
+                response = sent => response,
+            },
+            None => sent.await,
+        };
+        let response = response.map_err(|e| {
             if e.is_connect() {
                 Failure::Connect
             } else {
@@ -398,7 +416,7 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
     ) -> Result<Response, Failure> {
-        self.http_guarded(url, body, token, None).await
+        self.http_guarded(url, body, token, None, None).await
     }
     pub(super) async fn http_guarded(
         &self,
@@ -406,10 +424,11 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
         gate: Option<SendGate<'_>>,
+        revoked: Option<&CancellationToken>,
     ) -> Result<Response, Failure> {
         tokio::time::timeout(
             Duration::from_millis(self.config.http_timeout_ms),
-            self.request(url, body, token, gate),
+            self.request(url, body, token, gate, revoked),
         )
         .await
         .map_err(|_error| Failure::Unknown)?

@@ -153,7 +153,7 @@ pub(super) async fn patch(
         "UPDATE conversations SET {} WHERE conversation_key = ? RETURNING conversation_key, channel_kind, title_masked, persona_id, model_override, pacing_json, muted, last_active_unix",
         columns.join(", ")
     );
-    storage
+    let record = storage
         .writer()
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -164,7 +164,11 @@ pub(super) async fn patch(
         .map_err(map_sea_err)?
         .as_ref()
         .map(decode_conversation)
-        .transpose()
+        .transpose()?;
+    if record.is_some() {
+        storage.bump_conversation_revision(key.as_str());
+    }
+    Ok(record)
 }
 impl SolenStorage {
     /// Atomically distinguish a missing credential from a successful deletion.
@@ -173,6 +177,7 @@ impl SolenStorage {
     /// Returns a validation or storage failure.
     pub async fn delete_secret_checked(&self, name: &str) -> Result<bool, SolenError> {
         let name = SecretCipher::validate_secret_name(name).map_err(map_secret_err)?;
+        self.bump_secret_revision();
         let result = self
             .writer()
             .execute_raw(Statement::from_sql_and_values(

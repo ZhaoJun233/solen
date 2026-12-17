@@ -9,6 +9,7 @@ use solen_core::error::SolenError;
 use solen_core::policy::PrincipalRole;
 use solen_core::ports::{AccessRule, AccessRuleRepo, DedupRepo, DedupStatus, InboundMessage};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 /// Outcome returned by [`IngressGuard::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +187,18 @@ impl IngressGuard {
         now_unix: i64,
         ttl: i64,
     ) -> Result<IngressDecision, SolenError> {
-        let admitted = self.authorize(msg).await?;
+        self.check_with_ttl_cancellable(msg, now_unix, ttl, None)
+            .await
+    }
+
+    pub(crate) async fn check_with_ttl_cancellable(
+        &self,
+        msg: &InboundMessage,
+        now_unix: i64,
+        ttl: i64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<IngressDecision, SolenError> {
+        let admitted = self.authorize_inner(msg, cancel).await?;
         // 3. Fast read-only in-memory dedup check (never pollutes cache on downstream failure).
         if self.memory_dedup_contains(msg.channel, &msg.event_id, now_unix, ttl) {
             return Ok(IngressDecision::Duplicate);
@@ -219,6 +231,22 @@ impl IngressGuard {
         &self,
         msg: &InboundMessage,
     ) -> Result<IngressDecision, SolenError> {
+        self.authorize_inner(msg, None).await
+    }
+
+    pub(crate) async fn authorize_cancellable(
+        &self,
+        msg: &InboundMessage,
+        cancel: &CancellationToken,
+    ) -> Result<IngressDecision, SolenError> {
+        self.authorize_inner(msg, Some(cancel)).await
+    }
+
+    async fn authorize_inner(
+        &self,
+        msg: &InboundMessage,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<IngressDecision, SolenError> {
         // 1. Strict `official:` <-> channel trust-domain isolation (Fail-Closed).
         if !msg
             .conversation_key
@@ -231,11 +259,33 @@ impl IngressGuard {
         }
 
         // 2. Three-tier RBAC with strict `official:` isolation before mutating rate/dedup state.
-        let rule = self
+        let resolve = self
             .access_repo
-            .resolve_access(&msg.conversation_key, &msg.sender_id)
-            .await?;
+            .resolve_access(&msg.conversation_key, &msg.sender_id);
+        let rule = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
+                result = resolve => result?,
+            },
+            None => resolve.await?,
+        };
         resolve_effective_access(&msg.conversation_key, msg.channel, rule)
+    }
+
+    pub(crate) async fn access_revision(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<u64, SolenError> {
+        let revision = self.access_repo.access_revision();
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => Err(SolenError::Cancelled { component: "engine" }),
+                result = revision => result,
+            },
+            None => revision.await,
+        }
     }
     pub(crate) fn memory_dedup_contains(
         &self,

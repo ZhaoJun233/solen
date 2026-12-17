@@ -1203,3 +1203,74 @@ mod r4_revoke {
         run(DM, Persist::Fail, Stage::Acknowledged).await;
     }
 }
+
+mod r5_slot_revocation {
+    use super::*;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    struct LoopbackDns;
+    impl crate::ImageDnsResolver for LoopbackDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move { Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]) })
+        }
+    }
+    #[tokio::test]
+    async fn revocation_aborts_pending_tcp_exchange_before_first_write() {
+        let (mut ch, _) = setup();
+        ack(&ch, &event(DM, "a", NOW), 0).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 120)) })
+            .await
+            .unwrap();
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(DM).unwrap();
+        let mut tx = ch.send_with_receipt(&message, None);
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        let (mut io, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0_u8; 4096];
+        assert!(
+            timeout(Duration::from_millis(20), io.peek(&mut buf))
+                .await
+                .is_err()
+        );
+        let revoke = json!({"op":0,"t":"FRIEND_DEL","d":{"timestamp":NOW+1,"openid":"u","group_openid":"g"}});
+        ack(&ch, &revoke, 0).await;
+        assert!(
+            ch.tracker
+                .slot(&ch.key(DM, "a"))
+                .unwrap()
+                .check(NOW, None)
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(20), io.peek(&mut buf))
+                .await
+                .is_err()
+        );
+        let receipt = timeout(Duration::from_secs(3), tx).await.unwrap().unwrap();
+        assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+        assert_eq!(
+            timeout(Duration::from_secs(3), io.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+}
