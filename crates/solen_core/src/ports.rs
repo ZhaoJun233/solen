@@ -992,6 +992,13 @@ pub enum VisionCapability {
     Unsupported,
 }
 
+/// Engine-supplied revalidation hook consulted by channel enrichers before each quote or image
+/// download so a policy change committed mid-enrichment stops remaining side effects.
+pub trait EnrichmentPolicyPort: Send + Sync + std::fmt::Debug {
+    /// Returns `Ok(true)` only while the turn's authorization and conversation snapshot is current.
+    fn is_current(&self) -> BoxFuture<'_, Result<bool, SolenError>>;
+}
+
 /// Actor-scoped bounded enrichment request invoked after RBAC, dedup, pacing, and model route resolution.
 #[derive(Debug, Clone)]
 pub struct EnrichmentRequest {
@@ -1001,6 +1008,8 @@ pub struct EnrichmentRequest {
     pub vision: VisionCapability,
     /// Remaining per-turn total media byte budget (shared across debounced merged messages).
     pub max_total_media_bytes: usize,
+    /// Mid-enrichment policy probe; `None` only in isolated adapter tests.
+    pub policy: Option<Arc<dyn EnrichmentPolicyPort>>,
 }
 
 /// Output produced by [`InboundEnrichmentPort::enrich`] to splice into the Actor's turn blocks.

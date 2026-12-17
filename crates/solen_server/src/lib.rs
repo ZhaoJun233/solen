@@ -246,8 +246,12 @@ impl PreparedServer {
         let control_state = self.control_state;
         let refresh = self.bot_refresh.map(webhooks::Refresh::spawn);
         let run_result = self.runtime.run().await;
+        let shutdown_started = tokio::time::Instant::now();
         self.shutdown_token.cancel();
         control_state.mark_ready(ReadinessState::NotReady);
+        // Release webhook adapters stuck in first-permission reads before waiting for their
+        // leases; already committed turns remain supervised until engine shutdown below.
+        self.engine.cancel_admission();
         control_state.drain_channel_ingress().await;
         self.reload.drain().await;
 
@@ -271,7 +275,26 @@ impl PreparedServer {
 
         self.engine.shutdown(self.shutdown_grace).await;
         self.tool_registry.shutdown().await;
-        let storage_result = self.storage.checkpoint_and_close().await;
+        // The pools are marked closed as soon as close starts; after draining all owned leases and
+        // tasks only external checked-out readers can still block it, so bound the wait by the
+        // remaining shutdown grace instead of holding the daemon open indefinitely.
+        let remaining_grace = self
+            .shutdown_grace
+            .saturating_sub(shutdown_started.elapsed());
+        let storage_result = match tokio::time::timeout(
+            remaining_grace,
+            self.storage.checkpoint_and_close(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                aster_forge_logging::warn!(
+                    "storage close exceeded shutdown grace with outstanding readers"
+                );
+                Ok(())
+            }
+        };
         let metrics_result = self
             .metrics
             .shutdown(Duration::from_secs(5))

@@ -1840,3 +1840,455 @@ mod r6_policy_boundaries {
         }
     }
 }
+
+mod r7_policy_and_cancel_guards {
+    use super::*;
+    use solen_core::policy::ToolMutability;
+    use solen_core::ports::{
+        AccessRule, AccessRuleRepo, ConversationRecord, LlmToolCall, MuteState, StoredMessage,
+        ToolCallContext, ToolName, ToolOutput, ToolSpec,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio_util::sync::CancellationToken;
+
+    struct PendingAccess;
+    impl AccessRuleRepo for PendingAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            Box::pin(async { std::future::pending().await })
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            _rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_submit_with_caller_token_aborts_link_task() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            Arc::new(PendingAccess),
+            repos.clone(),
+        ));
+        let settings = EngineSettings::default();
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard,
+            Arc::new(EnginePorts {
+                conversations: repos.clone(),
+                memory: repos.clone(),
+                llm: mock(MockLlmMode::Echo),
+                channels: BTreeMap::new(),
+                tools: None,
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        for index in 0..16 {
+            let caller = CancellationToken::new();
+            let mut submit = Box::pin(engine.submit(
+                local_msg(
+                    "local:webhook",
+                    &format!("e{index}"),
+                    &format!("m{index}"),
+                    ChatVisibility::Direct,
+                    MentionKind::Addressed,
+                ),
+                None,
+                Some(caller),
+            ));
+            assert!(
+                std::future::Future::poll(
+                    submit.as_mut(),
+                    &mut std::task::Context::from_waker(std::task::Waker::noop())
+                )
+                .is_pending()
+            );
+            drop(submit);
+        }
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            baseline,
+            "dropped submits must abort caller-linked tasks immediately"
+        );
+        engine.shutdown(Duration::from_millis(10)).await;
+        assert_eq!(metrics.num_alive_tasks(), baseline);
+    }
+
+    struct GatedConversation {
+        inner: Arc<InMemoryRepos>,
+        armed: AtomicBool,
+        hit: Notify,
+        go: Notify,
+    }
+    impl ConversationRepo for GatedConversation {
+        fn get<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+            Box::pin(async move {
+                if self.armed.swap(false, SeqCst) {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                self.inner.get(key).await
+            })
+        }
+        fn upsert<'a>(
+            &'a self,
+            record: &'a ConversationRecord,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.inner.upsert(record)
+        }
+        fn set_muted<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            state: MuteState,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.inner.set_muted(key, state)
+        }
+        fn touch<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            channel: ChannelKind,
+            title: String,
+            now: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.inner.touch(key, channel, title, now)
+        }
+        fn has_platform_message<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            self.inner.has_platform_message(key, platform_id)
+        }
+        fn append_message<'a>(
+            &'a self,
+            message: &'a StoredMessage,
+        ) -> BoxFuture<'a, Result<i64, SolenError>> {
+            self.inner.append_message(message)
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.inner.recent_messages(key, limit)
+        }
+        fn messages_after<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            after_id: i64,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.inner.messages_after(key, after_id, limit)
+        }
+        fn conversation_revision(
+            &self,
+            key: &ConversationKey,
+        ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+            self.inner.conversation_revision(key)
+        }
+    }
+
+    struct GatedTools {
+        reads: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+        hit: Notify,
+        go: Notify,
+    }
+    impl ToolRegistryPort for GatedTools {
+        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: ToolName::parse("read_secret").expect("valid tool"),
+                description: "Read-only synthetic tool".to_owned(),
+                input_schema: serde_json::json!({"type": "object"}),
+                mutability: ToolMutability::ReadOnly,
+                timeout_ms: 5_000,
+            }]
+        }
+        fn list_for_scope_versioned(
+            &self,
+            key: &ConversationKey,
+            role: PrincipalRole,
+        ) -> (u64, Vec<ToolSpec>) {
+            (17, self.list_for_scope(key, role))
+        }
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            tool_name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            Box::pin(async move {
+                self.calls.lock().expect("calls").push(tool_name.to_owned());
+                if self.reads.fetch_add(1, SeqCst) == 0 {
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                Ok(ToolOutput {
+                    content: format!("ran:{tool_name}"),
+                    is_error: false,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    struct ReadTwiceLlm {
+        calls: AtomicUsize,
+    }
+    impl LlmProviderPort for ReadTwiceLlm {
+        fn provider_id(&self) -> &'static str {
+            "r7-read-twice"
+        }
+        fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+            VisionCapability::Supported
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                let turn = self.calls.fetch_add(1, SeqCst);
+                let tool_calls = if turn == 0 {
+                    (0..2)
+                        .map(|index| LlmToolCall {
+                            call_id: format!("c{index}"),
+                            tool_name: "read_secret".to_owned(),
+                            arguments: serde_json::json!({}),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(LlmResponse {
+                    provider_id: "r7-read-twice".to_owned(),
+                    model: request.model_alias.clone(),
+                    text: "answer".to_owned(),
+                    tool_calls,
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_recheck_rejects_access_change_committed_during_conversation_read() {
+        let repos = Arc::new(InMemoryRepos::default());
+        replace_rules(
+            &repos,
+            vec![batch_rule(
+                "user-a",
+                PrincipalRole::Admin,
+                vec!["read_secret"],
+            )],
+        );
+        let conversation = Arc::new(GatedConversation {
+            inner: repos.clone(),
+            armed: AtomicBool::new(false),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let registry = Arc::new(GatedTools {
+            reads: AtomicUsize::default(),
+            calls: Mutex::new(Vec::new()),
+            hit: Notify::new(),
+            go: Notify::new(),
+        });
+        let llm = Arc::new(ReadTwiceLlm {
+            calls: AtomicUsize::default(),
+        });
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            max_read_tool_concurrency: 1,
+            ..EngineSettings::default()
+        };
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            repos.clone(),
+            repos.clone(),
+        ));
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard,
+            Arc::new(EnginePorts {
+                conversations: conversation.clone(),
+                memory: repos.clone(),
+                llm,
+                channels: BTreeMap::from([(
+                    ChannelKind::Local,
+                    repos.clone() as Arc<dyn ChannelOutboundPort>,
+                )]),
+                tools: Some(registry.clone()),
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        assert_eq!(
+            engine
+                .admit_webhook(batch_request(
+                    "a",
+                    "user-a",
+                    "prompt_a",
+                    MentionKind::Addressed,
+                    Attachment::None,
+                ))
+                .await
+                .expect("admit"),
+            Outcome::Accepted
+        );
+        tokio::time::timeout(Duration::from_secs(2), registry.hit.notified())
+            .await
+            .expect("first read started");
+        conversation.armed.store(true, SeqCst);
+        registry.go.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), conversation.hit.notified())
+            .await
+            .expect("policy recheck paused in conversation read");
+        replace_rules(
+            &repos,
+            vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+        );
+        conversation.go.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while repos.sent_outbound.lock().expect("outbound").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("turn completed");
+        engine.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(
+            registry.calls.lock().expect("calls").as_slice(),
+            ["read_secret"],
+            "access change committed during the recheck conversation read must deny the second tool"
+        );
+    }
+}
+
+mod r7_shutdown_admission {
+    use super::*;
+    use solen_core::ports::AccessRuleRepo;
+    use std::collections::BTreeMap;
+    use tokio::time::timeout;
+
+    struct PendingAccess;
+    impl AccessRuleRepo for PendingAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            _key: &'a ConversationKey,
+            _principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            Box::pin(async { std::future::pending().await })
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            _rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_admission_releases_suspended_webhook_without_engine_shutdown() {
+        let repos = Arc::new(InMemoryRepos::default());
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            Arc::new(PendingAccess),
+            repos.clone(),
+        ));
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard,
+            Arc::new(EnginePorts {
+                conversations: repos.clone(),
+                memory: repos.clone(),
+                llm: mock(MockLlmMode::Echo),
+                channels: BTreeMap::new(),
+                tools: None,
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        let task_engine = engine.clone();
+        let pending = tokio::spawn(async move { task_engine.admit_webhook(request("id")).await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        engine.cancel_admission();
+        let outcome = timeout(Duration::from_millis(500), pending)
+            .await
+            .expect("cancelled admission returns")
+            .expect("join")
+            .expect("admit");
+        assert_eq!(outcome, Outcome::Closing);
+        assert!(repos.dedup.lock().expect("dedup").is_empty());
+        assert_eq!(engine.active_actor_count(), 0);
+        assert!(matches!(
+            engine
+                .submit(
+                    local_msg(
+                        "local:webhook",
+                        "x",
+                        "y",
+                        ChatVisibility::Direct,
+                        MentionKind::Addressed,
+                    ),
+                    None,
+                    None,
+                )
+                .await,
+            Err(SolenError::Cancelled { .. })
+        ));
+        engine.shutdown(Duration::from_millis(10)).await;
+    }
+}

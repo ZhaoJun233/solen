@@ -22,11 +22,11 @@ use solen_core::{
     error::SolenError,
     ports::{
         AdmissionCommitHook, BoxFuture, CancelTokenPort, ChannelOutboundPort, DeliveryStatus,
-        EnrichmentOutcome, EnrichmentRequest, InboundAdmissionOutcome as Admission,
-        InboundDispatchPort, InboundEnrichmentPort, OutboundDeliveryReceipt as Receipt,
-        OutboundMessage, ReadinessProbe, SecretStore, SecretValue, VisionCapability,
-        WebhookHeaderSpec, WebhookHttpStatus as Status, WebhookIngressPort, WebhookRequest,
-        WebhookResponse,
+        EnrichmentOutcome, EnrichmentPolicyPort, EnrichmentRequest,
+        InboundAdmissionOutcome as Admission, InboundDispatchPort, InboundEnrichmentPort,
+        OutboundDeliveryReceipt as Receipt, OutboundMessage, ReadinessProbe, SecretStore,
+        SecretValue, VisionCapability, WebhookHeaderSpec, WebhookHttpStatus as Status,
+        WebhookIngressPort, WebhookRequest, WebhookResponse,
     },
 };
 use std::{
@@ -101,6 +101,14 @@ fn failed() -> SolenError {
 fn stopped() -> SolenError {
     SolenError::Cancelled {
         component: "feishu",
+    }
+}
+async fn enrichment_policy_current(
+    policy: Option<&dyn EnrichmentPolicyPort>,
+) -> Result<bool, SolenError> {
+    match policy {
+        Some(policy) => policy.is_current().await,
+        None => Ok(true),
     }
 }
 fn ok(msg: &str) -> WebhookResponse {
@@ -522,7 +530,12 @@ impl FeishuChannel {
         request: EnrichmentRequest,
         cancel: Option<&dyn CancelTokenPort>,
     ) -> Result<EnrichmentOutcome, SolenError> {
-        let spec = request.spec;
+        let EnrichmentRequest {
+            spec,
+            vision,
+            max_total_media_bytes,
+            policy,
+        } = request;
         let mid = &spec.platform_msg_id;
         let binding = self.binding(spec.conversation_key.as_str(), mid)?;
         if spec.channel != ChannelKind::Feishu
@@ -534,6 +547,9 @@ impl FeishuChannel {
         let mut out = EnrichmentOutcome::default();
         if let Some(parent) = spec.quote_message_id {
             let preview = if self.config.fetch_quote_context {
+                if !enrichment_policy_current(policy.as_deref()).await? {
+                    return Err(stopped());
+                }
                 self.api(&format!("/open-apis/im/v1/messages/{parent}"), None)
                     .await
                     .ok()
@@ -546,9 +562,13 @@ impl FeishuChannel {
                 preview,
             });
         }
-        let mut lease = self.deps.budget.begin_turn(request.max_total_media_bytes);
+        let mut lease = self.deps.budget.begin_turn(max_total_media_bytes);
         for key in spec.image_locators {
-            let reason = if request.vision != VisionCapability::Supported {
+            // Each download is a separate side effect: policy may have changed since the last one.
+            if !enrichment_policy_current(policy.as_deref()).await? {
+                return Err(stopped());
+            }
+            let reason = if vision != VisionCapability::Supported {
                 "model_no_vision"
             } else if let Some(reservation) = lease.reserve(self.config.max_image_bytes) {
                 match self.fetch(mid, &key, reservation.limit(), cancel).await {

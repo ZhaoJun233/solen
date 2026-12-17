@@ -1482,6 +1482,125 @@ format = "text"
         storage.checkpoint_and_close().await.expect("close");
     }
 
+    struct WriteWakeup(tokio::sync::Notify);
+    impl std::task::Wake for WriteWakeup {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    async fn poll_pending_step<F: std::future::Future + ?Sized>(future: std::pin::Pin<&mut F>) {
+        let notify = Arc::new(WriteWakeup(tokio::sync::Notify::new()));
+        {
+            let waker = std::task::Waker::from(notify.clone());
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(future.poll(&mut context).is_pending());
+        }
+        notify.0.notified().await;
+    }
+    async fn durable_credential_revision(storage: &SolenStorage) -> u64 {
+        storage
+            .get_setting("credential_revisions", "revision")
+            .await
+            .expect("durable revision")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn dropped_committed_writes_sync_revision_while_cancelled_and_failed_writes_do_not() {
+        use aster_forge_db::transaction::{begin_write, rollback};
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+        let original = SecretValue::new("original");
+        storage.put("fixture", &original, 10).await.expect("seed");
+        let initial = durable_credential_revision(&storage).await;
+
+        // Same-value write driven until the reader observes the commit, then dropped before the
+        // write future is polled again.
+        let mut put = Box::pin(storage.put("fixture", &original, 11));
+        loop {
+            poll_pending_step(put.as_mut()).await;
+            if durable_credential_revision(&storage).await > initial {
+                break;
+            }
+        }
+        drop(put);
+        let after_same = durable_credential_revision(&storage).await;
+        assert_eq!(after_same, initial + 1);
+        assert_eq!(storage.credential_revision(), Some(after_same));
+        assert!(
+            storage
+                .resolve("fixture")
+                .await
+                .expect("resolve")
+                .is_some_and(|value| value.expose() == "original")
+        );
+
+        // Queued cancellation never reaches commit and must not advance the revision.
+        let hold = begin_write(storage.writer()).await.expect("hold writer");
+        let mut cancelled = Box::pin(storage.delete("fixture"));
+        assert!(matches!(
+            Future::poll(
+                cancelled.as_mut(),
+                &mut Context::from_waker(std::task::Waker::noop())
+            ),
+            Poll::Pending
+        ));
+        drop(cancelled);
+        rollback(hold).await.expect("release writer");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(storage.credential_revision(), Some(after_same));
+        assert!(storage.resolve("fixture").await.expect("resolve").is_some());
+
+        // Delete committed through the same dropped-acknowledgement path still becomes visible.
+        let mut delete = Box::pin(storage.delete("fixture"));
+        loop {
+            poll_pending_step(delete.as_mut()).await;
+            if durable_credential_revision(&storage).await > after_same {
+                break;
+            }
+        }
+        drop(delete);
+        let after_delete = durable_credential_revision(&storage).await;
+        assert_eq!(after_delete, after_same + 1);
+        assert_eq!(storage.credential_revision(), Some(after_delete));
+        assert!(storage.resolve("fixture").await.expect("resolve").is_none());
+
+        // Rejected transactions roll back without advancing the revision.
+        storage
+            .writer()
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "CREATE TRIGGER fail_rev BEFORE UPDATE ON settings \
+                 WHEN OLD.scope_key='credential_revisions' \
+                 BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+            ))
+            .await
+            .expect("trigger");
+        let rejected = SecretValue::new("never");
+        assert!(storage.put("fixture", &rejected, 12).await.is_err());
+        assert!(storage.delete("fixture").await.is_err());
+        assert_eq!(storage.credential_revision(), Some(after_delete));
+        assert!(storage.resolve("fixture").await.expect("resolve").is_none());
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
     #[tokio::test]
     async fn credential_revision_survives_reopen() {
         let tmp = TempDir::new().expect("tempdir");

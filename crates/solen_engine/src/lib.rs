@@ -242,6 +242,14 @@ impl EngineRuntime {
         }
     }
 
+    /// Cancels read-only admission stages before channel leases drain; committed turns keep
+    /// their supervision until [`Self::shutdown`].
+    pub fn cancel_admission(&self) {
+        if let Some(sup) = &self.supervisor {
+            sup.cancel_admission();
+        }
+    }
+
     /// Gracefully drains inflight turns up to `grace`, cancels stragglers, and joins all tasks.
     pub async fn shutdown(&self, grace: Duration) {
         if let Some(sup) = &self.supervisor {

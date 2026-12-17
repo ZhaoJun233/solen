@@ -1474,3 +1474,160 @@ mod first_write_boundary {
         server.abort();
     }
 }
+
+mod r7_queued_deadline {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    struct LoopbackDns;
+    impl crate::ImageDnsResolver for LoopbackDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<std::net::SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move {
+                Ok(vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))])
+            })
+        }
+    }
+    async fn prepared(key: &str) -> (QqOfficialChannel, Arc<Fixture>, TcpListener) {
+        let (mut ch, f) = setup();
+        ack(&ch, &event(key, "a", NOW), 0).await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 7200)) })
+            .await
+            .unwrap();
+        (ch, f, listener)
+    }
+    fn outbound(key: &str) -> OutboundMessage {
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(key).unwrap();
+        message
+    }
+    // Reproduces the 3599s -> 3600s race after the request is queued in the connection task:
+    // the gate-denial observation must retire the parked send before that task can write.
+    #[tokio::test]
+    async fn queued_deadline_gate_denial_blocks_first_write_after_connection_turn() {
+        for key in [DM, GROUP] {
+            let (ch, f, listener) = prepared(key).await;
+            f.now.store(NOW + 3599, SeqCst);
+            let message = outbound(key);
+            let mut tx = ch.send_with_receipt(&message, None);
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0_u8; 4096];
+            assert!(
+                timeout(Duration::from_millis(20), io.peek(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            assert!(matches!(
+                io.try_read(&mut buf),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            f.now.store(NOW + 3600, SeqCst);
+            assert!(
+                ch.tracker
+                    .slot(&ch.key(key, "a"))
+                    .unwrap()
+                    .check(ch.now(), None)
+                    .is_err()
+            );
+            let stdio = io.into_std().unwrap();
+            stdio.set_nonblocking(false).unwrap();
+            stdio
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert!(matches!(
+                stdio.peek(&mut buf),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            ));
+            stdio.set_nonblocking(true).unwrap();
+            let mut io = tokio::net::TcpStream::from_std(stdio).unwrap();
+            tokio::task::yield_now().await;
+            let wire = async {
+                let n = io.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return 0;
+                }
+                assert!(buf.get(..n).unwrap().starts_with(b"POST "));
+                io.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}",
+                )
+                .await
+                .unwrap();
+                1
+            };
+            let (reply, posts) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            let receipt = reply.unwrap();
+            assert_eq!(posts, 0);
+            assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+            assert!(receipt.delivered_text.is_empty());
+            assert!(receipt.message_ids.is_empty());
+        }
+    }
+    // Once POST bytes may have left, expiry must still converge to Uncertain and never retry.
+    #[tokio::test]
+    async fn expiry_after_dispatch_keeps_uncertain_without_retrying_batch() {
+        for key in [DM, GROUP] {
+            let (ch, f, listener) = prepared(key).await;
+            let message = outbound(key);
+            let mut tx = ch.send_with_receipt(&message, None);
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (mut io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let received = Arc::new(tokio::sync::Notify::new());
+            let server = {
+                let posts = Arc::clone(&posts);
+                let received = Arc::clone(&received);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let n = io.read(&mut buf).await.unwrap();
+                    assert!(buf.get(..n).unwrap().starts_with(b"POST "));
+                    posts.fetch_add(1, SeqCst);
+                    received.notify_one();
+                    std::future::pending::<()>().await;
+                })
+            };
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            timeout(LIMIT, received.notified()).await.unwrap();
+            f.now.store(NOW + 3600, SeqCst);
+            assert!(
+                ch.tracker
+                    .slot(&ch.key(key, "a"))
+                    .unwrap()
+                    .check(ch.now(), None)
+                    .is_err()
+            );
+            let receipt = timeout(LIMIT, tx).await.unwrap().unwrap();
+            assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+            assert!(receipt.delivered_text.is_empty());
+            assert!(receipt.message_ids.is_empty());
+            tokio::task::yield_now().await;
+            assert_eq!(posts.load(SeqCst), 1);
+            server.abort();
+        }
+    }
+}

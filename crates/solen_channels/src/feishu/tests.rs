@@ -587,6 +587,7 @@ async fn enrichment_requires_admission_vision_and_matching_resources() {
         },
         vision: VisionCapability::Unsupported,
         max_total_media_bytes: 64,
+        policy: None,
     };
     assert!(ch.enrich(request.clone(), None).await.is_err());
     ch.receive(signed(BUSINESS, EVENT_SIG)).await.unwrap();
@@ -685,4 +686,110 @@ fn post_image_cap_honors_configured_limit_up_to_eight() {
     );
     let (req5, _) = protocol::inbound(&event, None, 5).unwrap();
     assert_eq!(req5.enrichment.unwrap().image_locators.len(), 5);
+}
+
+#[derive(Default)]
+struct CountingPlatform {
+    quotes: AtomicUsize,
+    images: AtomicUsize,
+}
+impl ImageFetchPort for CountingPlatform {
+    fn fetch_image<'a>(
+        &'a self,
+        _url: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async { Err(ImageFetchError::UnsupportedMime) })
+    }
+    fn fetch_image_with_bearer<'a>(
+        &'a self,
+        _url: &'a str,
+        _origin: &'a str,
+        _token: &'a SecretValue,
+        _limit: usize,
+        _cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<BoundedImage, ImageFetchError>> {
+        Box::pin(async move {
+            self.images.fetch_add(1, SeqCst);
+            Ok(
+                BoundedImage::new("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec())
+                    .expect("image"),
+            )
+        })
+    }
+}
+impl SyntheticApi for CountingPlatform {
+    fn respond<'a>(
+        &'a self,
+        path: &'a str,
+        _body: Option<&'a Value>,
+        _token: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<(http::StatusCode, Value), SolenError>> {
+        Box::pin(async move {
+            if path.ends_with("/tenant_access_token/internal") {
+                return Ok((
+                    http::StatusCode::OK,
+                    json!({"code":0,"tenant_access_token":"synthetic","expire":600}),
+                ));
+            }
+            assert_eq!(path, "/open-apis/im/v1/messages/om0");
+            self.quotes.fetch_add(1, SeqCst);
+            Ok((
+                http::StatusCode::OK,
+                json!({"code":0,"data":{"items":[{"message_id":"om0","chat_id":"oc1","body":{"content":"{\"text\":\"quote\"}"}}]}}),
+            ))
+        })
+    }
+}
+#[derive(Debug)]
+struct SwitchPolicy {
+    calls: AtomicUsize,
+    allow: usize,
+}
+impl EnrichmentPolicyPort for SwitchPolicy {
+    fn is_current(&self) -> BoxFuture<'_, Result<bool, SolenError>> {
+        Box::pin(async move { Ok(self.calls.fetch_add(1, SeqCst) < self.allow) })
+    }
+}
+#[tokio::test]
+async fn enrichment_rechecks_policy_before_each_quote_and_image_fetch() {
+    use solen_core::ports::DeferredEnrichment;
+    for (allow, expected_images) in [(2usize, 1usize), (1usize, 0usize)] {
+        let (mut ch, _) = setup();
+        ch.receive(signed(BUSINESS, EVENT_SIG))
+            .await
+            .expect("admitted");
+        ch.config.fetch_quote_context = true;
+        let platform = Arc::new(CountingPlatform::default());
+        ch.use_synthetic_api(platform.clone());
+        let policy = Arc::new(SwitchPolicy {
+            calls: AtomicUsize::default(),
+            allow,
+        });
+        let request = EnrichmentRequest {
+            spec: DeferredEnrichment {
+                channel: ChannelKind::Feishu,
+                conversation_key: ConversationKey::parse("feishu:group:oc1").expect("key"),
+                platform_msg_id: "om1".into(),
+                quote_message_id: Some("om0".into()),
+                image_locators: vec!["img1".into()],
+            },
+            vision: VisionCapability::Supported,
+            max_total_media_bytes: 64,
+            policy: Some(policy.clone()),
+        };
+        let result = ch.enrich(request, None).await;
+        assert_eq!(
+            policy.calls.load(SeqCst),
+            2,
+            "quote and image fetches must each recheck policy"
+        );
+        assert_eq!(platform.quotes.load(SeqCst), 1);
+        assert_eq!(platform.images.load(SeqCst), expected_images);
+        if allow == 1 {
+            assert!(matches!(result, Err(SolenError::Cancelled { .. })));
+        } else {
+            assert!(result.is_ok());
+        }
+    }
 }

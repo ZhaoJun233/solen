@@ -99,6 +99,9 @@ impl PassiveTriggerSlot {
             return Err(super::stopped());
         }
         if self.revoked.is_cancelled() || now >= self.deadline {
+            // A denying gate observation is authoritative over any queued write: retire the
+            // slot so the connection task sees a canceled response callback before writing.
+            drop(self.retire());
             return Err(denied("trigger_inactive"));
         }
         Ok(())
@@ -179,7 +182,10 @@ impl PassiveTriggerSlot {
     pub(super) fn expire_send(&self, id: u64) {
         self.clear_send(id);
     }
-    fn release_send(&self) -> Option<InFlightSend> {
+    // Cancels waiters and, once the request was handed to the connection task, drops the parked
+    // future so hyper sees a canceled response callback before it can write the first byte.
+    fn retire(&self) -> Option<InFlightSend> {
+        self.revoked.cancel();
         let mut state = self.inflight();
         state.revoked = true;
         let dispatched = state.send.as_ref().is_some_and(|(_, _, _, d)| *d);
@@ -310,7 +316,7 @@ impl PassiveSeqTracker {
         }
         let mut dropped = Vec::new();
         for slot in targets {
-            if let Some(future) = slot.release_send() {
+            if let Some(future) = slot.retire() {
                 dropped.push(future);
             }
         }

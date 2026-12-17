@@ -1,15 +1,16 @@
 //! Webhook admission owns a non-evicting slot until the durable decision is resolved.
 use super::{
     ActorSharedContext, BoundedMailbox, ConversationSupervisor, EngineCancelAdapter,
-    IngressDecision, PolicySnapshot, TurnWork, policy_snapshot_current, read_now_unix,
+    IngressDecision, PolicySnapshot, TurnWork, policy_snapshot_current,
+    policy_snapshot_current_parts, read_now_unix,
 };
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::ports::{
-    ConversationRecord, DedupStatus, DeferredEnrichment, EnrichmentRequest,
-    InboundAdmissionOutcome as Outcome, InboundEnrichmentPort, VisionCapability,
-    WebhookAdmissionRequest,
+    BoxFuture, ConversationRecord, ConversationRepo, DedupStatus, DeferredEnrichment,
+    EnrichmentPolicyPort, EnrichmentRequest, InboundAdmissionOutcome as Outcome,
+    InboundEnrichmentPort, VisionCapability, WebhookAdmissionRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -258,6 +259,7 @@ impl ConversationSupervisor {
                 _pending: pending,
             }),
             enrichment: Vec::new(),
+            _cancel_link: None,
         };
         if self.accepting.load(Ordering::Acquire)
             && reservation.commit_reserved(work, || {
@@ -313,6 +315,45 @@ struct EnrichState<'a> {
     conversation_key: &'a ConversationKey,
     cancel: &'a CancellationToken,
     started: tokio::time::Instant,
+}
+
+struct EnrichmentPolicy {
+    ingress: Arc<crate::guard::IngressGuard>,
+    conversations: Arc<dyn ConversationRepo>,
+    key: ConversationKey,
+    snapshot: PolicySnapshot,
+    cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for EnrichmentPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrichmentPolicy").finish_non_exhaustive()
+    }
+}
+
+impl EnrichmentPolicyPort for EnrichmentPolicy {
+    fn is_current(&self) -> BoxFuture<'_, Result<bool, SolenError>> {
+        Box::pin(async move {
+            policy_snapshot_current_parts(
+                &self.ingress,
+                &*self.conversations,
+                &self.key,
+                &self.snapshot,
+                &self.cancel,
+            )
+            .await
+        })
+    }
+}
+
+fn enrichment_policy(state: &EnrichState<'_>) -> Arc<dyn EnrichmentPolicyPort> {
+    Arc::new(EnrichmentPolicy {
+        ingress: Arc::clone(&state.shared.ingress),
+        conversations: Arc::clone(&state.shared.ports.conversations),
+        key: state.conversation_key.clone(),
+        snapshot: state.snapshot.clone(),
+        cancel: state.cancel.clone(),
+    })
 }
 
 async fn enrich_item(state: &mut EnrichState<'_>, item: &mut TurnWork) -> Result<bool, SolenError> {
@@ -375,6 +416,7 @@ async fn enrich_item(state: &mut EnrichState<'_>, item: &mut TurnWork) -> Result
         spec,
         vision: state.vision,
         max_total_media_bytes: state.remaining,
+        policy: Some(enrichment_policy(state)),
     };
     let adapter = EngineCancelAdapter {
         token: state.cancel.clone(),

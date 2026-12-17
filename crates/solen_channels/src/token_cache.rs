@@ -133,7 +133,10 @@ impl SingleflightTokenCache {
                 .filter(usable);
             let rev_after = self.store_revision();
             let mut inner = self.lock();
-            if rev_before != rev_after {
+            // Re-read under the state lock so a revision that advanced after the bracketing read
+            // cannot be recorded as observed with a stale snapshot.
+            let rev_locked = self.store_revision();
+            if rev_before != rev_after || rev_after != rev_locked {
                 // A credential commit raced with this read; drop any cached identity state and
                 // re-read instead of trusting a possibly pre-commit snapshot.
                 if inner.fingerprint.is_some() || inner.credential_revision.is_some() {
@@ -181,25 +184,43 @@ impl SingleflightTokenCache {
             let election = {
                 let mut inner = self.lock();
                 let now = read_now_unix(self.clock.as_ref());
-                match &inner.state {
-                    State::Cached(token, soft) if now < *soft => return Ok(token.clone()),
-                    State::Backoff(until, error) if now < *until => return Err(error.clone()),
-                    State::InFlight(tx) => Err(tx.subscribe()),
-                    State::Empty | State::Cached(..) | State::Backoff(..) => {
-                        let (tx, _) = watch::channel(None);
-                        let credential_epoch = inner.credential_epoch;
-                        let credential_revision = inner.credential_revision;
-                        let fingerprint = inner.fingerprint;
-                        inner.state = State::InFlight(tx.clone());
-                        Ok(Leader {
-                            cache: self,
-                            tx,
-                            credential_epoch,
-                            credential_revision,
-                            fingerprint,
-                        })
+                let revision_current = self.store_revision() == inner.credential_revision;
+                if !revision_current
+                    && matches!(&inner.state, State::Cached(..) | State::Backoff(..))
+                {
+                    // The store advanced past the state this observation produced; do not serve
+                    // it, re-observe under a fresh synchronous revision instead.
+                    inner.state = State::Empty;
+                    if inner.fingerprint.is_some() || inner.credential_revision.is_some() {
+                        inner.credential_epoch = inner.credential_epoch.saturating_add(1);
                     }
+                    None
+                } else {
+                    Some(match &inner.state {
+                        State::Cached(token, soft) if now < *soft => return Ok(token.clone()),
+                        State::Backoff(until, error) if now < *until => {
+                            return Err(error.clone());
+                        }
+                        State::InFlight(tx) => Err(tx.subscribe()),
+                        State::Empty | State::Cached(..) | State::Backoff(..) => {
+                            let (tx, _) = watch::channel(None);
+                            let credential_epoch = inner.credential_epoch;
+                            let credential_revision = inner.credential_revision;
+                            let fingerprint = inner.fingerprint;
+                            inner.state = State::InFlight(tx.clone());
+                            Ok(Leader {
+                                cache: self,
+                                tx,
+                                credential_epoch,
+                                credential_revision,
+                                fingerprint,
+                            })
+                        }
+                    })
                 }
+            };
+            let Some(election) = election else {
+                continue;
             };
             drop(serial);
             match election {
@@ -244,8 +265,8 @@ impl SingleflightTokenCache {
         expected_epoch: u64,
         expected_revision: Option<u64>,
     ) -> bool {
-        let store_revision = self.store_revision();
         let inner = self.lock();
+        let store_revision = self.store_revision();
         let fingerprint_matches = inner
             .fingerprint
             .is_some_and(|current| bool::from(current.as_slice().ct_eq(expected.as_slice())));
@@ -295,8 +316,8 @@ impl SingleflightTokenCache {
         started: i64,
         result: Result<(SecretValue, u64), SolenError>,
     ) -> Output {
-        let store_revision = self.store_revision();
         let mut inner = self.lock();
+        let store_revision = self.store_revision();
         if !matches!(&inner.state,State::InFlight(tx) if tx.same_channel(&leader.tx)) {
             return Err(denied());
         }
@@ -333,6 +354,12 @@ impl SingleflightTokenCache {
         });
         if let Err(error) = &output {
             inner.state = State::Backoff(now.saturating_add(2), error.clone());
+        }
+        // Publication permission: the revision must still be the committed one at the moment the
+        // flight result becomes visible, so waiters never receive a token across a commit.
+        if self.store_revision() != credential_revision {
+            inner.state = State::Empty;
+            return Err(denied());
         }
         leader.tx.send_replace(Some(FlightResult {
             output: output.clone(),
@@ -709,7 +736,7 @@ mod r4_tokens {
 mod credential_revision_tests {
     use super::*;
     use solen_core::ports::BoxFuture;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::time::timeout;
@@ -914,6 +941,133 @@ mod credential_revision_tests {
         assert!(left.is_ok() && right.is_ok());
         assert_eq!(first_refreshes.load(SeqCst), 1);
         assert_eq!(second_refreshes.load(SeqCst), 0);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
+
+    struct AdvancingRevision {
+        value: Mutex<Option<String>>,
+        version: AtomicU64,
+        armed: AtomicBool,
+        calls: AtomicUsize,
+        advance_at: usize,
+    }
+    impl AdvancingRevision {
+        fn new(value: &str, advance_at: usize) -> Arc<Self> {
+            Arc::new(Self {
+                value: Mutex::new(Some(value.into())),
+                version: AtomicU64::new(1),
+                armed: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+                advance_at,
+            })
+        }
+        fn arm(&self) {
+            self.calls.store(0, SeqCst);
+            self.armed.store(true, SeqCst);
+        }
+    }
+    impl TimeSource for AdvancingRevision {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(0, 0).unwrap()
+        }
+    }
+    impl SecretStore for AdvancingRevision {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+            Box::pin(async move { Ok(self.value.lock().unwrap().clone().map(SecretValue::new)) })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a SecretValue,
+            _: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn credential_revision(&self) -> Option<u64> {
+            if self.armed.load(SeqCst) {
+                let call = self.calls.fetch_add(1, SeqCst).saturating_add(1);
+                if call == self.advance_at {
+                    self.version.store(2, SeqCst);
+                }
+            }
+            Some(self.version.load(SeqCst))
+        }
+    }
+    fn advancing_cache(source: &Arc<AdvancingRevision>) -> SingleflightTokenCache {
+        SingleflightTokenCache::new(
+            (
+                ChannelKind::Feishu,
+                "app".into(),
+                "https://example.com".into(),
+            ),
+            "k".into(),
+            source.clone(),
+            source.clone(),
+        )
+    }
+    #[tokio::test]
+    async fn revision_change_after_bracketed_observation_blocks_stale_cached_publication() {
+        let source = AdvancingRevision::new("same", 4);
+        let cache = advancing_cache(&source);
+        let first_refreshes = AtomicUsize::new(0);
+        let first = timeout(
+            LIMIT,
+            cache.get(|_, _| {
+                first_refreshes.fetch_add(1, SeqCst);
+                async { Ok((SecretValue::new("first"), 500)) }
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("first token");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first_refreshes.load(SeqCst), 1);
+
+        source.arm();
+        let refreshes = AtomicUsize::new(0);
+        let next = timeout(
+            LIMIT,
+            cache.get(|_, _| {
+                refreshes.fetch_add(1, SeqCst);
+                async { Ok((SecretValue::new("second"), 500)) }
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("next token");
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.value.expose(), "second");
+        assert_eq!(refreshes.load(SeqCst), 1);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+    }
+    #[tokio::test]
+    async fn revision_change_before_state_recording_retries_observation() {
+        let source = AdvancingRevision::new("same", 3);
+        source.arm();
+        let cache = advancing_cache(&source);
+        let refreshes = AtomicUsize::new(0);
+        let token = timeout(
+            LIMIT,
+            cache.get(|_, _| {
+                refreshes.fetch_add(1, SeqCst);
+                async { Ok((SecretValue::new("fresh"), 500)) }
+            }),
+        )
+        .await
+        .expect("bounded")
+        .expect("token");
+        assert_eq!(token.generation, 1);
+        assert_eq!(token.value.expose(), "fresh");
+        assert_eq!(refreshes.load(SeqCst), 1);
         assert!(!matches!(cache.lock().state, State::InFlight(_)));
     }
 }

@@ -7,6 +7,7 @@ use crate::{
     endpoint_policy::{CustomEndpoints, Endpoint, Purpose},
     token_cache::IssuedToken,
 };
+use aster_forge_utils::time::TimeSource;
 use serde_json::{Value, json};
 use solen_core::{
     channel::{ChannelKind, ConversationKey},
@@ -366,7 +367,7 @@ impl<'a> GuardedSend<'a> {
         slot: &'a Arc<PassiveTriggerSlot>,
         gate: Option<SendGate<'a>>,
         future: InFlightSend,
-        remaining_secs: u64,
+        clock: Arc<dyn TimeSource>,
     ) -> Result<Self, Failure> {
         let revoked = slot.revoked_token().clone();
         let Some(id) = slot.install_send(future) else {
@@ -376,8 +377,18 @@ impl<'a> GuardedSend<'a> {
         let watchdog = {
             let slot = Arc::clone(slot);
             let expiry = expiry.clone();
+            let deadline = slot.deadline();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(remaining_secs)).await;
+                // Re-read the injected clock in bounded slices instead of trusting one
+                // integer-second sleep, so forward or backward clock jumps are observed promptly.
+                loop {
+                    let remaining = deadline.saturating_sub(crate::read_now_unix(clock.as_ref()));
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let wait = Duration::from_secs(u64::try_from(remaining).unwrap_or(1));
+                    tokio::time::sleep(wait.min(Duration::from_millis(250))).await;
+                }
                 expiry.cancel();
                 slot.expire_send(id);
             })
@@ -506,9 +517,12 @@ impl QqOfficialChannel {
         }
         let response = match slot {
             Some(slot) => {
-                let remaining =
-                    u64::try_from(slot.deadline().saturating_sub(self.now())).unwrap_or(0);
-                let send = GuardedSend::new(slot, gate, Box::pin(req.send()), remaining)?;
+                let send = GuardedSend::new(
+                    slot,
+                    gate,
+                    Box::pin(req.send()),
+                    Arc::clone(&self.deps.clock),
+                )?;
                 send.await?
             }
             None => req.send().await.map_err(|e| {

@@ -4,13 +4,19 @@ mod admin;
 use admin::{decode_conversation, decode_facts, page_limit};
 use solen_core::ports::{ConversationListQuery, ConversationPage, ConversationPatch};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use aster_forge_db::clock::{Clock, WaitBound};
 use aster_forge_db::retry::RetryConfig;
-use aster_forge_db::transaction::{Attempt, with_transaction_retrying};
+use aster_forge_db::transaction::{
+    Attempt, TransactionEffects, TransactionOutcome, with_transaction_effects_retrying,
+    with_transaction_retrying,
+};
 use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError, ExecuteSql as _};
 use aster_forge_db_migration::ForgeMigrationsError;
 use aster_forge_utils::time::TimeSource;
@@ -353,9 +359,12 @@ impl SolenStorage {
 
     /// Applies a durable commit revision returned by a committed credential write.
     pub(super) fn apply_secret_revision(&self, raw: &str) -> Result<(), SolenError> {
-        let revision = parse_secret_revision(raw)?;
-        self.secret_revision.fetch_max(revision, Ordering::AcqRel);
+        self.apply_secret_revision_value(parse_secret_revision(raw)?);
         Ok(())
+    }
+
+    fn apply_secret_revision_value(&self, revision: u64) {
+        self.secret_revision.fetch_max(revision, Ordering::AcqRel);
     }
 
     fn bump_conversation_revision(&self, key: &str) {
@@ -1298,7 +1307,7 @@ async fn read_secret_revision(db: &DatabaseConnection) -> Result<u64, StorageErr
 pub(super) async fn advance_secret_revision(
     txn: &sea_orm::DatabaseTransaction,
     updated_unix: i64,
-) -> Result<String, DbError> {
+) -> Result<u64, DbError> {
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -1340,7 +1349,181 @@ pub(super) async fn advance_secret_revision(
     ))
     .await
     .map_err(driver_db_err)?;
-    Ok(next_raw)
+    Ok(next)
+}
+
+/// SQL for the two credential mutations; shared with `admin::delete_secret_checked`.
+const SECRET_PUT_SQL: &str = "INSERT INTO secrets (name, envelope, updated_unix) VALUES (?, ?, ?) \
+     ON CONFLICT(name) DO UPDATE SET \
+        envelope = excluded.envelope, \
+        updated_unix = excluded.updated_unix";
+const SECRET_DELETE_SQL: &str = "DELETE FROM secrets WHERE name = ?";
+
+type SecretWriteFuture = Pin<Box<dyn Future<Output = Result<u64, SolenError>> + Send>>;
+
+/// Applies the revision from inside the transaction boundary so outcomes that did not commit
+/// (rollback or unknown) never advance the in-memory revision.
+struct SecretCommitEffects {
+    storage: SolenStorage,
+    revision: Option<u64>,
+}
+
+impl TransactionEffects for SecretCommitEffects {
+    async fn finish(self, outcome: TransactionOutcome) {
+        if outcome.is_committed()
+            && let Some(revision) = self.revision
+        {
+            self.storage.apply_secret_revision_value(revision);
+        }
+    }
+}
+
+/// Cancellation-safe handoff for a credential write.
+///
+/// While `committing` is false the transaction is still abortable (queued waits and failed
+/// statements roll back when the caller future is dropped). Once the callback has returned `Ok`
+/// and the commit await is entered, a detached task drives the remainder of the boundary, so a
+/// caller that drops or stops polling after the commit was issued cannot leave the in-memory
+/// revision behind the durable one.
+struct SecretWriteTask {
+    inner: Option<SecretWriteFuture>,
+    receiver: Option<tokio::sync::oneshot::Receiver<Result<u64, SolenError>>>,
+    committing: Arc<AtomicBool>,
+}
+
+impl Future for SecretWriteTask {
+    type Output = Result<u64, SolenError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            if this.inner.is_some() {
+                let polled = this.inner.as_mut().map(|inner| inner.as_mut().poll(cx));
+                match polled {
+                    Some(Poll::Ready(result)) => {
+                        this.inner = None;
+                        return Poll::Ready(result);
+                    }
+                    Some(Poll::Pending) if this.committing.load(Ordering::Acquire) => {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            if let Some(inner) = this.inner.take() {
+                                let (sender, receiver) = tokio::sync::oneshot::channel();
+                                let task = async move {
+                                    let result = inner.await;
+                                    drop(sender.send(result));
+                                };
+                                drop(handle.spawn(task));
+                                this.receiver = Some(receiver);
+                            }
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                    Some(Poll::Pending) | None => return Poll::Pending,
+                }
+            }
+            if this.receiver.is_some() {
+                let polled = this
+                    .receiver
+                    .as_mut()
+                    .map(|receiver| Pin::new(receiver).poll(cx));
+                match polled {
+                    Some(Poll::Ready(Ok(result))) => {
+                        this.receiver = None;
+                        return Poll::Ready(result);
+                    }
+                    Some(Poll::Ready(Err(_))) => {
+                        this.receiver = None;
+                        return Poll::Ready(Err(SolenError::Internal {
+                            component: "storage",
+                            detail: "credential commit task ended without a result".to_owned(),
+                        }));
+                    }
+                    Some(Poll::Pending) => return Poll::Pending,
+                    None => {}
+                }
+            }
+            return Poll::Ready(Err(SolenError::Internal {
+                component: "storage",
+                detail: "credential write polled after completion".to_owned(),
+            }));
+        }
+    }
+}
+
+impl Drop for SecretWriteTask {
+    fn drop(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        if !self.committing.load(Ordering::Acquire) {
+            // Never reached commit: dropping rolls back or cancels the queued writer.
+            return;
+        }
+        // Commit was already issued: finish the boundary, synchronously when the outcome is
+        // ready, otherwise on a detached task that outlives this dropped future.
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        if inner.as_mut().poll(&mut context).is_ready() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn(async move {
+                drop(inner.await);
+            }));
+        }
+    }
+}
+
+impl SolenStorage {
+    async fn commit_secret_mutation(
+        &self,
+        sql: &'static str,
+        args: Vec<SeaValue>,
+        updated_unix: i64,
+    ) -> Result<u64, SolenError> {
+        let committing = Arc::new(AtomicBool::new(false));
+        let database = self.handles.writer().clone();
+        let effects_storage = self.clone();
+        let operation_committing = Arc::clone(&committing);
+        let inner: SecretWriteFuture = Box::pin(async move {
+            let outcome = with_transaction_effects_retrying(
+                &database,
+                &RetryConfig::deadlock(),
+                move || SecretCommitEffects {
+                    storage: effects_storage.clone(),
+                    revision: None,
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let args = args.clone();
+                    let committing = Arc::clone(&operation_committing);
+                    Box::pin(async move {
+                        committing.store(false, Ordering::Release);
+                        let result = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                sql,
+                                args,
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        let revision = advance_secret_revision(txn, updated_unix).await?;
+                        effects.revision = Some(revision);
+                        committing.store(true, Ordering::Release);
+                        Ok(result.rows_affected())
+                    })
+                },
+                |error: &DbError| error.is_retryable(),
+            )
+            .await;
+            outcome.map_err(|error| map_db_err(&error))
+        });
+        SecretWriteTask {
+            inner: Some(inner),
+            receiver: None,
+            committing,
+        }
+        .await
+    }
 }
 
 impl SecretStore for SolenStorage {
@@ -1402,31 +1585,12 @@ impl SecretStore for SolenStorage {
                 .cipher
                 .seal(&valid_name, value)
                 .map_err(map_secret_err)?;
-            let revision = with_transaction_retrying(
-                self.handles.writer(),
-                &RetryConfig::deadlock(),
-                |Attempt { txn, .. }| {
-                    let valid_name = valid_name.clone();
-                    let envelope = envelope.clone();
-                    Box::pin(async move {
-                        txn.execute_raw(Statement::from_sql_and_values(
-                            DatabaseBackend::Sqlite,
-                            "INSERT INTO secrets (name, envelope, updated_unix) VALUES (?, ?, ?) \
-                             ON CONFLICT(name) DO UPDATE SET \
-                                envelope = excluded.envelope, \
-                                updated_unix = excluded.updated_unix",
-                            vec![valid_name.into(), envelope.into(), updated_unix.into()],
-                        ))
-                        .await
-                        .map_err(driver_db_err)?;
-                        advance_secret_revision(txn, updated_unix).await
-                    })
-                },
-                DbError::is_retryable,
+            self.commit_secret_mutation(
+                SECRET_PUT_SQL,
+                vec![valid_name.into(), envelope.into(), updated_unix.into()],
+                updated_unix,
             )
-            .await
-            .map_err(|err| map_db_err(&err))?;
-            self.apply_secret_revision(&revision)?;
+            .await?;
             Ok(())
         })
     }

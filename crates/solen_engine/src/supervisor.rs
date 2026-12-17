@@ -124,6 +124,8 @@ struct TurnWork {
     turn_cancel: CancellationToken,
     reply_tx: oneshot::Sender<Result<TurnOutcome, SolenError>>,
     enrichment: Vec<ContentBlock>,
+    // Aborts the caller->turn cancellation forwarder when the work item is dropped.
+    _cancel_link: Option<LinkedCancellation>,
 }
 
 impl TurnWork {
@@ -514,7 +516,7 @@ impl ConversationSupervisor {
             .map(|caller| link_cancellation(&self.shared.admission_cancel, caller.clone()));
         let check_cancel = linked_cancel
             .as_ref()
-            .unwrap_or(&self.shared.admission_cancel);
+            .map_or(&self.shared.admission_cancel, |link| &link.token);
         let decision = self
             .guard
             .check_with_ttl_cancellable(
@@ -524,8 +526,8 @@ impl ConversationSupervisor {
                 Some(check_cancel),
             )
             .await;
-        if let Some(token) = linked_cancel {
-            token.cancel();
+        if let Some(link) = linked_cancel {
+            link.token.cancel();
         }
         let decision = decision?;
         let (role, direct_allowlisted, allowed_tools) = match decision {
@@ -552,9 +554,12 @@ impl ConversationSupervisor {
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        let child_cancel = match turn_cancel {
-            Some(caller_token) => link_cancellation(&self.shared.root_cancel, caller_token),
-            None => self.shared.root_cancel.child_token(),
+        let (child_cancel, cancel_link) = match turn_cancel {
+            Some(caller_token) => {
+                let link = link_cancellation(&self.shared.root_cancel, caller_token);
+                (link.token.clone(), Some(link))
+            }
+            None => (self.shared.root_cancel.child_token(), None),
         };
         let work = TurnWork {
             webhook: None,
@@ -567,6 +572,7 @@ impl ConversationSupervisor {
             turn_cancel: child_cancel,
             reply_tx,
             enrichment: Vec::new(),
+            _cancel_link: cancel_link,
         };
 
         if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, now_unix, work) {
@@ -644,6 +650,12 @@ impl ConversationSupervisor {
             cooldowns.remove(key);
         }
         Ok(())
+    }
+
+    /// Cancels read-only admission stages (new and suspended permission reads) without touching
+    /// turns that already passed admission; [`Self::shutdown`] still governs their supervision.
+    pub fn cancel_admission(&self) {
+        self.shared.admission_cancel.cancel();
     }
 
     /// Deterministically drains all active turns within `grace`, cancels stragglers, and joins all
@@ -783,16 +795,30 @@ async fn join_with_grace(
     }
 }
 
-fn link_cancellation(root: &CancellationToken, caller: CancellationToken) -> CancellationToken {
+struct LinkedCancellation {
+    token: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Drop for LinkedCancellation {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn link_cancellation(root: &CancellationToken, caller: CancellationToken) -> LinkedCancellation {
     let linked = root.child_token();
     let linked_clone = linked.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         tokio::select! {
             () = caller.cancelled() => linked_clone.cancel(),
             () = linked_clone.cancelled() => {}
         }
     });
-    linked
+    LinkedCancellation {
+        token: linked,
+        task,
+    }
 }
 
 fn spawn_conversation_actor(
@@ -1209,12 +1235,30 @@ async fn policy_snapshot_current_parts(
     snapshot: &PolicySnapshot,
     cancel: &CancellationToken,
 ) -> Result<bool, SolenError> {
-    let access_revision = ingress.access_revision(Some(cancel)).await?;
-    if access_revision != snapshot.access_revision {
+    let access_before = ingress.access_revision(Some(cancel)).await?;
+    if access_before != snapshot.access_revision {
         return Ok(false);
     }
-    let view = load_conversation_view_with(conversations, key, Some(cancel)).await?;
-    Ok(view.revision == snapshot.conversation_revision && view.policy() == snapshot.conversation)
+    let view_before = load_conversation_view_with(conversations, key, Some(cancel)).await?;
+    if !view_matches_snapshot(&view_before, snapshot) {
+        return Ok(false);
+    }
+    // Both policy sources are re-read after their awaits so a rule or mute committed while
+    // either read was suspended can never be accepted as a consistent snapshot.
+    let access_mid = ingress.access_revision(Some(cancel)).await?;
+    if access_mid != snapshot.access_revision {
+        return Ok(false);
+    }
+    let view_after = load_conversation_view_with(conversations, key, Some(cancel)).await?;
+    if view_after != view_before {
+        return Ok(false);
+    }
+    let access_after = ingress.access_revision(Some(cancel)).await?;
+    Ok(access_after == snapshot.access_revision)
+}
+
+fn view_matches_snapshot(view: &ConversationView, snapshot: &PolicySnapshot) -> bool {
+    view.revision == snapshot.conversation_revision && view.policy() == snapshot.conversation
 }
 
 async fn policy_snapshot_current(

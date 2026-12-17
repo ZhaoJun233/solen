@@ -1,10 +1,4 @@
-use super::{
-    SecretCipher, SolenStorage, advance_secret_revision, driver_db_err, map_db_err, map_sea_err,
-    map_secret_err, parse_channel_kind,
-};
-use aster_forge_db::DbError;
-use aster_forge_db::retry::RetryConfig;
-use aster_forge_db::transaction::{Attempt, with_transaction_retrying};
+use super::{SecretCipher, SolenStorage, map_sea_err, map_secret_err, parse_channel_kind};
 use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement, Value};
 use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
@@ -185,29 +179,9 @@ impl SolenStorage {
         let name = SecretCipher::validate_secret_name(name)
             .map_err(map_secret_err)?
             .to_owned();
-        let (removed, revision) = with_transaction_retrying(
-            self.writer(),
-            &RetryConfig::deadlock(),
-            |Attempt { txn, .. }| {
-                let name = name.clone();
-                Box::pin(async move {
-                    let result = txn
-                        .execute_raw(Statement::from_sql_and_values(
-                            DatabaseBackend::Sqlite,
-                            "DELETE FROM secrets WHERE name = ?",
-                            vec![name.into()],
-                        ))
-                        .await
-                        .map_err(driver_db_err)?;
-                    let revision = advance_secret_revision(txn, 0).await?;
-                    Ok::<(bool, String), DbError>((result.rows_affected() > 0, revision))
-                })
-            },
-            DbError::is_retryable,
-        )
-        .await
-        .map_err(|err| map_db_err(&err))?;
-        self.apply_secret_revision(&revision)?;
-        Ok(removed)
+        let removed = self
+            .commit_secret_mutation(super::SECRET_DELETE_SQL, vec![name.into()], 0)
+            .await?;
+        Ok(removed > 0)
     }
 }
