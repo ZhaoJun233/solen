@@ -5,14 +5,17 @@ use super::{
     OutboundMessage, ReplyPacingDefaults, SolenError, TurnOutcome, VirtualClock, build_engine,
     local_msg,
 };
+use solen_core::channel::ConversationKey;
+use solen_core::content::ContentBlock;
 use solen_core::policy::PrincipalRole;
 use solen_core::ports::{
     AccessRule, AccessRuleRepo, AdmissionCommitHook, ConversationRepo, DeferredEnrichment,
     DeliveryStatus, EnrichmentOutcome, EnrichmentRequest, InboundAdmissionOutcome as Outcome,
-    InboundDispatchPort, InboundEnrichmentPort, LlmProviderPort, LlmRequest, LlmResponse,
-    LlmStreamSink, MemoryRepo, MuteState, OutboundDeliveryReceipt, VisionCapability,
-    WebhookAdmissionRequest,
+    InboundDispatchPort, InboundEnrichmentPort, InboundMessage, LlmProviderPort, LlmRequest,
+    LlmResponse, LlmStreamSink, MemoryRepo, MuteState, OutboundDeliveryReceipt, TokenUsage,
+    ToolRegistryPort, VisionCapability, WebhookAdmissionRequest,
 };
+use std::sync::Mutex;
 fn request(id: &str) -> WebhookAdmissionRequest {
     WebhookAdmissionRequest {
         message: local_msg(
@@ -519,4 +522,406 @@ async fn access_revoked_while_waiting_for_turn_permit_skips_enrichment_model_and
     assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
     assert_eq!(llm.calls.load(Ordering::Acquire), 0);
     assert_eq!(repos.sent_outbound.lock().expect("outbound").len(), 0);
+}
+
+#[derive(Default)]
+struct CaptureLlm {
+    calls: AtomicUsize,
+    prompts: Mutex<Vec<String>>,
+    tools: Mutex<Vec<Vec<String>>>,
+}
+impl LlmProviderPort for CaptureLlm {
+    fn provider_id(&self) -> &'static str {
+        "capture_llm"
+    }
+    fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+        VisionCapability::Supported
+    }
+    fn complete<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+    ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        self.complete_stream(request, None, None)
+    }
+    fn complete_stream<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        _sink: Option<&'a dyn LlmStreamSink>,
+        _cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let prompt = request
+                .messages
+                .iter()
+                .flat_map(|message| message.blocks.iter())
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::QuoteRef { .. }
+                    | ContentBlock::ImageRef { .. }
+                    | ContentBlock::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompts.lock().expect("prompts").push(prompt);
+            self.tools.lock().expect("tools").push(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str().to_owned())
+                    .collect(),
+            );
+            Ok(LlmResponse {
+                provider_id: "capture_llm".to_owned(),
+                model: request.model_alias.clone(),
+                text: "captured".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            })
+        })
+    }
+}
+const BATCH_SCOPE: &str = "local:batch-group";
+fn batch_rule(principal: &str, role: PrincipalRole, tools: Vec<&str>) -> AccessRule {
+    AccessRule {
+        scope_key: BATCH_SCOPE.to_owned(),
+        principal_id: principal.to_owned(),
+        role,
+        direct_allowlisted: false,
+        allowed_tools: tools.into_iter().map(str::to_owned).collect(),
+        updated_unix: 1,
+    }
+}
+fn replace_rules(repos: &InMemoryRepos, rules: Vec<AccessRule>) {
+    *repos.rules.lock().expect("rules") = rules;
+}
+#[derive(Clone, Copy)]
+enum Attachment {
+    None,
+    Image,
+}
+fn batch_request(
+    id: &str,
+    sender: &str,
+    text: &str,
+    mention: MentionKind,
+    attachment: Attachment,
+) -> WebhookAdmissionRequest {
+    let enrichment = match attachment {
+        Attachment::None => None,
+        Attachment::Image => Some(DeferredEnrichment {
+            channel: ChannelKind::Local,
+            conversation_key: ConversationKey::parse(BATCH_SCOPE).expect("key"),
+            platform_msg_id: format!("p-{id}"),
+            quote_message_id: None,
+            image_locators: vec!["image".into()],
+        }),
+    };
+    WebhookAdmissionRequest {
+        message: InboundMessage {
+            channel: ChannelKind::Local,
+            conversation_key: ConversationKey::parse(BATCH_SCOPE).expect("key"),
+            event_id: id.to_owned(),
+            platform_msg_id: Some(format!("p-{id}")),
+            sender_id: sender.to_owned(),
+            sender_name: sender.to_owned(),
+            visibility: ChatVisibility::Group,
+            mentions_bot: mention == MentionKind::Addressed,
+            blocks: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            model_alias: None,
+        },
+        dedup_keys: vec![format!("alias:{id}")],
+        enrichment,
+        on_admitted: None,
+    }
+}
+fn batch_engine(
+    repos: &Arc<InMemoryRepos>,
+    enricher: Arc<EnrichCounter>,
+    llm: Arc<CaptureLlm>,
+    tools: Option<Arc<dyn ToolRegistryPort>>,
+) -> (EngineRuntime, Arc<IngressGuard>) {
+    let guard = Arc::new(IngressGuard::new(
+        IngressGuardConfig {
+            max_inflight_turns: 1,
+            rate_limit_burst: 64,
+            ..IngressGuardConfig::default()
+        },
+        repos.clone(),
+        repos.clone(),
+    ));
+    let settings = EngineSettings {
+        group_debounce_ms: 500,
+        group_debounce_max_messages: 2,
+        max_inflight_turns: 1,
+        ..EngineSettings::default()
+    };
+    let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+    let engine = EngineRuntime::with_ports(
+        settings,
+        pacing,
+        guard.clone(),
+        Arc::new(EnginePorts {
+            conversations: repos.clone(),
+            memory: repos.clone(),
+            llm,
+            channels: std::collections::BTreeMap::from([(
+                ChannelKind::Local,
+                repos.clone() as Arc<dyn ChannelOutboundPort>,
+            )]),
+            tools,
+            time_source: Arc::new(VirtualClock::new(100)),
+        }),
+    );
+    engine.register_enricher(enricher, Duration::from_secs(1));
+    (engine, guard)
+}
+#[tokio::test]
+async fn coalesced_batch_with_removed_only_mention_skips_enrichment_model_and_reply() {
+    let repos = Arc::new(InMemoryRepos::default());
+    replace_rules(&repos, vec![batch_rule("*", PrincipalRole::Member, vec![])]);
+    let enricher = Arc::new(EnrichCounter::default());
+    let llm = Arc::new(CaptureLlm::default());
+    let (engine, guard) = batch_engine(&repos, enricher.clone(), llm.clone(), None);
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "a",
+                "user-a",
+                "ambient-image",
+                MentionKind::Ambient,
+                Attachment::Image,
+            ))
+            .await
+            .expect("a"),
+        Outcome::Accepted
+    );
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "b",
+                "user-b",
+                "directed-text",
+                MentionKind::Addressed,
+                Attachment::None,
+            ))
+            .await
+            .expect("b"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    replace_rules(
+        &repos,
+        vec![
+            batch_rule("user-b", PrincipalRole::Blocked, vec![]),
+            batch_rule("*", PrincipalRole::Member, vec![]),
+        ],
+    );
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 0);
+    assert!(repos.sent_outbound.lock().expect("outbound").is_empty());
+}
+#[tokio::test]
+async fn coalesced_batch_downgraded_member_constrains_visible_tools_to_intersection() {
+    let repos = Arc::new(InMemoryRepos::default());
+    replace_rules(
+        &repos,
+        vec![
+            batch_rule("user-a", PrincipalRole::Member, vec!["read_secret"]),
+            batch_rule("user-b", PrincipalRole::Member, vec!["read_secret"]),
+        ],
+    );
+    let llm = Arc::new(CaptureLlm::default());
+    let registry = Arc::new(super::MockToolRegistry::default());
+    let (engine, guard) = batch_engine(
+        &repos,
+        Arc::new(EnrichCounter::default()),
+        llm.clone(),
+        Some(Arc::clone(&registry) as Arc<dyn ToolRegistryPort>),
+    );
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "a",
+                "user-a",
+                "prompt_a",
+                MentionKind::Ambient,
+                Attachment::None,
+            ))
+            .await
+            .expect("a"),
+        Outcome::Accepted
+    );
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "b",
+                "user-b",
+                "prompt_b",
+                MentionKind::Addressed,
+                Attachment::None,
+            ))
+            .await
+            .expect("b"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    replace_rules(
+        &repos,
+        vec![
+            batch_rule("user-a", PrincipalRole::Member, vec![]),
+            batch_rule("user-b", PrincipalRole::Member, vec!["read_secret"]),
+        ],
+    );
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(llm.calls.load(Ordering::Acquire), 1);
+    let tools = llm.tools.lock().expect("tools");
+    assert_eq!(tools.len(), 1);
+    let entry = tools.first().expect("tool list");
+    assert!(
+        entry.is_empty(),
+        "downgraded batch member must constrain tools: {entry:?}"
+    );
+    let prompts = llm.prompts.lock().expect("prompts");
+    let prompt = prompts.first().expect("prompt");
+    assert!(prompt.contains("prompt_a") && prompt.contains("prompt_b"));
+}
+#[tokio::test]
+async fn coalesced_batch_unchanged_grants_keep_shared_tools_and_enrichment() {
+    let repos = Arc::new(InMemoryRepos::default());
+    replace_rules(
+        &repos,
+        vec![batch_rule("*", PrincipalRole::Member, vec!["read_secret"])],
+    );
+    let enricher = Arc::new(EnrichCounter::default());
+    let llm = Arc::new(CaptureLlm::default());
+    let registry = Arc::new(super::MockToolRegistry::default());
+    let (engine, guard) = batch_engine(
+        &repos,
+        enricher.clone(),
+        llm.clone(),
+        Some(Arc::clone(&registry) as Arc<dyn ToolRegistryPort>),
+    );
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "a",
+                "user-a",
+                "prompt_a",
+                MentionKind::Ambient,
+                Attachment::Image,
+            ))
+            .await
+            .expect("a"),
+        Outcome::Accepted
+    );
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "b",
+                "user-b",
+                "prompt_b",
+                MentionKind::Addressed,
+                Attachment::None,
+            ))
+            .await
+            .expect("b"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(enricher.hits.load(Ordering::Acquire), 1);
+    assert_eq!(llm.calls.load(Ordering::Acquire), 1);
+    assert_eq!(repos.sent_outbound.lock().expect("outbound").len(), 1);
+    let tools = llm.tools.lock().expect("tools");
+    assert_eq!(
+        tools.first().map(Vec::as_slice),
+        Some(["read_secret".to_owned()].as_slice())
+    );
+    let prompts = llm.prompts.lock().expect("prompts");
+    let prompt = prompts.first().expect("prompt");
+    assert!(prompt.contains("prompt_a") && prompt.contains("prompt_b"));
+}
+#[tokio::test]
+async fn blocked_mention_removal_still_replies_to_remaining_addressed_member() {
+    let repos = Arc::new(InMemoryRepos::default());
+    replace_rules(&repos, vec![batch_rule("*", PrincipalRole::Member, vec![])]);
+    let llm = Arc::new(CaptureLlm::default());
+    let (engine, guard) = batch_engine(
+        &repos,
+        Arc::new(EnrichCounter::default()),
+        llm.clone(),
+        None,
+    );
+    let held = guard
+        .inflight_semaphore()
+        .acquire_owned()
+        .await
+        .expect("permit");
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "a",
+                "user-a",
+                "prompt_a",
+                MentionKind::Addressed,
+                Attachment::None,
+            ))
+            .await
+            .expect("a"),
+        Outcome::Accepted
+    );
+    assert_eq!(
+        engine
+            .admit_webhook(batch_request(
+                "b",
+                "user-b",
+                "prompt_b",
+                MentionKind::Addressed,
+                Attachment::None,
+            ))
+            .await
+            .expect("b"),
+        Outcome::Accepted
+    );
+    wait_queued_turn(&repos).await;
+    replace_rules(
+        &repos,
+        vec![
+            batch_rule("user-b", PrincipalRole::Blocked, vec![]),
+            batch_rule("*", PrincipalRole::Member, vec![]),
+        ],
+    );
+    drop(held);
+    engine.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(llm.calls.load(Ordering::Acquire), 1);
+    let outbound = repos.sent_outbound.lock().expect("outbound");
+    assert_eq!(outbound.len(), 1);
+    let sent = outbound.first().expect("outbound message");
+    assert_eq!(sent.reply_to_message_id.as_deref(), Some("p-a"));
+    let prompts = llm.prompts.lock().expect("prompts");
+    let prompt = prompts.first().expect("prompt");
+    assert!(prompt.contains("prompt_a"));
+    assert!(!prompt.contains("prompt_b"));
 }

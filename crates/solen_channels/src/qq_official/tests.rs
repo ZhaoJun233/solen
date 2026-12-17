@@ -1069,3 +1069,137 @@ async fn revocation_blocks_active_slot_send_while_persistence_is_pending() {
     assert!(wire.requests.lock().unwrap().is_empty());
     server.abort();
 }
+
+mod r4_revoke {
+    use super::*;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    #[derive(Default)]
+    struct BlockingDns {
+        entered: Notify,
+        release: Notify,
+    }
+    impl crate::ImageDnsResolver for BlockingDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<std::net::SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move {
+                assert_eq!(host, "example.com");
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))])
+            })
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Persist {
+        Ok,
+        Fail,
+    }
+    #[derive(Clone, Copy)]
+    enum Stage {
+        Pending,
+        Acknowledged,
+    }
+    // Shared helper: blocks the outbound business request inside DNS, performs a revocation while
+    // the slot is frozen, and requires zero business requests on the loopback server.
+    async fn run(key: &str, persist: Persist, stage: Stage) {
+        let (mut ch, f) = setup();
+        f.revocation_block.store(true, SeqCst);
+        f.revocation_persist_fail
+            .store(matches!(persist, Persist::Fail), SeqCst);
+        ack(&ch, &event(key, "a", NOW), 0).await;
+        let dns = Arc::new(BlockingDns::default());
+        let wire = Arc::new(AtomicUsize::new(0));
+        let hits = wire.clone();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        ch.api = Endpoint::test_http_host("example.com", addr.port());
+        ch.network = crate::ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(dns.clone());
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("synthetic"), 120)) })
+            .await
+            .unwrap();
+        let app = Router::new().fallback(move |Json(v): Json<Value>| async move {
+            assert_eq!(v.get("msg_id"), Some(&json!("a")));
+            hits.fetch_add(1, SeqCst);
+            Json(json!({"id": "ok"}))
+        });
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut m = msg("a", "fixture");
+        m.conversation_key = ConversationKey::parse(key).unwrap();
+        let kind = if key == DM {
+            "FRIEND_DEL"
+        } else {
+            "GROUP_DEL_ROBOT"
+        };
+        let revoke =
+            json!({"op":0,"t":kind,"d":{"timestamp":NOW+1,"openid":"u","group_openid":"g"}});
+        let mut tx = Box::pin(ch.send_with_receipt(&m, None));
+        assert!(futures_util::poll!(&mut tx).is_pending());
+        timeout(LIMIT, dns.entered.notified()).await.unwrap();
+        assert_eq!(wire.load(SeqCst), 0);
+        let mut rev = Box::pin(call(&ch, &revoke));
+        assert!(futures_util::poll!(&mut rev).is_pending());
+        timeout(LIMIT, f.revocation_entered.notified())
+            .await
+            .unwrap();
+        let slot = ch.tracker.slot(&ch.key(key, "a")).unwrap();
+        assert!(slot.check(NOW, None).is_err());
+        match stage {
+            Stage::Acknowledged => {
+                f.revocation_release.notify_one();
+                let response = timeout(LIMIT, rev).await.unwrap();
+                assert_eq!(response.status, Status::Ok);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response.body).unwrap(),
+                    json!({"op":12,"d":u8::from(matches!(persist, Persist::Fail))})
+                );
+                dns.release.notify_one();
+                assert!(timeout(LIMIT, tx).await.unwrap().is_err());
+            }
+            Stage::Pending => {
+                dns.release.notify_one();
+                assert!(timeout(LIMIT, tx).await.unwrap().is_err());
+                f.revocation_release.notify_one();
+                let response = timeout(LIMIT, rev).await.unwrap();
+                assert_eq!(response.status, Status::Ok);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response.body).unwrap(),
+                    json!({"op":12,"d":u8::from(matches!(persist, Persist::Fail))})
+                );
+            }
+        }
+        assert!(
+            timeout(LIMIT, ch.send_with_receipt(&m, None))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(wire.load(SeqCst), 0);
+        srv.abort();
+    }
+    #[tokio::test]
+    async fn dns_resolution_does_not_bypass_pending_revocation() {
+        run(DM, Persist::Ok, Stage::Pending).await;
+        run(GROUP, Persist::Ok, Stage::Pending).await;
+    }
+    #[tokio::test]
+    async fn dns_resolution_does_not_bypass_acknowledged_or_failed_revocation() {
+        run(GROUP, Persist::Ok, Stage::Acknowledged).await;
+        run(DM, Persist::Fail, Stage::Acknowledged).await;
+    }
+}

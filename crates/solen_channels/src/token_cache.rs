@@ -23,6 +23,8 @@ struct FlightResult {
     output: Output,
     fingerprint: Option<[u8; 32]>,
     hard_expires_at: Option<i64>,
+    // Bind the published result to the credential state observed when it was published.
+    credential_epoch: u64,
 }
 type Flight = watch::Sender<Option<FlightResult>>;
 #[derive(Default)]
@@ -36,6 +38,9 @@ enum State {
 #[derive(Default)]
 struct Inner {
     fingerprint: Option<[u8; 32]>,
+    // Monotonic version of observed credential transitions (including deletion and same-value
+    // restoration), so waiters never accept a token across an ABA identity change.
+    credential_epoch: u64,
     generation: u64,
     invalidated_up_to: u64,
     state: State,
@@ -110,7 +115,10 @@ impl SingleflightTokenCache {
             .filter(usable);
         let mut inner = self.lock();
         let Some(value) = value else {
-            inner.fingerprint = None;
+            if inner.fingerprint.is_some() {
+                inner.fingerprint = None;
+                inner.credential_epoch = inner.credential_epoch.saturating_add(1);
+            }
             inner.state = State::Empty;
             return Err(denied());
         };
@@ -121,6 +129,7 @@ impl SingleflightTokenCache {
         {
             inner.state = State::Empty;
             inner.fingerprint = Some(fingerprint);
+            inner.credential_epoch = inner.credential_epoch.saturating_add(1);
         }
         Ok(value)
     }
@@ -176,11 +185,16 @@ impl SingleflightTokenCache {
             .flatten()
             .filter(usable)
     }
+    async fn resolve_fingerprint(&self) -> Option<[u8; 32]> {
+        let value = self.resolve_usable().await?;
+        Some(Sha256::digest(value.expose().as_bytes()).into())
+    }
     fn waiter_state_valid(
         &self,
         generation: u64,
         hard_expires_at: i64,
         expected: [u8; 32],
+        expected_epoch: u64,
     ) -> bool {
         let inner = self.lock();
         let fingerprint_matches = inner
@@ -189,6 +203,7 @@ impl SingleflightTokenCache {
         read_now_unix(self.clock.as_ref()) < hard_expires_at
             && generation > inner.invalidated_up_to
             && generation == inner.generation
+            && inner.credential_epoch == expected_epoch
             && fingerprint_matches
     }
     async fn waiter_can_use(&self, published: &FlightResult) -> bool {
@@ -201,16 +216,26 @@ impl SingleflightTokenCache {
         let Some(expected) = published.fingerprint else {
             return false;
         };
-        if !self.waiter_state_valid(token.generation, hard, expected) {
+        let epoch = published.credential_epoch;
+        if !self.waiter_state_valid(token.generation, hard, expected, epoch) {
             return false;
         }
-        let Some(value) = self.resolve_usable().await else {
+        // A single async secret read may return a snapshot captured before a concurrent delete or
+        // rotation. Require two consecutive observations to agree with the published credential
+        // and keep the cache epoch unchanged across both awaits.
+        let Some(first) = self.resolve_fingerprint().await else {
             return false;
         };
-        let observed: [u8; 32] = Sha256::digest(value.expose().as_bytes()).into();
-        // Re-check after the async read so state observed during the await is never overwritten.
-        bool::from(observed.as_slice().ct_eq(expected.as_slice()))
-            && self.waiter_state_valid(token.generation, hard, expected)
+        if !bool::from(first.as_slice().ct_eq(expected.as_slice()))
+            || !self.waiter_state_valid(token.generation, hard, expected, epoch)
+        {
+            return false;
+        }
+        let Some(second) = self.resolve_fingerprint().await else {
+            return false;
+        };
+        bool::from(second.as_slice().ct_eq(expected.as_slice()))
+            && self.waiter_state_valid(token.generation, hard, expected, epoch)
     }
     fn finish(
         &self,
@@ -224,6 +249,7 @@ impl SingleflightTokenCache {
         }
         let now = read_now_unix(self.clock.as_ref());
         let fingerprint = inner.fingerprint;
+        let credential_epoch = inner.credential_epoch;
         let mut hard_expires_at = None;
         let output = result.and_then(|(value, ttl)| {
             let ttl = i64::try_from(ttl.min(2_592_000)).map_err(|_error| denied())?;
@@ -250,6 +276,7 @@ impl SingleflightTokenCache {
             output: output.clone(),
             fingerprint,
             hard_expires_at,
+            credential_epoch,
         }));
         output
     }
@@ -423,6 +450,194 @@ mod tests {
             Change::Rotate,
         ] {
             waiter_rejects_stale_after_resolve(change).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod r4_tokens {
+    use super::*;
+    use solen_core::ports::BoxFuture;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_millis(500);
+    #[derive(Default)]
+    struct StaleSource {
+        value: Mutex<Option<String>>,
+        reads: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+        now: AtomicI64,
+    }
+    impl TimeSource for StaleSource {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(self.now.load(SeqCst), 0).unwrap()
+        }
+    }
+    impl SecretStore for StaleSource {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<SecretValue>, SolenError>> {
+            Box::pin(async move {
+                let snapshot = self.value.lock().unwrap().clone();
+                // Snapshot before suspending: the fourth read can return a stale value.
+                if self.reads.fetch_add(1, SeqCst) == 3 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(snapshot.map(SecretValue::new))
+            })
+        }
+        fn put<'a>(
+            &'a self,
+            _: &'a str,
+            value: &'a SecretValue,
+            _: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                *self.value.lock().unwrap() = Some(value.expose().into());
+                Ok(())
+            })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), SolenError>> {
+            Box::pin(async move {
+                *self.value.lock().unwrap() = None;
+                Ok(())
+            })
+        }
+        fn list_names(&self) -> BoxFuture<'_, Result<Vec<String>, SolenError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    async fn issue(cache: &SingleflightTokenCache) -> Option<u64> {
+        timeout(
+            LIMIT,
+            cache.get(|_, _| async { Ok((SecretValue::new("new"), 500)) }),
+        )
+        .await
+        .unwrap()
+        .ok()
+        .map(|v| v.generation)
+    }
+    async fn scenario(mode: &str) {
+        let src = Arc::new(StaleSource::default());
+        src.put("k", &SecretValue::new("initial"), 0).await.unwrap();
+        let cache = SingleflightTokenCache::new(
+            (
+                ChannelKind::Feishu,
+                "app".into(),
+                "https://example.com".into(),
+            ),
+            "k".into(),
+            src.clone(),
+            src.clone(),
+        );
+        let gate = Notify::new();
+        let ttl = if matches!(mode, "expired" | "advance" | "early") {
+            10
+        } else {
+            500
+        };
+        let mut lead = Box::pin(cache.get(|_, _| async {
+            gate.notified().await;
+            Ok((SecretValue::new("first"), ttl))
+        }));
+        assert!(futures_util::poll!(&mut lead).is_pending());
+        let calls = AtomicUsize::new(0);
+        let mut waiter = Box::pin(cache.get(|_, _| async {
+            calls.fetch_add(1, SeqCst);
+            Ok((SecretValue::new("fresh"), 500))
+        }));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        gate.notify_one();
+        assert_eq!(timeout(LIMIT, lead).await.unwrap().unwrap().generation, 1);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        timeout(LIMIT, src.entered.notified()).await.unwrap();
+        assert_eq!(src.reads.load(SeqCst), 4);
+        let mut other = None;
+        match mode {
+            "expired" => src.now.store(10, SeqCst),
+            "early" => src.now.store(9, SeqCst),
+            "invalidated" => cache.invalidate_generation(1),
+            "deleted" | "only_delete" | "aba" => {
+                src.delete("k").await.unwrap();
+                if mode != "only_delete" {
+                    assert_eq!(issue(&cache).await, None);
+                }
+                if mode == "aba" {
+                    src.put("k", &SecretValue::new("initial"), 1).await.unwrap();
+                }
+            }
+            "rotated" | "only_rotate" => {
+                src.put("k", &SecretValue::new("second"), 1).await.unwrap();
+                if mode == "rotated" {
+                    other = issue(&cache).await;
+                    assert_eq!(other, Some(2));
+                }
+            }
+            "advance" => {
+                other = issue(&cache).await;
+                assert_eq!(other, Some(2));
+                cache.invalidate_generation(1);
+            }
+            "cancel" => {
+                drop(waiter);
+                assert_eq!(issue(&cache).await, Some(1));
+                return;
+            }
+            _ => panic!("unknown mode"),
+        }
+        let mut recovery = Box::pin(cache.get(|_, _| std::future::pending()));
+        if mode == "aba" {
+            assert!(futures_util::poll!(&mut recovery).is_pending());
+            assert!(matches!(cache.lock().state, State::InFlight(_)));
+            drop(recovery);
+            assert!(matches!(cache.lock().state, State::Empty));
+        }
+        src.release.notify_one();
+        let got = timeout(LIMIT, waiter)
+            .await
+            .unwrap()
+            .ok()
+            .map(|v| v.generation);
+        let after = issue(&cache).await;
+        let count = calls.load(SeqCst);
+        assert!(!matches!(cache.lock().state, State::InFlight(_)));
+        if mode == "early" {
+            assert_eq!(got, Some(1));
+            assert_eq!(after, Some(2));
+            return;
+        }
+        if matches!(mode, "deleted" | "only_delete") {
+            assert_eq!((got, after), (None, None));
+            return;
+        }
+        assert_ne!(got, Some(1));
+        assert_eq!(got, Some(2));
+        assert_eq!(after, got);
+        assert_eq!(count, usize::from(other.is_none()));
+    }
+    #[tokio::test]
+    async fn stale_snapshot_delete_rotation_and_aba_are_rejected() {
+        for mode in ["only_delete", "only_rotate", "aba"] {
+            scenario(mode).await;
+        }
+    }
+    #[tokio::test]
+    async fn observed_credential_changes_and_expiry_controls_still_hold() {
+        for mode in [
+            "deleted",
+            "rotated",
+            "expired",
+            "invalidated",
+            "advance",
+            "cancel",
+            "early",
+        ] {
+            scenario(mode).await;
         }
     }
 }

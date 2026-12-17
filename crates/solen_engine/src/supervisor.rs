@@ -1018,22 +1018,63 @@ fn reserve_interjection(
     key: &ConversationKey,
     now: i64,
     cooldown: u32,
-) -> bool {
+) -> Option<i64> {
     const LIMIT: usize = 4096;
     let Ok(mut deadlines) = shared.cooldowns.lock() else {
-        return false;
+        return None;
     };
     if deadlines.get(key).is_some_and(|until| *until > now) {
-        return false;
+        return None;
     }
     if deadlines.len() >= LIMIT {
         deadlines.retain(|_, until| *until > now);
         if deadlines.len() >= LIMIT {
-            return false;
+            return None;
         }
     }
-    deadlines.insert(key.clone(), now.saturating_add(i64::from(cooldown.max(30))));
-    true
+    let until = now.saturating_add(i64::from(cooldown.max(30)));
+    deadlines.insert(key.clone(), until);
+    Some(until)
+}
+
+fn release_interjection(shared: &ActorSharedContext, key: &ConversationKey, until: i64) {
+    if let Ok(mut deadlines) = shared.cooldowns.lock()
+        && deadlines.get(key).copied() == Some(until)
+    {
+        deadlines.remove(key);
+    }
+}
+
+fn rollback_pacing(
+    shared: &ActorSharedContext,
+    pacing_state: &mut ReplyPacingState,
+    previous: &ReplyPacingState,
+    key: &ConversationKey,
+    reserved_until: Option<i64>,
+) {
+    *pacing_state = previous.clone();
+    if let Some(until) = reserved_until {
+        release_interjection(shared, key, until);
+    }
+}
+
+struct PacingCheckpoint<'a> {
+    shared: &'a ActorSharedContext,
+    key: &'a ConversationKey,
+    previous: ReplyPacingState,
+    reserved_until: Option<i64>,
+}
+
+impl PacingCheckpoint<'_> {
+    fn rollback(&self, pacing_state: &mut ReplyPacingState) {
+        rollback_pacing(
+            self.shared,
+            pacing_state,
+            &self.previous,
+            self.key,
+            self.reserved_until,
+        );
+    }
 }
 
 async fn is_muted(shared: &ActorSharedContext, key: &ConversationKey) -> Result<bool, SolenError> {
@@ -1051,12 +1092,56 @@ async fn load_conversation(
     shared.ports.conversations.get(key).await
 }
 
+#[derive(Clone)]
+struct TurnAuth {
+    role: PrincipalRole,
+    direct_allowlisted: bool,
+    allowed_tools: Vec<String>,
+}
+
+fn least_role(left: PrincipalRole, right: PrincipalRole) -> PrincipalRole {
+    match (left, right) {
+        (PrincipalRole::Blocked, _) | (_, PrincipalRole::Blocked) => PrincipalRole::Blocked,
+        (PrincipalRole::Member, _) | (_, PrincipalRole::Member) => PrincipalRole::Member,
+        (PrincipalRole::Admin, _) | (_, PrincipalRole::Admin) => PrincipalRole::Admin,
+        (PrincipalRole::Owner, PrincipalRole::Owner) => PrincipalRole::Owner,
+    }
+}
+
+// Revalidated grants can diverge while queued; the merged turn runs with the intersection of
+// every member's current authorization so a downgraded source cannot ride higher privileges.
+fn batch_auth(head: &TurnWork, batch: &[TurnWork]) -> TurnAuth {
+    let mut role = head.role;
+    let mut direct_allowlisted = head.direct_allowlisted;
+    for item in batch.iter().filter(|item| !std::ptr::eq(*item, head)) {
+        role = least_role(role, item.role);
+        direct_allowlisted = direct_allowlisted && item.direct_allowlisted;
+    }
+    let allowed_tools = head
+        .allowed_tools
+        .iter()
+        .filter(|tool| {
+            batch.iter().all(|item| {
+                item.allowed_tools
+                    .iter()
+                    .any(|candidate| candidate == *tool)
+            })
+        })
+        .cloned()
+        .collect();
+    TurnAuth {
+        role,
+        direct_allowlisted,
+        allowed_tools,
+    }
+}
+
 fn visible_tools_for_turn(
     shared: &ActorSharedContext,
-    head: &TurnWork,
+    auth: &TurnAuth,
     merged_inbound: &InboundMessage,
 ) -> (u64, Vec<ToolSpec>) {
-    let direct_allowlist = if head.direct_allowlisted {
+    let direct_allowlist = if auth.direct_allowlisted {
         DirectAllowlist::Allowlisted
     } else {
         DirectAllowlist::NotAllowlisted
@@ -1065,16 +1150,16 @@ fn visible_tools_for_turn(
         return (0, Vec::new());
     };
     let (version, mut specs) =
-        reg.list_for_scope_versioned(&merged_inbound.conversation_key, head.role);
+        reg.list_for_scope_versioned(&merged_inbound.conversation_key, auth.role);
     specs.retain(|spec| {
-        let grant = if head.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
+        let grant = if auth.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
             ToolGrant::ExplicitlyAllowed
         } else {
             ToolGrant::NotGranted
         };
         evaluate_tool_access(&ToolAccessRequest {
             conversation_key: &merged_inbound.conversation_key,
-            role: head.role,
+            role: auth.role,
             chat_visibility: merged_inbound.visibility,
             direct_allowlist,
             tool_mutability: spec.mutability,
@@ -1124,7 +1209,7 @@ fn check_batch_pacing(
     batch: &[TurnWork],
     head: &TurnWork,
     conversation: Option<&ConversationRecord>,
-) -> Option<TurnOutcome> {
+) -> Result<Option<i64>, TurnOutcome> {
     let merged = build_merged_inbound(batch, head);
     let effective_pacing = resolve_effective_pacing(shared.pacing, conversation);
     let now_unix = read_now_unix(&*shared.ports.time_source);
@@ -1153,21 +1238,21 @@ fn check_batch_pacing(
         &*shared.interjection_decider,
     );
     if pacing_decision != PacingDecision::Reply {
-        return Some(TurnOutcome::Suppressed(pacing_decision));
+        return Err(TurnOutcome::Suppressed(pacing_decision));
     }
-    if mention == MentionKind::Ambient
-        && merged.visibility == ChatVisibility::Group
-        && !reserve_interjection(
+    if mention == MentionKind::Ambient && merged.visibility == ChatVisibility::Group {
+        let Some(until) = reserve_interjection(
             shared,
             &head.inbound.conversation_key,
             now_unix,
             effective_pacing.group_interjection_cooldown_secs,
-        )
-    {
-        *pacing_state = previous_state;
-        return Some(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        ) else {
+            *pacing_state = previous_state;
+            return Err(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        };
+        return Ok(Some(until));
     }
-    None
+    Ok(None)
 }
 async fn execute_batch_turn(
     shared: &ActorSharedContext,
@@ -1179,38 +1264,65 @@ async fn execute_batch_turn(
     };
     let conversation_key = initial_head.inbound.conversation_key.clone();
     let initial = load_conversation(shared, &conversation_key).await?;
-    if let Some(suppressed) =
-        check_batch_pacing(shared, pacing_state, batch, initial_head, initial.as_ref())
-    {
-        return Ok(suppressed);
-    }
+    let previous_pacing = pacing_state.clone();
+    let initial_reservation =
+        match check_batch_pacing(shared, pacing_state, batch, initial_head, initial.as_ref()) {
+            Ok(until) => until,
+            Err(outcome) => return Ok(outcome),
+        };
+    let checkpoint = PacingCheckpoint {
+        shared,
+        key: &conversation_key,
+        previous: previous_pacing,
+        reserved_until: initial_reservation,
+    };
     let permit = tokio::select! {
         biased;
-        () = initial_head.turn_cancel.cancelled() => return Ok(TurnOutcome::Cancelled),
+        () = initial_head.turn_cancel.cancelled() => {
+            checkpoint.rollback(pacing_state);
+            return Ok(TurnOutcome::Cancelled);
+        },
         acquired = Arc::clone(&shared.semaphore).acquire_owned() => {
             match acquired {
                 Ok(p) => p,
-                Err(_closed) => return Ok(TurnOutcome::Cancelled),
+                Err(_closed) => {
+                    checkpoint.rollback(pacing_state);
+                    return Ok(TurnOutcome::Cancelled);
+                }
             }
         }
     };
 
     // Re-read after waiting: mute or model routing may have changed while this turn queued.
-    let latest = load_conversation(shared, &conversation_key).await?;
+    let latest = match load_conversation(shared, &conversation_key).await {
+        Ok(conversation) => conversation,
+        Err(err) => {
+            checkpoint.rollback(pacing_state);
+            return Err(err);
+        }
+    };
     let existing_conv = latest.as_ref();
     if existing_conv.is_some_and(|c| c.muted) {
+        checkpoint.rollback(pacing_state);
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedMuted));
     }
     // Re-check current access rules after waiting so sources blocked while queued are
     // rejected before any enrichment, model call, or outbound send.
     revalidate_batch(shared, batch).await;
+    // Re-confirm reply eligibility on the final batch exactly once; rolling back the provisional
+    // pacing decision prevents double consumption and suppresses a batch whose sole mention left.
+    checkpoint.rollback(pacing_state);
     let Some(head) = trigger(batch) else {
         return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
     };
+    if let Err(outcome) = check_batch_pacing(shared, pacing_state, batch, head, existing_conv) {
+        return Ok(outcome);
+    }
+    let auth = batch_auth(head, batch);
     let mut merged_inbound = build_merged_inbound(batch, head);
     let media =
         webhook::enrich_batch(shared, batch, head, existing_conv, &mut merged_inbound).await?;
-    let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, head, &merged_inbound);
+    let (snapshot_version, visible_tools) = visible_tools_for_turn(shared, &auth, &merged_inbound);
     let assembled = assemble_context(
         &shared.settings,
         existing_conv,
@@ -1227,6 +1339,7 @@ async fn execute_batch_turn(
     let llm_result = run_llm_and_tool_loop(
         shared,
         head,
+        &auth,
         assembled.request,
         snapshot_version,
         head.sink.as_deref(),
@@ -1313,6 +1426,7 @@ enum ClassifiedToolCall {
 async fn run_llm_and_tool_loop(
     shared: &ActorSharedContext,
     work: &TurnWork,
+    turn_auth: &TurnAuth,
     mut request: solen_core::ports::LlmRequest,
     snapshot_version: u64,
     sink: Option<&dyn LlmStreamSink>,
@@ -1351,6 +1465,7 @@ async fn run_llm_and_tool_loop(
             let tool_outputs = execute_tool_round(
                 registry,
                 work,
+                turn_auth,
                 &request.tools,
                 snapshot_version,
                 &response.tool_calls,
@@ -1407,16 +1522,21 @@ async fn run_llm_and_tool_loop(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tool round threads explicit conversation work, merged turn authorization and cancellation"
+)]
 async fn execute_tool_round(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
+    turn_auth: &TurnAuth,
     available: &[ToolSpec],
     snapshot_version: u64,
     calls: &[LlmToolCall],
     read_concurrency: usize,
     cancel_token: &CancellationToken,
 ) -> Result<Vec<String>, SolenError> {
-    let direct_allowlist = if work.direct_allowlisted {
+    let direct_allowlist = if turn_auth.direct_allowlisted {
         DirectAllowlist::Allowlisted
     } else {
         DirectAllowlist::NotAllowlisted
@@ -1427,14 +1547,15 @@ async fn execute_tool_round(
     for (index, call) in calls.iter().enumerate() {
         let spec = available.iter().find(|s| s.name.as_str() == call.tool_name);
         let mutability = spec.map_or(ToolMutability::Mutating, |s| s.mutability);
-        let grant = if spec.is_some() && work.allowed_tools.iter().any(|t| t == &call.tool_name) {
-            ToolGrant::ExplicitlyAllowed
-        } else {
-            ToolGrant::NotGranted
-        };
+        let grant =
+            if spec.is_some() && turn_auth.allowed_tools.iter().any(|t| t == &call.tool_name) {
+                ToolGrant::ExplicitlyAllowed
+            } else {
+                ToolGrant::NotGranted
+            };
         let decision = evaluate_tool_access(&ToolAccessRequest {
             conversation_key: &work.inbound.conversation_key,
-            role: work.role,
+            role: turn_auth.role,
             chat_visibility: work.inbound.visibility,
             direct_allowlist,
             tool_mutability: mutability,
@@ -1476,13 +1597,15 @@ async fn execute_tool_round(
                 flush_read_wave(
                     registry,
                     work,
+                    turn_auth,
                     &mut pending_reads,
                     read_concurrency,
                     cancel_token,
                     &mut ordered_results,
                 )
                 .await?;
-                let text = invoke_single_tool(registry, work, &call, auth, cancel_token).await?;
+                let text = invoke_single_tool(registry, work, turn_auth, &call, auth, cancel_token)
+                    .await?;
                 if let Some(slot) = ordered_results.get_mut(index) {
                     *slot = Some(text);
                 }
@@ -1493,6 +1616,7 @@ async fn execute_tool_round(
     flush_read_wave(
         registry,
         work,
+        turn_auth,
         &mut pending_reads,
         read_concurrency,
         cancel_token,
@@ -1509,6 +1633,7 @@ async fn execute_tool_round(
 async fn flush_read_wave(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
+    turn_auth: &TurnAuth,
     pending_reads: &mut Vec<(usize, LlmToolCall, ToolAuthorizationContext)>,
     read_concurrency: usize,
     cancel_token: &CancellationToken,
@@ -1520,7 +1645,8 @@ async fn flush_read_wave(
     let batch = std::mem::take(pending_reads);
     if batch.len() == 1 {
         if let Some((index, call, auth)) = batch.into_iter().next() {
-            let text = invoke_single_tool(registry, work, &call, auth, cancel_token).await?;
+            let text =
+                invoke_single_tool(registry, work, turn_auth, &call, auth, cancel_token).await?;
             if let Some(slot) = ordered_results.get_mut(index) {
                 *slot = Some(text);
             }
@@ -1534,7 +1660,7 @@ async fn flush_read_wave(
         let reg = Arc::clone(registry);
         let sem = Arc::clone(&limiter);
         let conv_key = work.inbound.conversation_key.clone();
-        let role = work.role;
+        let role = turn_auth.role;
         let caller_id = work.inbound.sender_id.clone();
         let tok = cancel_token.clone();
         join_set.spawn(async move {
@@ -1586,6 +1712,7 @@ async fn flush_read_wave(
 async fn invoke_single_tool(
     registry: &Arc<dyn ToolRegistryPort>,
     work: &TurnWork,
+    turn_auth: &TurnAuth,
     call: &LlmToolCall,
     auth: ToolAuthorizationContext,
     cancel_token: &CancellationToken,
@@ -1593,7 +1720,7 @@ async fn invoke_single_tool(
     let ctx = ToolCallContext {
         authorization: Some(auth),
         conversation_key: work.inbound.conversation_key.clone(),
-        caller_role: work.role,
+        caller_role: turn_auth.role,
         caller_id: work.inbound.sender_id.clone(),
         max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
     };

@@ -298,6 +298,7 @@ pub(super) fn decode_response(status: u16, delay: u64, bytes: &[u8]) -> Result<R
 pub(super) enum Failure {
     Connect,
     Unknown,
+    Denied(SolenError),
 }
 impl Response {
     pub fn code(&self) -> Option<i64> {
@@ -335,14 +336,19 @@ impl Response {
         Ok((SecretValue::new(token), ttl))
     }
 }
+pub(super) type SendGate<'a> = &'a (dyn Fn() -> Result<(), SolenError> + Send + Sync);
 impl QqOfficialChannel {
     async fn request(
         &self,
         url: &Url,
         body: &Value,
         token: Option<&SecretValue>,
+        gate: Option<SendGate<'_>>,
     ) -> Result<Response, Failure> {
         if let Some(api) = &self.synthetic {
+            if let Some(check) = gate {
+                check().map_err(Failure::Denied)?;
+            }
             let (status, body) = api.respond(url.path(), token.map(|_| body)).await;
             return Ok(Response {
                 status,
@@ -355,6 +361,11 @@ impl QqOfficialChannel {
             .build_pinned_client(url)
             .await
             .map_err(|_error| Failure::Connect)?;
+        // DNS resolution can outlive the caller's preflight check; re-verify slot authorization
+        // at the last boundary before any request bytes are written.
+        if let Some(check) = gate {
+            check().map_err(Failure::Denied)?;
+        }
         let mut req = client.post(url.as_str()).json(body);
         if let Some(t) = token {
             req = req.header(http::header::AUTHORIZATION, format!("QQBot {}", t.expose()));
@@ -387,9 +398,18 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
     ) -> Result<Response, Failure> {
+        self.http_guarded(url, body, token, None).await
+    }
+    pub(super) async fn http_guarded(
+        &self,
+        url: &Url,
+        body: &Value,
+        token: Option<&SecretValue>,
+        gate: Option<SendGate<'_>>,
+    ) -> Result<Response, Failure> {
         tokio::time::timeout(
             Duration::from_millis(self.config.http_timeout_ms),
-            self.request(url, body, token),
+            self.request(url, body, token, gate),
         )
         .await
         .map_err(|_error| Failure::Unknown)?

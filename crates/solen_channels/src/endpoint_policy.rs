@@ -79,6 +79,10 @@ impl Endpoint {
         assert!(addr.ip().is_loopback());
         Self(format!("http://{addr}"))
     }
+    #[cfg(test)]
+    pub(crate) fn test_http_host(host: &str, port: u16) -> Self {
+        Self(format!("http://{host}:{port}"))
+    }
 }
 #[cfg(test)]
 mod tests {
