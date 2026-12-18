@@ -1886,14 +1886,16 @@ impl TransactionEffects for SecretCommitEffects {
                     self.pending.settle_rolled_back();
                     return;
                 }
-                self.pending.outcome = Some(TransactionOutcome::Committed);
-                // Test-only: pause a durable commit before its in-memory revision lands.
+                // Test-only: pause a durable commit before its in-memory revision lands. Record
+                // the committed outcome only after the pause so cancellation here stays
+                // unresolved instead of settling a revision that was never applied.
                 #[cfg(test)]
                 let gate = self.pending.storage.commit_gate.clone();
                 #[cfg(test)]
                 if let Some(gate) = gate.as_ref() {
                     gate.hold().await;
                 }
+                self.pending.outcome = Some(TransactionOutcome::Committed);
                 // Clear only after applying the committed revision so readers never observe a
                 // stable revision that predates an acknowledged commit.
                 self.pending.settle_committed();

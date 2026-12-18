@@ -1943,13 +1943,16 @@ mod r9_storage_regressions {
 
     #[tokio::test]
     async fn unconfirmed_credential_commit_stays_unstable_until_durable_readback() {
-        let (_tmp, storage) = open_storage().await;
+        let (_tmp, mut storage) = open_storage().await;
         let value = SecretValue::new("same");
         storage.put("fixture", &value, 10).await.expect("seed");
         let initial = durable_credential_revision(&storage).await;
 
         // A detached commit task queued on a separate runtime that is dropped before it runs
-        // leaves the armed ticket unconfirmed even though the durable revision advanced.
+        // leaves the armed ticket unconfirmed even though the durable revision advanced. The gate
+        // keeps the write pending until the runtime is dropped regardless of SQLite scheduling.
+        let gate = CommitGate::new();
+        storage.set_commit_gate(Some(Arc::clone(&gate)));
         let delayed = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1991,6 +1994,7 @@ mod r9_storage_regressions {
         tokio::task::spawn_blocking(move || drop(delayed))
             .await
             .expect("drop delayed runtime");
+        storage.set_commit_gate(None);
 
         assert_eq!(
             storage.credential_revision(),
