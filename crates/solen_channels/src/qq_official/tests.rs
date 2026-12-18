@@ -220,6 +220,9 @@ fn setup() -> (QqOfficialChannel, Arc<Fixture>) {
     let f = Fixture::new();
     (channel(&f), f)
 }
+pub(super) fn test_channel() -> QqOfficialChannel {
+    setup().0
+}
 fn request<'a>(body: &'a [u8], signature: &'a str, timestamp: &'a str) -> WebhookRequest<'a> {
     WebhookRequest {
         body,
@@ -1777,6 +1780,221 @@ mod first_write_gate {
             let (posts, status) = exchange(key, OutcomeMode::Valid).await;
             assert_eq!(posts, 1);
             assert_eq!(status, Some(DeliveryStatus::Delivered));
+        }
+    }
+}
+
+mod caller_cancel_gate {
+    use super::*;
+    use solen_core::ports::CancelTokenPort;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(3);
+    struct LoopbackDns;
+    impl crate::ImageDnsResolver for LoopbackDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<std::net::SocketAddr>, crate::ImageFetchError>> {
+            Box::pin(async move {
+                Ok(vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                ))])
+            })
+        }
+    }
+    struct Stop(tokio_util::sync::CancellationToken);
+    impl CancelTokenPort for Stop {
+        fn is_cancelled(&self) -> bool {
+            self.0.is_cancelled()
+        }
+        fn cancelled(&self) -> BoxFuture<'_, ()> {
+            Box::pin(self.0.cancelled())
+        }
+    }
+    async fn prepared(key: &str) -> (QqOfficialChannel, Arc<Fixture>, TcpListener) {
+        let (mut ch, f) = setup();
+        ack(&ch, &event(key, "a", NOW), 0).await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        ch.api = Endpoint::test_http_host("example.com", listener.local_addr().unwrap().port());
+        ch.network = ImageFetcher::new()
+            .with_allow_loopback_for_test()
+            .with_dns_resolver(Arc::new(LoopbackDns));
+        ch.tokens
+            .get(|_, _| async { Ok((SecretValue::new("fixture"), 7200)) })
+            .await
+            .unwrap();
+        (ch, f, listener)
+    }
+    fn outbound(key: &str) -> OutboundMessage {
+        let mut message = msg("a", "fixture");
+        message.conversation_key = ConversationKey::parse(key).unwrap();
+        message
+    }
+    async fn read_post(io: &mut tokio::net::TcpStream, buf: &mut [u8]) -> Option<Value> {
+        let mut end = 0_usize;
+        loop {
+            let filled = buf.get(..end).unwrap_or_default();
+            if let Some(pos) = filled.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(filled.get(..pos).unwrap_or_default())
+                    .unwrap()
+                    .to_ascii_lowercase();
+                let size = headers
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let body_start = pos.saturating_add(4);
+                let body_end = body_start.saturating_add(size);
+                if end >= body_end {
+                    assert!(filled.starts_with(b"POST "));
+                    let body: Value = serde_json::from_slice(
+                        filled.get(body_start..body_end).unwrap_or_default(),
+                    )
+                    .unwrap();
+                    io.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}",
+                    )
+                    .await
+                    .unwrap();
+                    return Some(body);
+                }
+            }
+            let target = buf.get_mut(end..).unwrap_or_default();
+            let delta = io.read(target).await.unwrap();
+            if delta == 0 {
+                assert_eq!(end, 0, "connection closed mid-request");
+                return None;
+            }
+            end = end.saturating_add(delta);
+            let filled = buf.get(..end).unwrap_or_default();
+            let prefix = b"POST ";
+            if filled.len() <= prefix.len() {
+                assert!(prefix.starts_with(filled));
+            } else {
+                assert!(filled.starts_with(prefix));
+            }
+        }
+    }
+    async fn settle_peer(io: tokio::net::TcpStream, buf: &mut [u8]) -> tokio::net::TcpStream {
+        let stdio = io.into_std().unwrap();
+        stdio.set_nonblocking(false).unwrap();
+        stdio
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(matches!(
+            stdio.peek(buf),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+        ));
+        stdio.set_nonblocking(true).unwrap();
+        let io = tokio::net::TcpStream::from_std(stdio).unwrap();
+        tokio::task::yield_now().await;
+        io
+    }
+    // Cancellation racing the queued request must stop the first write at the frame gate and
+    // must not revoke or exhaust the trigger slot for subsequent calls.
+    #[tokio::test]
+    async fn caller_cancel_blocks_queued_send_and_keeps_slot_usable() {
+        for key in [DM, GROUP] {
+            let (ch, f, listener) = prepared(key).await;
+            f.now.store(NOW + 3599, SeqCst);
+            let message = outbound(key);
+            let stop = Stop(tokio_util::sync::CancellationToken::new());
+            let mut tx = ch.send_with_receipt(&message, Some(&stop));
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0_u8; 4096];
+            assert!(
+                timeout(Duration::from_millis(20), io.peek(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            assert!(matches!(
+                io.try_read(&mut buf),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            stop.0.cancel();
+            let slot = ch.tracker.slot(&ch.key(key, "a")).unwrap();
+            assert!(slot.check(ch.now(), None).is_ok());
+            let mut io = settle_peer(io, &mut buf).await;
+            let wire = async { usize::from(read_post(&mut io, &mut buf).await.is_some()) };
+            let (reply, posts) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            let receipt = reply.unwrap();
+            assert_eq!(posts, 0);
+            assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+            assert!(receipt.delivered_text.is_empty());
+            assert!(receipt.message_ids.is_empty());
+            assert!(slot.check(ch.now(), None).is_ok());
+            assert!(!slot.revoked_token().is_cancelled());
+            // The cancelled attempt consumed only its own sequence; the slot still authorizes.
+            let mut tx = ch.send_with_receipt(&message, None);
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (mut io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let wire = async {
+                let body = timeout(LIMIT, read_post(&mut io, &mut buf))
+                    .await
+                    .unwrap()
+                    .expect("follow-up POST");
+                assert_eq!(body.get("msg_seq").and_then(Value::as_u64), Some(2));
+                assert_eq!(body.get("content").and_then(Value::as_str), Some("fixture"));
+            };
+            let (reply, ()) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            let receipt = reply.unwrap();
+            assert_eq!(receipt.status, DeliveryStatus::Delivered);
+            assert_eq!(receipt.primary_message_id.as_deref(), Some("ok"));
+            assert_eq!(receipt.delivered_text, "fixture");
+        }
+    }
+    #[tokio::test]
+    async fn uncancelled_queued_send_delivers_with_first_sequence() {
+        for key in [DM, GROUP] {
+            let (ch, f, listener) = prepared(key).await;
+            f.now.store(NOW + 3599, SeqCst);
+            let message = outbound(key);
+            let stop = Stop(tokio_util::sync::CancellationToken::new());
+            let mut tx = ch.send_with_receipt(&message, Some(&stop));
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0_u8; 4096];
+            assert!(
+                timeout(Duration::from_millis(20), io.peek(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            assert!(matches!(
+                io.try_read(&mut buf),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            let mut io = settle_peer(io, &mut buf).await;
+            let wire = async {
+                let body = read_post(&mut io, &mut buf).await.expect("POST");
+                assert_eq!(body.get("msg_seq").and_then(Value::as_u64), Some(1));
+                assert_eq!(body.get("content").and_then(Value::as_str), Some("fixture"));
+            };
+            let (reply, ()) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            let receipt = reply.unwrap();
+            assert_eq!(receipt.status, DeliveryStatus::Delivered);
+            assert_eq!(receipt.primary_message_id.as_deref(), Some("ok"));
         }
     }
 }

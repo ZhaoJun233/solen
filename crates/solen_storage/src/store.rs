@@ -3,11 +3,11 @@
 mod admin;
 use admin::{decode_conversation, decode_facts, page_limit};
 use solen_core::ports::{ConversationListQuery, ConversationPage, ConversationPatch};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -184,6 +184,182 @@ impl StorageHandles {
     }
 }
 
+/// Credential commit revision with in-flight and unconfirmed commit tracking.
+struct CredentialRevisionState {
+    revision: u64,
+    pending: u64,
+    // Target revisions of armed commits whose outcome was dropped or unknown until a durable read
+    // confirms durable progress reached them.
+    unresolved: BTreeSet<u64>,
+}
+
+impl CredentialRevisionState {
+    const fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            pending: 0,
+            unresolved: BTreeSet::new(),
+        }
+    }
+
+    fn is_unstable(&self) -> bool {
+        self.pending != 0 || !self.unresolved.is_empty()
+    }
+}
+
+/// Policy revision with pending and unreconciled commit tracking.
+#[derive(Default)]
+struct PolicyRevisionState {
+    epoch: u64,
+    pending: u64,
+    unreconciled: u64,
+    unstable_sequence: u64,
+}
+
+impl PolicyRevisionState {
+    // Unstable tokens change on every read so callers can never equate two observations taken
+    // while a policy mutation is pending or unconfirmed.
+    fn sync_token(&mut self) -> u64 {
+        if self.pending == 0 && self.unreconciled == 0 {
+            return self.epoch;
+        }
+        self.unstable_sequence = self.unstable_sequence.wrapping_add(1);
+        u64::MAX.wrapping_sub(self.unstable_sequence)
+    }
+
+    fn reconcile_read(&mut self) {
+        if self.pending == 0 {
+            self.unreconciled = 0;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PolicyRevisionTarget {
+    Access,
+    Conversation(String),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PolicyCommitChange {
+    Changed,
+    Unchanged,
+}
+
+pub(super) struct PolicyCommitPending {
+    storage: SolenStorage,
+    target: PolicyRevisionTarget,
+    armed: bool,
+    settled: bool,
+}
+
+impl PolicyCommitPending {
+    fn begin(storage: SolenStorage, target: PolicyRevisionTarget) -> Self {
+        storage.begin_policy_commit(&target);
+        Self {
+            storage,
+            target,
+            armed: false,
+            settled: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn settle(&mut self, outcome: TransactionOutcome, change: PolicyCommitChange) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        match outcome {
+            TransactionOutcome::Committed => {
+                self.storage.finish_policy_commit(&self.target, change);
+            }
+            TransactionOutcome::RolledBack => {
+                self.storage.abort_policy_commit(&self.target);
+            }
+            TransactionOutcome::CommitOutcomeUnknown => {
+                self.storage.abandon_policy_commit(&self.target);
+            }
+        }
+    }
+}
+
+impl Drop for PolicyCommitPending {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if self.armed {
+            // The transaction boundary may have committed; keep the policy token invalid until a
+            // trusted persistent read confirms the committed state.
+            self.storage.abandon_policy_commit(&self.target);
+        } else {
+            // Cancelled before the callback returned Ok: the transaction rolls back uncommitted.
+            self.storage.abort_policy_commit(&self.target);
+        }
+    }
+}
+
+/// Transaction effects for conversation and access-rule mutations.
+pub(super) struct PolicyCommitEffects {
+    pending: PolicyCommitPending,
+    change: PolicyCommitChange,
+}
+
+impl PolicyCommitEffects {
+    pub(super) fn new(storage: SolenStorage, target: PolicyRevisionTarget) -> Self {
+        Self {
+            pending: PolicyCommitPending::begin(storage, target),
+            change: PolicyCommitChange::Unchanged,
+        }
+    }
+
+    /// Arm the commit ticket right before the callback returns `Ok` so the boundary commit and
+    /// its in-memory revision update are covered by the unstable marker.
+    pub(super) fn complete_attempt(&mut self, change: PolicyCommitChange) {
+        self.change = change;
+        self.pending.arm();
+    }
+}
+
+impl TransactionEffects for PolicyCommitEffects {
+    async fn finish(mut self, outcome: TransactionOutcome) {
+        let change = self.change;
+        self.pending.settle(outcome, change);
+    }
+}
+
+pub(super) enum PolicyMutationError {
+    Db(DbError),
+    Solen(SolenError),
+}
+
+impl From<DbError> for PolicyMutationError {
+    fn from(err: DbError) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl PolicyMutationError {
+    pub(super) fn is_retryable(&self) -> bool {
+        match self {
+            Self::Db(err) => err.is_retryable(),
+            Self::Solen(err) => err.is_retryable(),
+        }
+    }
+
+    pub(super) fn into_solen(self) -> SolenError {
+        match self {
+            Self::Db(err) => map_db_err(&err),
+            Self::Solen(err) => err,
+        }
+    }
+}
+
 /// Active `SQLite` WAL dual-pool storage kernel holding the single-instance lock and AEAD cipher.
 #[derive(Clone)]
 pub struct SolenStorage {
@@ -194,13 +370,11 @@ pub struct SolenStorage {
     _instance_lock: Arc<InstanceLock>,
     ready: Arc<AtomicBool>,
     // In-process monotonic commit revisions so caches can reject stale credentials and policies.
-    secret_revision: Arc<AtomicU64>,
-    // In-flight credential commits whose outcome has not yet been applied to `secret_revision`.
-    credential_commits_pending: Arc<AtomicU64>,
+    credential_revisions: Arc<Mutex<CredentialRevisionState>>,
     // Irreversible shutdown gate: once set, every operation on any clone fails closed.
     closed: Arc<AtomicBool>,
-    access_epoch: Arc<AtomicU64>,
-    conversation_epochs: Arc<Mutex<BTreeMap<String, u64>>>,
+    access_revision_state: Arc<Mutex<PolicyRevisionState>>,
+    conversation_revisions: Arc<Mutex<BTreeMap<String, PolicyRevisionState>>>,
     #[cfg(test)]
     commit_gate: Option<Arc<test_support::CommitGate>>,
 }
@@ -335,11 +509,12 @@ impl SolenStorage {
             cipher,
             _instance_lock: instance_lock,
             ready: Arc::new(AtomicBool::new(true)),
-            secret_revision: Arc::new(AtomicU64::new(initial_secret_revision)),
-            credential_commits_pending: Arc::new(AtomicU64::new(0)),
+            credential_revisions: Arc::new(Mutex::new(CredentialRevisionState::new(
+                initial_secret_revision,
+            ))),
             closed: Arc::new(AtomicBool::new(false)),
-            access_epoch: Arc::new(AtomicU64::new(0)),
-            conversation_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+            access_revision_state: Arc::new(Mutex::new(PolicyRevisionState::default())),
+            conversation_revisions: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             commit_gate: None,
         })
@@ -375,14 +550,53 @@ impl SolenStorage {
         &self.clock
     }
 
-    /// Applies a durable commit revision returned by a committed credential write.
+    fn credential_state(&self) -> std::sync::MutexGuard<'_, CredentialRevisionState> {
+        self.credential_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reconciles the in-memory revision from a trusted single-snapshot durable read.
     pub(super) fn apply_secret_revision(&self, raw: &str) -> Result<(), SolenError> {
-        self.apply_secret_revision_value(parse_secret_revision(raw)?);
+        let revision = parse_secret_revision(raw)?;
+        let mut state = self.credential_state();
+        state.revision = state.revision.max(revision);
+        state.unresolved.retain(|target| *target > revision);
         Ok(())
     }
 
-    fn apply_secret_revision_value(&self, revision: u64) {
-        self.secret_revision.fetch_max(revision, Ordering::AcqRel);
+    fn begin_credential_commit(&self) {
+        let mut state = self.credential_state();
+        state.pending = state.pending.saturating_add(1);
+    }
+
+    fn complete_credential_commit(&self, revision: u64) {
+        let mut state = self.credential_state();
+        let applied = state.revision.max(revision);
+        state.revision = applied;
+        state.unresolved.retain(|value| *value > applied);
+        state.pending = state.pending.saturating_sub(1);
+    }
+
+    fn leave_credential_unresolved(&self, revision: u64) {
+        let mut state = self.credential_state();
+        state.pending = state.pending.saturating_sub(1);
+        state.unresolved.insert(revision);
+    }
+
+    fn abort_credential_commit(&self) {
+        let mut state = self.credential_state();
+        state.pending = state.pending.saturating_sub(1);
+    }
+
+    pub(super) fn ensure_open(&self) -> Result<(), SolenError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SolenError::Permanent {
+                component: "storage",
+                detail: "storage_closed".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Irreversibly closes the storage gate and marks readiness false.
@@ -393,31 +607,76 @@ impl SolenStorage {
         self.ready.store(false, Ordering::Release);
     }
 
-    fn ensure_open(&self) -> Result<(), SolenError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(SolenError::Permanent {
-                component: "storage",
-                detail: "storage_closed".to_owned(),
-            });
+    fn with_policy_state(
+        &self,
+        target: &PolicyRevisionTarget,
+        update: impl FnOnce(&mut PolicyRevisionState),
+    ) {
+        match target {
+            PolicyRevisionTarget::Access => {
+                let mut state = self
+                    .access_revision_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                update(&mut state);
+            }
+            PolicyRevisionTarget::Conversation(key) => {
+                let mut revisions = self
+                    .conversation_revisions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = revisions.entry(key.clone()).or_default();
+                update(state);
+            }
         }
-        Ok(())
     }
 
-    fn begin_credential_commit(&self) {
-        self.credential_commits_pending
-            .fetch_add(1, Ordering::AcqRel);
+    fn begin_policy_commit(&self, target: &PolicyRevisionTarget) {
+        self.with_policy_state(target, |state| {
+            state.pending = state.pending.saturating_add(1);
+        });
     }
 
-    fn end_credential_commit(&self) {
-        self.credential_commits_pending
-            .fetch_sub(1, Ordering::AcqRel);
+    fn finish_policy_commit(&self, target: &PolicyRevisionTarget, change: PolicyCommitChange) {
+        self.with_policy_state(target, |state| {
+            if matches!(change, PolicyCommitChange::Changed) {
+                state.epoch = state.epoch.saturating_add(1);
+            }
+            state.pending = state.pending.saturating_sub(1);
+            state.unreconciled = 0;
+        });
     }
 
-    fn bump_conversation_revision(&self, key: &str) {
-        if let Ok(mut epochs) = self.conversation_epochs.lock() {
-            let entry = epochs.entry(key.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(1);
+    fn abort_policy_commit(&self, target: &PolicyRevisionTarget) {
+        self.with_policy_state(target, |state| {
+            state.pending = state.pending.saturating_sub(1);
+        });
+    }
+
+    fn abandon_policy_commit(&self, target: &PolicyRevisionTarget) {
+        self.with_policy_state(target, |state| {
+            state.pending = state.pending.saturating_sub(1);
+            state.unreconciled = state.unreconciled.saturating_add(1);
+            state.epoch = state.epoch.saturating_add(1);
+        });
+    }
+
+    fn reconcile_conversation_read(&self, key: &str) {
+        let mut revisions = self
+            .conversation_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = revisions.get_mut(key) {
+            state.reconcile_read();
         }
+    }
+
+    fn reconcile_access_read(&self) {
+        let mut state = self
+            .access_revision_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reconcile_read();
     }
 
     /// Creates an atomic online hot backup at `target` via `VACUUM INTO ?`.
@@ -526,6 +785,7 @@ impl ConversationRepo for SolenStorage {
                 ))
                 .await
                 .map_err(map_sea_err)?;
+            self.reconcile_conversation_read(key.as_str());
             row.as_ref().map(decode_conversation).transpose()
         })
     }
@@ -546,10 +806,18 @@ impl ConversationRepo for SolenStorage {
                 });
             }
             let record = record.clone();
-            with_transaction_retrying(
+            let target_key = record.conversation_key.as_str().to_owned();
+            let effects_storage = self.clone();
+            with_transaction_effects_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
-                |Attempt { txn, .. }| {
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
                     let record = record.clone();
                     Box::pin(async move {
                         let muted_int: i64 = i64::from(record.muted);
@@ -579,15 +847,14 @@ impl ConversationRepo for SolenStorage {
                         ))
                         .await
                         .map_err(driver_db_err)?;
-                        Ok::<(), DbError>(())
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
                     })
                 },
-                DbError::is_retryable,
+                |error: &PolicyMutationError| error.is_retryable(),
             )
             .await
-            .map_err(|err| map_db_err(&err))?;
-            self.bump_conversation_revision(record.conversation_key.as_str());
-            Ok(())
+            .map_err(PolicyMutationError::into_solen)
         })
     }
 
@@ -598,27 +865,44 @@ impl ConversationRepo for SolenStorage {
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
             self.ensure_open()?;
-            let rows = self
-                .handles
-                .writer()
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "UPDATE conversations SET muted = ? WHERE conversation_key = ?",
-                    vec![
-                        i64::from(state == solen_core::ports::MuteState::Muted).into(),
-                        key.as_str().into(),
-                    ],
-                ))
-                .await
-                .map_err(map_sea_err)?;
-            if rows.rows_affected() == 0 {
-                return Err(SolenError::Permanent {
-                    component: "storage",
-                    detail: "conversation not found".to_owned(),
-                });
-            }
-            self.bump_conversation_revision(key.as_str());
-            Ok(())
+            let target_key = key.as_str().to_owned();
+            let effects_storage = self.clone();
+            let muted_int = i64::from(state == solen_core::ports::MuteState::Muted);
+            let query_key = key.as_str().to_owned();
+            with_transaction_effects_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let query_key = query_key.clone();
+                    Box::pin(async move {
+                        let rows = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "UPDATE conversations SET muted = ? WHERE conversation_key = ?",
+                                vec![muted_int.into(), query_key.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        if rows.rows_affected() == 0 {
+                            return Err(PolicyMutationError::Solen(SolenError::Permanent {
+                                component: "storage",
+                                detail: "conversation not found".to_owned(),
+                            }));
+                        }
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
         })
     }
 
@@ -637,14 +921,44 @@ impl ConversationRepo for SolenStorage {
                     reason: "conversation_key_trust_domain_mismatch",
                 });
             }
-            self.handles.writer().execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "INSERT INTO conversations (conversation_key, channel_kind, title_masked, muted, last_active_unix) VALUES (?, ?, ?, 0, ?) \
-                 ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
-                vec![key.as_str().into(),channel.as_str().into(), title.into(), now.into()],
-            )).await.map_err(map_sea_err)?;
-            self.bump_conversation_revision(key.as_str());
-            Ok(())
+            let target_key = key.as_str().to_owned();
+            let query_key = key.as_str().to_owned();
+            let effects_storage = self.clone();
+            let query_title = title.clone();
+            with_transaction_effects_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let query_key = query_key.clone();
+                    let query_title = query_title.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO conversations (conversation_key, channel_kind, title_masked, muted, last_active_unix) VALUES (?, ?, ?, 0, ?) \
+                             ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
+                            vec![
+                                query_key.into(),
+                                channel.as_str().into(),
+                                query_title.into(),
+                                now.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
         })
     }
 
@@ -789,21 +1103,27 @@ impl ConversationRepo for SolenStorage {
     ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
         let open = self.ensure_open();
         let revision = self
-            .conversation_epochs
+            .conversation_revisions
             .lock()
-            .ok()
-            .map(|epochs| epochs.get(key.as_str()).copied().unwrap_or(0));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key.as_str())
+            .map_or(0, |state| state.epoch);
         Box::pin(async move {
             open?;
-            Ok(revision)
+            Ok(Some(revision))
         })
     }
     fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
         self.ensure_open().ok()?;
-        self.conversation_epochs
+        let mut revisions = self
+            .conversation_revisions
             .lock()
-            .ok()
-            .map(|epochs| epochs.get(key.as_str()).copied().unwrap_or(0))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(
+            revisions
+                .get_mut(key.as_str())
+                .map_or(0, PolicyRevisionState::sync_token),
+        )
     }
 }
 
@@ -1455,73 +1775,122 @@ const SECRET_DELETE_SQL: &str = "DELETE FROM secrets WHERE name = ?";
 type SecretWriteFuture = Pin<Box<dyn Future<Output = Result<u64, SolenError>> + Send>>;
 
 /// RAII bracket around the credential commit window: armed right before the transaction
-/// callback returns `Ok` (so the boundary's `commit()` is covered) and disarmed once the
-/// outcome and any new revision have been applied to memory. Dropping an unarmed or armed
-/// ticket always clears the in-flight mark so a cancelled attempt can never wedge readers.
+/// callback returns `Ok` (so the boundary's `commit()` is covered) and settled once the outcome
+/// and any new revision have been applied to memory. Dropping an unarmed ticket clears nothing;
+/// dropping an armed ticket whose outcome was never applied keeps the revision unstable until a
+/// trusted durable read confirms the committed revision.
 struct CredentialCommitPending {
     storage: SolenStorage,
-    armed: bool,
+    revision: Option<u64>,
+    outcome: Option<TransactionOutcome>,
+    settled: bool,
 }
 
 impl CredentialCommitPending {
     const fn new(storage: SolenStorage) -> Self {
         Self {
             storage,
-            armed: false,
+            revision: None,
+            outcome: None,
+            settled: false,
         }
     }
 
-    fn arm(&mut self) {
-        if !self.armed {
-            self.armed = true;
+    fn arm(&mut self, revision: u64) {
+        if self.revision.is_none() {
             self.storage.begin_credential_commit();
+            self.revision = Some(revision);
         }
     }
 
-    fn disarm(&mut self) {
-        if self.armed {
-            self.armed = false;
-            self.storage.end_credential_commit();
+    fn settle_committed(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if let Some(revision) = self.revision {
+            self.storage.complete_credential_commit(revision);
+        }
+    }
+
+    fn settle_unresolved(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if let Some(revision) = self.revision {
+            self.storage.leave_credential_unresolved(revision);
+        }
+    }
+
+    fn settle_rolled_back(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if self.revision.is_some() {
+            self.storage.abort_credential_commit();
         }
     }
 }
 
 impl Drop for CredentialCommitPending {
     fn drop(&mut self) {
-        self.disarm();
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let Some(revision) = self.revision else {
+            return;
+        };
+        match self.outcome {
+            Some(TransactionOutcome::Committed) => {
+                self.storage.complete_credential_commit(revision);
+            }
+            Some(TransactionOutcome::RolledBack) => {
+                self.storage.abort_credential_commit();
+            }
+            Some(TransactionOutcome::CommitOutcomeUnknown) | None => {
+                self.storage.leave_credential_unresolved(revision);
+            }
+        }
     }
 }
 
 /// Applies the revision from inside the transaction boundary so outcomes that did not commit
 /// (rollback or unknown) never advance the in-memory revision.
 struct SecretCommitEffects {
-    storage: SolenStorage,
     revision: Option<u64>,
     pending: CredentialCommitPending,
 }
 
 impl TransactionEffects for SecretCommitEffects {
     async fn finish(mut self, outcome: TransactionOutcome) {
-        if outcome.is_committed()
-            && let Some(revision) = self.revision
-        {
-            // Test-only: pause a durable commit before its in-memory revision lands.
-            #[cfg(test)]
-            let gate = self.storage.commit_gate.clone();
-            #[cfg(test)]
-            if let Some(gate) = gate.as_ref() {
-                gate.hold().await;
+        match outcome {
+            TransactionOutcome::Committed => {
+                if self.revision.is_none() {
+                    self.pending.settle_rolled_back();
+                    return;
+                }
+                self.pending.outcome = Some(TransactionOutcome::Committed);
+                // Test-only: pause a durable commit before its in-memory revision lands.
+                #[cfg(test)]
+                let gate = self.pending.storage.commit_gate.clone();
+                #[cfg(test)]
+                if let Some(gate) = gate.as_ref() {
+                    gate.hold().await;
+                }
+                // Clear only after applying the committed revision so readers never observe a
+                // stable revision that predates an acknowledged commit.
+                self.pending.settle_committed();
+                #[cfg(test)]
+                if let Some(gate) = gate.as_ref() {
+                    gate.complete();
+                }
             }
-            self.storage.apply_secret_revision_value(revision);
-            // Clear only after applying the committed revision so readers never observe a
-            // stable revision that predates an acknowledged commit.
-            self.pending.disarm();
-            #[cfg(test)]
-            if let Some(gate) = gate.as_ref() {
-                gate.complete();
-            }
+            TransactionOutcome::RolledBack => self.pending.settle_rolled_back(),
+            TransactionOutcome::CommitOutcomeUnknown => self.pending.settle_unresolved(),
         }
-        self.pending.disarm();
     }
 }
 
@@ -1643,7 +2012,6 @@ impl SolenStorage {
                 &database,
                 &RetryConfig::deadlock(),
                 move || SecretCommitEffects {
-                    storage: effects_storage.clone(),
                     revision: None,
                     pending: CredentialCommitPending::new(effects_storage.clone()),
                 },
@@ -1664,7 +2032,7 @@ impl SolenStorage {
                         effects.revision = Some(revision);
                         // Register the in-flight commit before returning Ok so the boundary's
                         // commit() call is always covered by the unstable marker.
-                        effects.pending.arm();
+                        effects.pending.arm(revision);
                         committing.store(true, Ordering::Release);
                         Ok(result.rows_affected())
                     })
@@ -1782,11 +2150,11 @@ impl SecretStore for SolenStorage {
     }
 
     fn credential_revision(&self) -> Option<u64> {
-        let pending = self.credential_commits_pending.load(Ordering::Acquire);
-        if pending != 0 {
+        let state = self.credential_state();
+        if state.is_unstable() {
             return Some(CREDENTIAL_REVISION_UNSTABLE);
         }
-        Some(self.secret_revision.load(Ordering::Acquire))
+        Some(state.revision)
     }
 }
 
@@ -1798,20 +2166,40 @@ impl AccessRuleRepo for SolenStorage {
     ) -> BoxFuture<'a, Result<bool, SolenError>> {
         Box::pin(async move {
             self.ensure_open()?;
-            let result = self
-                .writer()
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "DELETE FROM access_rules WHERE scope_key = ? AND principal_id = ?",
-                    [scope_key.into(), principal_id.into()],
-                ))
-                .await
-                .map_err(map_sea_err)?;
-            let removed = result.rows_affected() > 0;
-            if removed {
-                self.access_epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            Ok(removed)
+            let effects_storage = self.clone();
+            let query_scope = scope_key.to_owned();
+            let query_principal = principal_id.to_owned();
+            with_transaction_effects_retrying(
+                self.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(effects_storage.clone(), PolicyRevisionTarget::Access)
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let query_scope = query_scope.clone();
+                    let query_principal = query_principal.clone();
+                    Box::pin(async move {
+                        let result = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "DELETE FROM access_rules WHERE scope_key = ? AND principal_id = ?",
+                                [query_scope.into(), query_principal.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        let removed = result.rows_affected() > 0;
+                        effects.complete_attempt(if removed {
+                            PolicyCommitChange::Changed
+                        } else {
+                            PolicyCommitChange::Unchanged
+                        });
+                        Ok::<bool, PolicyMutationError>(removed)
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
         })
     }
     fn resolve_access<'a>(
@@ -1844,6 +2232,7 @@ impl AccessRuleRepo for SolenStorage {
                 ))
                 .await
                 .map_err(map_sea_err)?;
+            self.reconcile_access_read();
             row.map(|r| decode_access_rule(&r)).transpose()
         })
     }
@@ -1858,10 +2247,14 @@ impl AccessRuleRepo for SolenStorage {
                 }
             })?;
             let rule = rule.clone();
-            with_transaction_retrying(
+            let effects_storage = self.clone();
+            with_transaction_effects_retrying(
                 self.handles.writer(),
                 &RetryConfig::deadlock(),
-                |Attempt { txn, .. }| {
+                move || {
+                    PolicyCommitEffects::new(effects_storage.clone(), PolicyRevisionTarget::Access)
+                },
+                move |Attempt { txn, effects, .. }| {
                     let rule = rule.clone();
                     let tools_json = tools_json.clone();
                     Box::pin(async move {
@@ -1888,15 +2281,14 @@ impl AccessRuleRepo for SolenStorage {
                         ))
                         .await
                         .map_err(driver_db_err)?;
-                        Ok::<(), DbError>(())
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
                     })
                 },
-                DbError::is_retryable,
+                |error: &PolicyMutationError| error.is_retryable(),
             )
             .await
-            .map_err(|err| map_db_err(&err))?;
-            self.access_epoch.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            .map_err(PolicyMutationError::into_solen)
         })
     }
 
@@ -1913,6 +2305,7 @@ impl AccessRuleRepo for SolenStorage {
                 ))
                 .await
                 .map_err(map_sea_err)?;
+            self.reconcile_access_read();
             let mut rules = Vec::with_capacity(rows.len());
             for row in rows {
                 rules.push(decode_access_rule(&row)?);
@@ -1926,14 +2319,22 @@ impl AccessRuleRepo for SolenStorage {
             self.ensure_open()?;
             let rules = self.list_rules().await?;
             let fingerprint = solen_core::ports::access_rules_fingerprint(&rules);
-            let epoch = self.access_epoch.load(Ordering::Acquire);
+            let epoch = self
+                .access_revision_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch;
             Ok(fingerprint ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         })
     }
 
     fn sync_access_revision(&self) -> Option<u64> {
         self.ensure_open().ok()?;
-        Some(self.access_epoch.load(Ordering::Acquire))
+        let mut state = self
+            .access_revision_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.sync_token())
     }
 }
 

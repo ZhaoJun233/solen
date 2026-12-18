@@ -1,4 +1,9 @@
-use super::{SecretCipher, SolenStorage, map_sea_err, map_secret_err, parse_channel_kind};
+use super::{
+    PolicyCommitChange, PolicyCommitEffects, PolicyMutationError, PolicyRevisionTarget,
+    SecretCipher, SolenStorage, driver_db_err, map_sea_err, map_secret_err, parse_channel_kind,
+};
+use aster_forge_db::retry::RetryConfig;
+use aster_forge_db::transaction::{Attempt, with_transaction_effects_retrying};
 use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement, Value};
 use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
@@ -155,22 +160,45 @@ pub(super) async fn patch(
         "UPDATE conversations SET {} WHERE conversation_key = ? RETURNING conversation_key, channel_kind, title_masked, persona_id, model_override, pacing_json, muted, last_active_unix",
         columns.join(", ")
     );
-    let record = storage
-        .writer()
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            sql,
-            args,
-        ))
-        .await
-        .map_err(map_sea_err)?
-        .as_ref()
-        .map(decode_conversation)
-        .transpose()?;
-    if record.is_some() {
-        storage.bump_conversation_revision(key.as_str());
-    }
-    Ok(record)
+    let target_key = key.as_str().to_owned();
+    let effects_storage = storage.clone();
+    with_transaction_effects_retrying(
+        storage.writer(),
+        &RetryConfig::deadlock(),
+        move || {
+            PolicyCommitEffects::new(
+                effects_storage.clone(),
+                PolicyRevisionTarget::Conversation(target_key.clone()),
+            )
+        },
+        move |Attempt { txn, effects, .. }| {
+            let sql = sql.clone();
+            let args = args.clone();
+            Box::pin(async move {
+                let record = txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        sql,
+                        args,
+                    ))
+                    .await
+                    .map_err(driver_db_err)?
+                    .as_ref()
+                    .map(decode_conversation)
+                    .transpose()
+                    .map_err(PolicyMutationError::Solen)?;
+                effects.complete_attempt(if record.is_some() {
+                    PolicyCommitChange::Changed
+                } else {
+                    PolicyCommitChange::Unchanged
+                });
+                Ok::<Option<ConversationRecord>, PolicyMutationError>(record)
+            })
+        },
+        |error: &PolicyMutationError| error.is_retryable(),
+    )
+    .await
+    .map_err(PolicyMutationError::into_solen)
 }
 impl SolenStorage {
     /// Atomically distinguish a missing credential from a successful deletion.

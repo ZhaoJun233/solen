@@ -128,7 +128,7 @@ impl Batch<'_> {
             let token = tokio::select! {biased;()=cancelled(self.cancel)=>return Err(stopped()),t=self.channel.token()=>t?};
             self.check()?;
             let gate = || self.check();
-            let result = tokio::select! {biased;()=cancelled(self.cancel)=>return Ok(Outcome::Unknown),v=self.channel.http_guarded(&self.url,body,Some(&token.value),Some(&gate),Some(self.slot))=>v};
+            let result = tokio::select! {biased;()=cancelled(self.cancel)=>return Ok(Outcome::Unknown),v=self.channel.http_guarded(&self.url,body,Some(&token.value),Some(&gate),Some(self.slot),self.cancel)=>v};
             let response = match result {
                 Err(Failure::Denied(err)) => return Err(err),
                 Err(Failure::Revoked | Failure::Unknown) => return Ok(Outcome::Unknown),

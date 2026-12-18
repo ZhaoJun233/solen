@@ -1780,3 +1780,372 @@ format = "text"
         reopened.checkpoint_and_close().await.expect("close");
     }
 }
+
+#[cfg(test)]
+mod r9_storage_regressions {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+    use std::time::Duration;
+
+    use aster_forge_db::transaction::{begin_write, rollback};
+    use aster_forge_utils::time::SystemClock;
+    use solen_core::channel::{ChannelKind, ConversationKey};
+    use solen_core::config::StorageConfig;
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::{
+        AccessRule, AccessRuleRepo, ConfigRepo, ConversationPatch, ConversationRepo, FieldPatch,
+        MuteState, SecretStore, SecretValue,
+    };
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+
+    use super::{MasterKeySource, SolenStorage, StorageOpenOptions};
+
+    struct PollWake(Notify);
+
+    impl Wake for PollWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    async fn open_storage() -> (TempDir, SolenStorage) {
+        let tmp = TempDir::new().expect("tempdir");
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(
+                    aster_forge_crypto::MasterKey::new(
+                        "solen-synthetic-master-key-10001-abcdef0123456789",
+                    )
+                    .expect("valid key"),
+                ),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open solen storage");
+        (tmp, storage)
+    }
+
+    async fn durable_credential_revision(storage: &SolenStorage) -> u64 {
+        storage
+            .get_setting("credential_revisions", "revision")
+            .await
+            .expect("durable revision")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+    }
+
+    enum Visible<'a> {
+        Muted(&'a ConversationKey),
+        Patched(&'a ConversationKey, &'a str),
+        Rule(&'a ConversationKey, &'a str, PrincipalRole),
+        RuleGone(&'a ConversationKey, &'a str),
+    }
+
+    async fn is_visible(storage: &SolenStorage, check: &Visible<'_>) -> bool {
+        match check {
+            Visible::Muted(key) => storage
+                .get(key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.muted),
+            Visible::Patched(key, persona) => storage
+                .get(key)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.persona_id.as_deref() == Some(*persona)),
+            Visible::Rule(key, principal, role) => storage
+                .resolve_access(key, principal)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|rule| rule.role == *role),
+            Visible::RuleGone(key, principal) => storage
+                .resolve_access(key, principal)
+                .await
+                .ok()
+                .flatten()
+                .is_none(),
+        }
+    }
+
+    // Polls the mutation until its committed row is visible while the future itself has not yet
+    // been driven to completion, so dropping it simulates losing the commit effects tail.
+    async fn drive_pending_until<F: Future + ?Sized>(
+        storage: &SolenStorage,
+        mut future: Pin<&mut F>,
+        check: &Visible<'_>,
+    ) {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("bounded deadline");
+        loop {
+            let notify = Arc::new(PollWake(Notify::new()));
+            let waker = Waker::from(Arc::clone(&notify));
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending(),
+                "mutation completed before visibility check"
+            );
+            let wait_visible = async {
+                loop {
+                    if is_visible(storage, check).await {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                () = notify.0.notified() => {}
+                () = wait_visible => break,
+                () = tokio::time::sleep_until(deadline) => panic!("mutation did not become visible"),
+            }
+            if is_visible(storage, check).await {
+                break;
+            }
+        }
+    }
+
+    fn assert_unstable(mut token: impl FnMut() -> Option<u64>, baseline: u64) {
+        let first = token().expect("unstable token");
+        let second = token().expect("unstable token");
+        assert_ne!(first, baseline);
+        assert_ne!(first, second);
+    }
+
+    fn assert_stable_changed(mut token: impl FnMut() -> Option<u64>, baseline: u64) -> u64 {
+        let first = token().expect("stable token");
+        let second = token().expect("stable token");
+        assert_eq!(first, second);
+        assert_ne!(first, baseline);
+        first
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_credential_commit_stays_unstable_until_durable_readback() {
+        let (_tmp, storage) = open_storage().await;
+        let value = SecretValue::new("same");
+        storage.put("fixture", &value, 10).await.expect("seed");
+        let initial = durable_credential_revision(&storage).await;
+
+        // A detached commit task queued on a separate runtime that is dropped before it runs
+        // leaves the armed ticket unconfirmed even though the durable revision advanced.
+        let delayed = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("delayed runtime");
+        let mut put = Box::pin(storage.put("fixture", &value, 11));
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .expect("bounded deadline");
+        loop {
+            let notify = Arc::new(PollWake(Notify::new()));
+            let waker = Waker::from(Arc::clone(&notify));
+            let polled = {
+                let _entered = delayed.enter();
+                put.as_mut().poll(&mut Context::from_waker(&waker))
+            };
+            assert!(
+                polled.is_pending(),
+                "commit completed before delayed executor drop"
+            );
+            let wait_durable = async {
+                loop {
+                    if durable_credential_revision(&storage).await == initial.saturating_add(1) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                () = notify.0.notified() => {}
+                () = wait_durable => break,
+                () = tokio::time::sleep_until(deadline) => panic!("credential commit did not become durable"),
+            }
+            if durable_credential_revision(&storage).await == initial.saturating_add(1) {
+                break;
+            }
+        }
+        drop(put);
+        assert!(delayed.metrics().num_alive_tasks() > 0);
+        tokio::task::spawn_blocking(move || drop(delayed))
+            .await
+            .expect("drop delayed runtime");
+
+        assert_eq!(
+            storage.credential_revision(),
+            Some(crate::store::CREDENTIAL_REVISION_UNSTABLE)
+        );
+        let durable = durable_credential_revision(&storage).await;
+        assert_eq!(durable, initial.saturating_add(1));
+        assert!(storage.resolve("fixture").await.expect("resolve").is_some());
+        assert_eq!(storage.credential_revision(), Some(durable));
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn dropped_policy_mutations_stay_unstable_until_readback() {
+        let (_tmp, storage) = open_storage().await;
+        let key = ConversationKey::parse("feishu:group:room").expect("key");
+        storage
+            .touch(&key, ChannelKind::Feishu, "fixture".into(), 100)
+            .await
+            .expect("touch");
+        let conv_baseline = storage
+            .sync_conversation_revision(&key)
+            .expect("conversation token");
+        let rules_baseline = storage.sync_access_revision().expect("access token");
+
+        let mut write = storage.set_muted(&key, MuteState::Muted);
+        drive_pending_until(&storage, write.as_mut(), &Visible::Muted(&key)).await;
+        assert_unstable(|| storage.sync_conversation_revision(&key), conv_baseline);
+        drop(write);
+        assert_unstable(|| storage.sync_conversation_revision(&key), conv_baseline);
+        assert!(storage.get(&key).await.expect("get").expect("record").muted);
+        let mute_revision =
+            assert_stable_changed(|| storage.sync_conversation_revision(&key), conv_baseline);
+
+        let patch = ConversationPatch {
+            persona_id: FieldPatch::Set("persona-fixture".into()),
+            ..ConversationPatch::default()
+        };
+        let mut write = storage.patch_conversation(&key, &patch);
+        drive_pending_until(
+            &storage,
+            write.as_mut(),
+            &Visible::Patched(&key, "persona-fixture"),
+        )
+        .await;
+        assert_unstable(|| storage.sync_conversation_revision(&key), mute_revision);
+        drop(write);
+        assert_unstable(|| storage.sync_conversation_revision(&key), mute_revision);
+        assert_eq!(
+            storage
+                .get(&key)
+                .await
+                .expect("get")
+                .expect("record")
+                .persona_id
+                .as_deref(),
+            Some("persona-fixture")
+        );
+        let patch_revision =
+            assert_stable_changed(|| storage.sync_conversation_revision(&key), mute_revision);
+
+        let rule = AccessRule {
+            scope_key: key.as_str().into(),
+            principal_id: "ou_user".into(),
+            role: PrincipalRole::Admin,
+            direct_allowlisted: false,
+            allowed_tools: vec!["lookup".into()],
+            updated_unix: 100,
+        };
+        let mut write = storage.upsert_rule(&rule);
+        drive_pending_until(
+            &storage,
+            write.as_mut(),
+            &Visible::Rule(&key, "ou_user", PrincipalRole::Admin),
+        )
+        .await;
+        assert_unstable(|| storage.sync_access_revision(), rules_baseline);
+        drop(write);
+        assert_unstable(|| storage.sync_access_revision(), rules_baseline);
+        assert!(
+            storage
+                .list_rules()
+                .await
+                .expect("list rules")
+                .iter()
+                .any(|rule| rule.principal_id == "ou_user" && rule.role == PrincipalRole::Admin)
+        );
+        let rule_revision =
+            assert_stable_changed(|| storage.sync_access_revision(), rules_baseline);
+
+        let mut write = storage.delete_rule(key.as_str(), "ou_user");
+        drive_pending_until(
+            &storage,
+            write.as_mut(),
+            &Visible::RuleGone(&key, "ou_user"),
+        )
+        .await;
+        assert_unstable(|| storage.sync_access_revision(), rule_revision);
+        drop(write);
+        assert_unstable(|| storage.sync_access_revision(), rule_revision);
+        assert!(storage.list_rules().await.expect("list rules").is_empty());
+        let _delete_revision =
+            assert_stable_changed(|| storage.sync_access_revision(), rule_revision);
+        assert_ne!(patch_revision, mute_revision);
+        storage.checkpoint_and_close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn cancelled_uncommitted_policy_mutations_do_not_advance_or_poison() {
+        let (_tmp, storage) = open_storage().await;
+        let key = ConversationKey::parse("feishu:group:room").expect("key");
+        storage
+            .touch(&key, ChannelKind::Feishu, "fixture".into(), 100)
+            .await
+            .expect("touch");
+        let conv_baseline = storage
+            .sync_conversation_revision(&key)
+            .expect("conversation token");
+        let rules_baseline = storage.sync_access_revision().expect("access token");
+
+        let held = begin_write(storage.writer()).await.expect("hold writer");
+        let mut write = storage.set_muted(&key, MuteState::Muted);
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_unstable(|| storage.sync_conversation_revision(&key), conv_baseline);
+        drop(write);
+        rollback(held).await.expect("release writer");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            storage.sync_conversation_revision(&key),
+            Some(conv_baseline)
+        );
+        assert!(!storage.get(&key).await.expect("get").expect("record").muted);
+
+        let held = begin_write(storage.writer()).await.expect("hold writer");
+        let rule = AccessRule {
+            scope_key: key.as_str().into(),
+            principal_id: "ou_user".into(),
+            role: PrincipalRole::Admin,
+            direct_allowlisted: false,
+            allowed_tools: Vec::new(),
+            updated_unix: 100,
+        };
+        let mut write = storage.upsert_rule(&rule);
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_unstable(|| storage.sync_access_revision(), rules_baseline);
+        drop(write);
+        rollback(held).await.expect("release writer");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(storage.sync_access_revision(), Some(rules_baseline));
+        assert!(storage.list_rules().await.expect("list rules").is_empty());
+        storage.checkpoint_and_close().await.expect("close");
+    }
+}

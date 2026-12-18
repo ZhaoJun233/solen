@@ -16,10 +16,10 @@ use solen_core::policy::{
     ToolGrant, ToolMutability, evaluate_tool_access,
 };
 use solen_core::ports::{
-    BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRecord, ConversationRepo,
-    InboundMessage, LlmMessage, LlmProviderPort, LlmResponse, LlmStreamSink, LlmToolCall,
-    MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage, ToolAuthorizationContext,
-    ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
+    AccessRule, BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRecord,
+    ConversationRepo, InboundMessage, LlmMessage, LlmProviderPort, LlmResponse, LlmStreamSink,
+    LlmToolCall, MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage,
+    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
 };
 use solen_core::redaction::redact_text_shape;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -1173,12 +1173,45 @@ struct SyncTokens {
     conversation: Option<u64>,
 }
 
+#[derive(Default)]
+struct AccessExecutionPermit {
+    claimed: AtomicBool,
+}
+
+// Extra binding used only when the access repository cannot expose a zero-await revision token.
+struct UnstableAccess {
+    rules: Vec<AccessRule>,
+    permit: AccessExecutionPermit,
+}
+
 #[derive(Clone)]
 struct PolicySnapshot {
     access_revision: u64,
     conversation_revision: Option<u64>,
     conversation: ConversationPolicy,
     sync: Option<Box<SyncTokens>>,
+    unstable_access: Option<Arc<UnstableAccess>>,
+}
+
+impl PolicySnapshot {
+    fn execution_spent(&self) -> bool {
+        self.unstable_access
+            .as_deref()
+            .is_some_and(|state| state.permit.claimed.load(Ordering::Acquire))
+    }
+
+    // Consumes the single execution permit for snapshots whose access repository cannot prove
+    // freshness synchronously; every other snapshot allows unlimited authorized tool calls.
+    fn claim_execution(&self) -> bool {
+        match self.unstable_access.as_deref() {
+            Some(state) => state
+                .permit
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            None => true,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1276,12 +1309,18 @@ async fn policy_snapshot_current_parts(
             return Ok(false);
         }
     }
-    Ok(policy_sync_revisions_current(
-        ingress,
-        conversations,
-        key,
-        snapshot,
-    ))
+    // Access repositories without a zero-await token are verified by full rule content against
+    // the snapshot, after every other await has resolved.
+    if let Some(state) = snapshot.unstable_access.as_deref() {
+        let rules = ingress.access_rules_snapshot(Some(cancel)).await?;
+        if rules != state.rules {
+            return Ok(false);
+        }
+    }
+    Ok(
+        policy_sync_revisions_current(ingress, conversations, key, snapshot)
+            && !snapshot.execution_spent(),
+    )
 }
 
 /// Zero-await policy gate: double-read both repositories' sync revisions so a commit on the
@@ -1360,6 +1399,9 @@ impl PolicyGuard {
             &self.cancel,
         )
         .await
+    }
+    fn claim_execution(&self) -> bool {
+        self.snapshot.claim_execution()
     }
 }
 
@@ -1605,6 +1647,19 @@ async fn consistent_policy_snapshot(
         {
             continue;
         }
+        let unstable_access = if sync_access_after.is_none() {
+            // Only adopt the rules when the revision read after them still matches the bracket.
+            let rules = shared.ingress.access_rules_snapshot(Some(cancel)).await?;
+            if shared.ingress.access_revision(Some(cancel)).await? != access_after {
+                continue;
+            }
+            Some(Arc::new(UnstableAccess {
+                rules,
+                permit: AccessExecutionPermit::default(),
+            }))
+        } else {
+            None
+        };
         let snapshot = PolicySnapshot {
             access_revision: access_after,
             conversation_revision: after_view.revision,
@@ -1615,6 +1670,7 @@ async fn consistent_policy_snapshot(
                     conversation: sync_conversation_after,
                 })
             }),
+            unstable_access,
         };
         return Ok(Some((after_view, snapshot)));
     }
@@ -2232,7 +2288,7 @@ async fn execute_tool_round(
                 )
                 .await?;
                 // The read wave may outlive the snapshot; recheck after it drains.
-                if !exec.policy_current().await? {
+                if !exec.policy_current().await? || !exec.policy.claim_execution() {
                     if let Some(slot) = ordered_results.get_mut(index) {
                         *slot = Some(TOOL_DENIED_TEXT.to_owned());
                     }
@@ -2283,6 +2339,12 @@ async fn flush_read_wave(
     }
     if batch.len() == 1 {
         if let Some((index, call, auth)) = batch.into_iter().next() {
+            if !exec.policy.claim_execution() {
+                if let Some(slot) = ordered_results.get_mut(index) {
+                    *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                }
+                return Ok(());
+            }
             let text = invoke_single_tool(registry, exec.work, exec.auth, &call, auth, exec.cancel)
                 .await?;
             if let Some(slot) = ordered_results.get_mut(index) {
@@ -2313,7 +2375,7 @@ async fn flush_read_wave(
                 },
             };
             // Waiting for a read permit can outlive the snapshot; recheck before side effects.
-            if !guard.current().await? {
+            if !guard.current().await? || !guard.claim_execution() {
                 return Ok((index, TOOL_DENIED_TEXT.to_owned()));
             }
             let ctx = ToolCallContext {

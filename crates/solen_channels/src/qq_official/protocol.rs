@@ -2,6 +2,7 @@
 use super::{
     QqOfficialChannel, denied, failed,
     passive_seq::{InFlightSend, PassiveTriggerSlot, Reserve},
+    stopped,
 };
 use crate::{
     endpoint_policy::{CustomEndpoints, Endpoint, Purpose},
@@ -16,16 +17,20 @@ use solen_core::{
     error::SolenError,
     policy::ChatVisibility,
     ports::{
-        DeferredEnrichment, InboundAdmissionOutcome as Admission, InboundMessage, SecretValue,
-        WebhookAdmissionRequest, WebhookHttpStatus as Status, WebhookResponse,
+        BoxFuture, CancelTokenPort, DeferredEnrichment, InboundAdmissionOutcome as Admission,
+        InboundMessage, SecretValue, WebhookAdmissionRequest, WebhookHttpStatus as Status,
+        WebhookResponse,
     },
 };
 use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio_tungstenite::tungstenite::Bytes;
@@ -352,13 +357,60 @@ impl Response {
     }
 }
 pub(super) type SendGate<'a> = &'a (dyn Fn() -> Result<(), SolenError> + Send + Sync);
+// Maps the caller's borrowed cancel token onto a `'static` flag so the connection task observes
+// caller cancellation synchronously at the frame-release boundary without touching the slot.
+struct CallCancel<'a> {
+    token: &'a dyn CancelTokenPort,
+    flag: Arc<AtomicBool>,
+}
+impl<'a> CallCancel<'a> {
+    fn new(token: &'a dyn CancelTokenPort) -> Self {
+        Self {
+            token,
+            flag: Arc::new(AtomicBool::new(token.is_cancelled())),
+        }
+    }
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+    fn cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+    // Polling the borrowed cancel future with a flag-setting waker flips the shared flag as soon
+    // as the token notifies, even if the sending task is not polled again before the first write.
+    fn arm(&self) -> Option<BoxFuture<'a, ()>> {
+        let token = self.token;
+        let mut wait: BoxFuture<'a, ()> = token.cancelled();
+        let waker = Waker::from(Arc::new(CancelFlagWake(Arc::clone(&self.flag))));
+        if wait
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready()
+        {
+            self.flag.store(true, Ordering::Release);
+            None
+        } else {
+            Some(wait)
+        }
+    }
+}
+struct CancelFlagWake(Arc<AtomicBool>);
+impl std::task::Wake for CancelFlagWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 // Request payload is only released to hyper's connection task after a synchronous
-// revocation/deadline check inside `poll_frame`, which runs before headers are flushed.
+// revocation/deadline/caller-cancel check inside `poll_frame`, before headers are flushed.
 struct GatedBody {
     payload: Option<Bytes>,
     len: u64,
     slot: Arc<PassiveTriggerSlot>,
     clock: Arc<dyn TimeSource>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 impl GatedBody {
     fn new(payload: Vec<u8>, slot: Arc<PassiveTriggerSlot>, clock: Arc<dyn TimeSource>) -> Self {
@@ -367,7 +419,12 @@ impl GatedBody {
             payload: Some(Bytes::from(payload)),
             slot,
             clock,
+            cancel: None,
         }
+    }
+    fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 }
 impl http_body::Body for GatedBody {
@@ -381,10 +438,19 @@ impl http_body::Body for GatedBody {
             return Poll::Ready(None);
         };
         let now = crate::read_now_unix(self.clock.as_ref());
-        if self.slot.revoked_token().is_cancelled() || now >= self.slot.deadline() {
+        let cancelled = self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if cancelled || self.slot.revoked_token().is_cancelled() || now >= self.slot.deadline() {
+            let reason = if cancelled {
+                "call_cancelled"
+            } else {
+                "trigger_inactive"
+            };
             return Poll::Ready(Some(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "trigger_inactive",
+                reason,
             ))));
         }
         Poll::Ready(Some(Ok(http_body::Frame::data(payload))))
@@ -405,6 +471,8 @@ struct GuardedSend<'a> {
     revoked: CancellationToken,
     revoked_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
     expiry_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    call_cancel: Option<CallCancel<'a>>,
+    _cancel_wait: Option<BoxFuture<'a, ()>>,
     id: Option<u64>,
     polled: bool,
     watchdog: Option<tokio::task::JoinHandle<()>>,
@@ -415,11 +483,13 @@ impl<'a> GuardedSend<'a> {
         gate: Option<SendGate<'a>>,
         future: InFlightSend,
         clock: Arc<dyn TimeSource>,
+        cancel: Option<CallCancel<'a>>,
     ) -> Result<Self, Failure> {
         let revoked = slot.revoked_token().clone();
         let Some(id) = slot.install_send(future) else {
             return Err(Failure::Revoked);
         };
+        let cancel_wait = cancel.as_ref().and_then(CallCancel::arm);
         let expiry = CancellationToken::new();
         let watchdog = {
             let slot = Arc::clone(slot);
@@ -448,6 +518,8 @@ impl<'a> GuardedSend<'a> {
             revoked,
             revoked_wait,
             expiry_wait,
+            call_cancel: cancel,
+            _cancel_wait: cancel_wait,
             id: Some(id),
             polled: false,
             watchdog: Some(watchdog),
@@ -479,6 +551,10 @@ impl Future for GuardedSend<'_> {
         if this.expiry_wait.as_mut().poll(cx).is_ready() {
             this.clear();
             return Poll::Ready(Err(this.abort_failure(denied("trigger_inactive"))));
+        }
+        if this.call_cancel.as_ref().is_some_and(CallCancel::cancelled) {
+            this.clear();
+            return Poll::Ready(Err(this.abort_failure(stopped())));
         }
         if let Some(gate) = this.gate
             && let Err(error) = gate()
@@ -526,13 +602,14 @@ impl Drop for GuardedSend<'_> {
     }
 }
 impl QqOfficialChannel {
-    async fn request(
+    async fn request<'a>(
         &self,
         url: &Url,
         body: &Value,
         token: Option<&SecretValue>,
-        gate: Option<SendGate<'_>>,
-        slot: Option<&Arc<PassiveTriggerSlot>>,
+        gate: Option<SendGate<'a>>,
+        slot: Option<&'a Arc<PassiveTriggerSlot>>,
+        cancel: Option<&'a dyn CancelTokenPort>,
     ) -> Result<Response, Failure> {
         if slot.is_some_and(|slot| slot.revoked_token().is_cancelled()) {
             return Err(Failure::Revoked);
@@ -558,16 +635,17 @@ impl QqOfficialChannel {
         if let Some(check) = gate {
             check().map_err(Failure::Denied)?;
         }
+        let call_cancel = cancel.map(CallCancel::new);
         let mut req = if let Some(slot) = slot {
             let payload = serde_json::to_vec(body).map_err(|_error| Failure::Denied(failed()))?;
+            let mut gated = GatedBody::new(payload, Arc::clone(slot), Arc::clone(&self.deps.clock));
+            if let Some(call) = &call_cancel {
+                gated = gated.with_cancel(call.flag());
+            }
             client
                 .post(url.as_str())
                 .header(http::header::CONTENT_TYPE, "application/json")
-                .body(reqwest::Body::wrap(GatedBody::new(
-                    payload,
-                    Arc::clone(slot),
-                    Arc::clone(&self.deps.clock),
-                )))
+                .body(reqwest::Body::wrap(gated))
         } else {
             client.post(url.as_str()).json(body)
         };
@@ -581,6 +659,7 @@ impl QqOfficialChannel {
                     gate,
                     Box::pin(req.send()),
                     Arc::clone(&self.deps.clock),
+                    call_cancel,
                 )?;
                 send.await?
             }
@@ -613,19 +692,20 @@ impl QqOfficialChannel {
         body: &Value,
         token: Option<&SecretValue>,
     ) -> Result<Response, Failure> {
-        self.http_guarded(url, body, token, None, None).await
+        self.http_guarded(url, body, token, None, None, None).await
     }
-    pub(super) async fn http_guarded(
+    pub(super) async fn http_guarded<'a>(
         &self,
         url: &Url,
         body: &Value,
         token: Option<&SecretValue>,
-        gate: Option<SendGate<'_>>,
-        slot: Option<&Arc<PassiveTriggerSlot>>,
+        gate: Option<SendGate<'a>>,
+        slot: Option<&'a Arc<PassiveTriggerSlot>>,
+        cancel: Option<&'a dyn CancelTokenPort>,
     ) -> Result<Response, Failure> {
         tokio::time::timeout(
             Duration::from_millis(self.config.http_timeout_ms),
-            self.request(url, body, token, gate, slot),
+            self.request(url, body, token, gate, slot, cancel),
         )
         .await
         .map_err(|_error| Failure::Unknown)?
@@ -641,5 +721,63 @@ impl QqOfficialChannel {
                     .issued()
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod caller_cancel_frame {
+    use super::super::passive_seq::Reserve;
+    use super::*;
+    use http_body::Body;
+    use std::sync::atomic::AtomicI64;
+
+    struct Clock(AtomicI64);
+    impl TimeSource for Clock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
+        }
+    }
+    fn gated() -> (GatedBody, Arc<PassiveTriggerSlot>, Arc<AtomicBool>) {
+        let ch = super::super::tests::test_channel();
+        let key = ch.key("official:group:g", "fixture");
+        let Reserve::Ready(hook) = ch.tracker.reserve(key.clone(), 100, 160, 5, 100) else {
+            panic!("reservation refused");
+        };
+        hook.on_admitted();
+        let slot = ch.tracker.slot(&key).unwrap();
+        let clock: Arc<dyn TimeSource> = Arc::new(Clock(AtomicI64::new(159)));
+        let flag = Arc::new(AtomicBool::new(false));
+        let body = GatedBody::new(vec![1, 2, 3], slot.clone(), clock).with_cancel(flag.clone());
+        (body, slot, flag)
+    }
+    #[test]
+    fn active_frame_emits_payload() {
+        let (body, slot, _flag) = gated();
+        let mut body = Box::pin(body);
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(frame)) = body.as_mut().poll_frame(&mut cx) else {
+            panic!("frame not ready");
+        };
+        assert_eq!(frame.unwrap().into_data().unwrap().as_ref(), &[1, 2, 3]);
+        assert!(slot.check(159, None).is_ok());
+    }
+    #[test]
+    fn caller_cancel_aborts_frame_without_revoking_slot() {
+        let (body, slot, flag) = gated();
+        flag.store(true, Ordering::Release);
+        let mut body = Box::pin(body);
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(frame)) = body.as_mut().poll_frame(&mut cx) else {
+            panic!("frame not ready");
+        };
+        assert_eq!(frame.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(slot.check(159, None).is_ok());
+        assert!(!slot.revoked_token().is_cancelled());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(body.is_end_stream());
+        assert!(matches!(
+            body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }

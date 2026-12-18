@@ -284,6 +284,21 @@ impl IngressGuard {
     pub(crate) fn sync_access_revision(&self) -> Option<u64> {
         self.access_repo.sync_access_revision()
     }
+
+    pub(crate) async fn access_rules_snapshot(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<AccessRule>, SolenError> {
+        let rules = self.access_repo.list_rules();
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => Err(SolenError::Cancelled { component: "engine" }),
+                result = rules => result,
+            },
+            None => rules.await,
+        }
+    }
     pub(crate) fn memory_dedup_contains(
         &self,
         channel: ChannelKind,
