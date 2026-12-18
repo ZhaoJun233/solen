@@ -328,8 +328,22 @@ impl PolicyCommitEffects {
 
 impl TransactionEffects for PolicyCommitEffects {
     async fn finish(mut self, outcome: TransactionOutcome) {
+        // Test-only: pause a durable policy commit before its in-memory revision settles.
+        #[cfg(test)]
+        let gate = match &outcome {
+            TransactionOutcome::Committed => self.pending.storage.commit_gate.clone(),
+            TransactionOutcome::RolledBack | TransactionOutcome::CommitOutcomeUnknown => None,
+        };
+        #[cfg(test)]
+        if let Some(gate) = gate.as_ref() {
+            gate.hold().await;
+        }
         let change = self.change;
         self.pending.settle(outcome, change);
+        #[cfg(test)]
+        if let Some(gate) = gate.as_ref() {
+            gate.complete();
+        }
     }
 }
 

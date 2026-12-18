@@ -1801,6 +1801,8 @@ mod r9_storage_regressions {
     use tempfile::TempDir;
     use tokio::sync::Notify;
 
+    use crate::store::test_support::CommitGate;
+
     use super::{MasterKeySource, SolenStorage, StorageOpenOptions};
 
     struct PollWake(Notify);
@@ -1878,42 +1880,49 @@ mod r9_storage_regressions {
         }
     }
 
-    // Polls the mutation until its committed row is visible while the future itself has not yet
-    // been driven to completion, so dropping it simulates losing the commit effects tail.
+    fn arm_commit_gate(storage: &mut SolenStorage) -> Arc<CommitGate> {
+        let gate = CommitGate::new();
+        storage.set_commit_gate(Some(Arc::clone(&gate)));
+        gate
+    }
+
+    // Polls the mutation until its durable commit is paused at the test-only commit gate before
+    // the in-memory policy revision settles, so dropping it deterministically loses the tail.
     async fn drive_pending_until<F: Future + ?Sized>(
         storage: &SolenStorage,
         mut future: Pin<&mut F>,
         check: &Visible<'_>,
+        gate: &CommitGate,
     ) {
+        let notify = Arc::new(PollWake(Notify::new()));
+        loop {
+            {
+                let waker = Waker::from(Arc::clone(&notify));
+                assert!(
+                    future
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending(),
+                    "mutation completed before the commit gate entered"
+                );
+            }
+            if gate.entered() {
+                break;
+            }
+            tokio::select! {
+                () = notify.0.notified() => {}
+                () = gate.wait_entered() => {}
+            }
+        }
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_secs(5))
             .expect("bounded deadline");
-        loop {
-            let notify = Arc::new(PollWake(Notify::new()));
-            let waker = Waker::from(Arc::clone(&notify));
+        while !is_visible(storage, check).await {
             assert!(
-                future
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending(),
-                "mutation completed before visibility check"
+                tokio::time::Instant::now() < deadline,
+                "mutation did not become visible"
             );
-            let wait_visible = async {
-                loop {
-                    if is_visible(storage, check).await {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            };
-            tokio::select! {
-                () = notify.0.notified() => {}
-                () = wait_visible => break,
-                () = tokio::time::sleep_until(deadline) => panic!("mutation did not become visible"),
-            }
-            if is_visible(storage, check).await {
-                break;
-            }
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1996,7 +2005,7 @@ mod r9_storage_regressions {
 
     #[tokio::test]
     async fn dropped_policy_mutations_stay_unstable_until_readback() {
-        let (_tmp, storage) = open_storage().await;
+        let (_tmp, mut storage) = open_storage().await;
         let key = ConversationKey::parse("feishu:group:room").expect("key");
         storage
             .touch(&key, ChannelKind::Feishu, "fixture".into(), 100)
@@ -2007,10 +2016,12 @@ mod r9_storage_regressions {
             .expect("conversation token");
         let rules_baseline = storage.sync_access_revision().expect("access token");
 
+        let gate = arm_commit_gate(&mut storage);
         let mut write = storage.set_muted(&key, MuteState::Muted);
-        drive_pending_until(&storage, write.as_mut(), &Visible::Muted(&key)).await;
+        drive_pending_until(&storage, write.as_mut(), &Visible::Muted(&key), &gate).await;
         assert_unstable(|| storage.sync_conversation_revision(&key), conv_baseline);
         drop(write);
+        storage.set_commit_gate(None);
         assert_unstable(|| storage.sync_conversation_revision(&key), conv_baseline);
         assert!(storage.get(&key).await.expect("get").expect("record").muted);
         let mute_revision =
@@ -2020,15 +2031,18 @@ mod r9_storage_regressions {
             persona_id: FieldPatch::Set("persona-fixture".into()),
             ..ConversationPatch::default()
         };
+        let gate = arm_commit_gate(&mut storage);
         let mut write = storage.patch_conversation(&key, &patch);
         drive_pending_until(
             &storage,
             write.as_mut(),
             &Visible::Patched(&key, "persona-fixture"),
+            &gate,
         )
         .await;
         assert_unstable(|| storage.sync_conversation_revision(&key), mute_revision);
         drop(write);
+        storage.set_commit_gate(None);
         assert_unstable(|| storage.sync_conversation_revision(&key), mute_revision);
         assert_eq!(
             storage
@@ -2051,15 +2065,18 @@ mod r9_storage_regressions {
             allowed_tools: vec!["lookup".into()],
             updated_unix: 100,
         };
+        let gate = arm_commit_gate(&mut storage);
         let mut write = storage.upsert_rule(&rule);
         drive_pending_until(
             &storage,
             write.as_mut(),
             &Visible::Rule(&key, "ou_user", PrincipalRole::Admin),
+            &gate,
         )
         .await;
         assert_unstable(|| storage.sync_access_revision(), rules_baseline);
         drop(write);
+        storage.set_commit_gate(None);
         assert_unstable(|| storage.sync_access_revision(), rules_baseline);
         assert!(
             storage
@@ -2072,15 +2089,18 @@ mod r9_storage_regressions {
         let rule_revision =
             assert_stable_changed(|| storage.sync_access_revision(), rules_baseline);
 
+        let gate = arm_commit_gate(&mut storage);
         let mut write = storage.delete_rule(key.as_str(), "ou_user");
         drive_pending_until(
             &storage,
             write.as_mut(),
             &Visible::RuleGone(&key, "ou_user"),
+            &gate,
         )
         .await;
         assert_unstable(|| storage.sync_access_revision(), rule_revision);
         drop(write);
+        storage.set_commit_gate(None);
         assert_unstable(|| storage.sync_access_revision(), rule_revision);
         assert!(storage.list_rules().await.expect("list rules").is_empty());
         let _delete_revision =
