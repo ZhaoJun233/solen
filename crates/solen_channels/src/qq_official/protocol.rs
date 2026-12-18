@@ -30,7 +30,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio_tungstenite::tungstenite::Bytes;
@@ -357,8 +357,9 @@ impl Response {
     }
 }
 pub(super) type SendGate<'a> = &'a (dyn Fn() -> Result<(), SolenError> + Send + Sync);
-// Maps the caller's borrowed cancel token onto a `'static` flag so the connection task observes
-// caller cancellation synchronously at the frame-release boundary without touching the slot.
+// Maps the caller's borrowed cancel token onto a `'static` flag the connection task can query.
+// Only `is_cancelled()` or a resolved cancel future may set it; a waker notification means
+// "poll again", so it must never mark an uncancelled send as cancelled.
 struct CallCancel<'a> {
     token: &'a dyn CancelTokenPort,
     flag: Arc<AtomicBool>,
@@ -373,34 +374,19 @@ impl<'a> CallCancel<'a> {
     fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.flag)
     }
-    fn cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+    fn wait(&self) -> BoxFuture<'a, ()> {
+        let token: &'a dyn CancelTokenPort = self.token;
+        token.cancelled()
     }
-    // Polling the borrowed cancel future with a flag-setting waker flips the shared flag as soon
-    // as the token notifies, even if the sending task is not polled again before the first write.
-    fn arm(&self) -> Option<BoxFuture<'a, ()>> {
-        let token = self.token;
-        let mut wait: BoxFuture<'a, ()> = token.cancelled();
-        let waker = Waker::from(Arc::new(CancelFlagWake(Arc::clone(&self.flag))));
-        if wait
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_ready()
-        {
-            self.flag.store(true, Ordering::Release);
-            None
-        } else {
-            Some(wait)
+    fn sync_check(&self) -> bool {
+        if self.flag.load(Ordering::Acquire) {
+            return true;
         }
-    }
-}
-struct CancelFlagWake(Arc<AtomicBool>);
-impl std::task::Wake for CancelFlagWake {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+        if self.token.is_cancelled() {
+            self.flag.store(true, Ordering::Release);
+            return true;
+        }
+        false
     }
 }
 // Request payload is only released to hyper's connection task after a synchronous
@@ -437,13 +423,16 @@ impl http_body::Body for GatedBody {
         let Some(payload) = self.payload.take() else {
             return Poll::Ready(None);
         };
-        let now = crate::read_now_unix(self.clock.as_ref());
-        let cancelled = self
+        let caller_cancelled = self
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire));
-        if cancelled || self.slot.revoked_token().is_cancelled() || now >= self.slot.deadline() {
-            let reason = if cancelled {
+        let now = crate::read_now_unix(self.clock.as_ref());
+        if caller_cancelled
+            || self.slot.revoked_token().is_cancelled()
+            || now >= self.slot.deadline()
+        {
+            let reason = if caller_cancelled {
                 "call_cancelled"
             } else {
                 "trigger_inactive"
@@ -472,8 +461,10 @@ struct GuardedSend<'a> {
     revoked_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
     expiry_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
     call_cancel: Option<CallCancel<'a>>,
-    _cancel_wait: Option<BoxFuture<'a, ()>>,
+    cancel_wait: Option<BoxFuture<'a, ()>>,
     id: Option<u64>,
+    inner_started: bool,
+    defer_dispatch: bool,
     polled: bool,
     watchdog: Option<tokio::task::JoinHandle<()>>,
 }
@@ -489,7 +480,7 @@ impl<'a> GuardedSend<'a> {
         let Some(id) = slot.install_send(future) else {
             return Err(Failure::Revoked);
         };
-        let cancel_wait = cancel.as_ref().and_then(CallCancel::arm);
+        let cancel_wait = cancel.as_ref().map(CallCancel::wait);
         let expiry = CancellationToken::new();
         let watchdog = {
             let slot = Arc::clone(slot);
@@ -519,8 +510,10 @@ impl<'a> GuardedSend<'a> {
             revoked_wait,
             expiry_wait,
             call_cancel: cancel,
-            _cancel_wait: cancel_wait,
+            cancel_wait,
             id: Some(id),
+            inner_started: false,
+            defer_dispatch: false,
             polled: false,
             watchdog: Some(watchdog),
         })
@@ -552,7 +545,18 @@ impl Future for GuardedSend<'_> {
             this.clear();
             return Poll::Ready(Err(this.abort_failure(denied("trigger_inactive"))));
         }
-        if this.call_cancel.as_ref().is_some_and(CallCancel::cancelled) {
+        let mut cancel_ready = false;
+        if let Some(cancel) = this.call_cancel.as_ref() {
+            if cancel.sync_check() {
+                cancel_ready = true;
+            } else if let Some(wait) = this.cancel_wait.as_mut()
+                && wait.as_mut().poll(cx).is_ready()
+            {
+                cancel.flag.store(true, Ordering::Release);
+                cancel_ready = true;
+            }
+        }
+        if cancel_ready {
             this.clear();
             return Poll::Ready(Err(this.abort_failure(stopped())));
         }
@@ -565,6 +569,19 @@ impl Future for GuardedSend<'_> {
         let Some(id) = this.id else {
             return Poll::Ready(Err(Failure::Revoked));
         };
+        // Hand connection setup its own poll first; the next poll re-checks caller cancellation
+        // synchronously before the request can be dispatched to the connection task.
+        if this.call_cancel.is_some() {
+            if !this.inner_started {
+                this.inner_started = true;
+                this.defer_dispatch = true;
+            } else if this.defer_dispatch {
+                this.defer_dispatch = false;
+                this.polled = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
         match this.slot.poll_send(id, cx) {
             Poll::Pending => {
                 this.polled = true;
@@ -595,6 +612,9 @@ impl Future for GuardedSend<'_> {
 }
 impl Drop for GuardedSend<'_> {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.call_cancel {
+            cancel.sync_check();
+        }
         self.clear();
         if let Some(watchdog) = self.watchdog.take() {
             watchdog.abort();
@@ -729,7 +749,10 @@ mod caller_cancel_frame {
     use super::super::passive_seq::Reserve;
     use super::*;
     use http_body::Body;
-    use std::sync::atomic::AtomicI64;
+    use std::{
+        sync::atomic::{AtomicI64, Ordering},
+        task::Waker,
+    };
 
     struct Clock(AtomicI64);
     impl TimeSource for Clock {

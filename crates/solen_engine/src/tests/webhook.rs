@@ -963,6 +963,9 @@ mod r5_policy_consistency {
         fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
             self.repos.list_rules()
         }
+        fn sync_access_revision(&self) -> Option<u64> {
+            self.repos.sync_access_revision()
+        }
     }
     fn pausing_engine(
         repos: &Arc<InMemoryRepos>,
@@ -1942,6 +1945,9 @@ mod r7_policy_and_cancel_guards {
         go: Notify,
     }
     impl ConversationRepo for GatedConversation {
+        fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+            self.inner.sync_conversation_revision(key)
+        }
         fn get<'a>(
             &'a self,
             key: &'a ConversationKey,
@@ -2689,7 +2695,7 @@ mod r8_sync_policy_gate {
     }
 }
 
-mod r9_unstable_access_policy_gate {
+mod r10_sync_token_tool_gate {
     use super::*;
     use solen_core::policy::ToolMutability;
     use solen_core::ports::{
@@ -2698,18 +2704,30 @@ mod r9_unstable_access_policy_gate {
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::sync::Barrier;
     use tokio::time::timeout;
 
-    struct ToggleAccess {
-        repos: Arc<InMemoryRepos>,
-        stable: bool,
-        armed: AtomicBool,
-        reads: AtomicUsize,
-        hit: Notify,
-        go: Notify,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SyncTokenMode {
+        Present,
+        Missing,
     }
 
-    impl AccessRuleRepo for ToggleAccess {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AsyncSource {
+        Live,
+        Frozen,
+    }
+
+    struct TestAccess {
+        repos: Arc<InMemoryRepos>,
+        sync: SyncTokenMode,
+        async_source: AsyncSource,
+        frozen_rules: Vec<AccessRule>,
+        frozen_revision: u64,
+    }
+
+    impl AccessRuleRepo for TestAccess {
         fn resolve_access<'a>(
             &'a self,
             key: &'a ConversationKey,
@@ -2724,57 +2742,57 @@ mod r9_unstable_access_policy_gate {
             self.repos.upsert_rule(rule)
         }
         fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            if self.async_source == AsyncSource::Frozen {
+                let rules = self.frozen_rules.clone();
+                return Box::pin(async move { Ok(rules) });
+            }
             self.repos.list_rules()
         }
         fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
-            Box::pin(async move {
-                let stale = self.repos.access_revision().await;
-                if self.armed.load(SeqCst) && self.reads.fetch_add(1, SeqCst) == 2 {
-                    self.armed.store(false, SeqCst);
-                    self.hit.notify_one();
-                    self.go.notified().await;
-                }
-                stale
-            })
+            if self.async_source == AsyncSource::Frozen {
+                let revision = self.frozen_revision;
+                return Box::pin(async move { Ok(revision) });
+            }
+            self.repos.access_revision()
         }
         fn sync_access_revision(&self) -> Option<u64> {
-            if self.stable {
-                self.repos.sync_access_revision()
-            } else {
-                None
+            match self.sync {
+                SyncTokenMode::Present => self.repos.sync_access_revision(),
+                SyncTokenMode::Missing => None,
             }
         }
     }
 
-    struct ToggleConversations {
+    struct TestConversations {
         repos: Arc<InMemoryRepos>,
-        stable: bool,
+        sync: SyncTokenMode,
+        async_source: AsyncSource,
+        frozen_record: Option<ConversationRecord>,
         armed: AtomicBool,
-        views: AtomicUsize,
-        hit: Notify,
-        go: Notify,
     }
 
-    impl ConversationRepo for ToggleConversations {
+    impl TestConversations {
+        fn freeze_active(&self) -> bool {
+            self.async_source == AsyncSource::Frozen && self.armed.load(SeqCst)
+        }
+    }
+
+    impl ConversationRepo for TestConversations {
         fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
-            if self.stable {
-                self.repos.sync_conversation_revision(key)
-            } else {
-                None
+            match self.sync {
+                SyncTokenMode::Present => self.repos.sync_conversation_revision(key),
+                SyncTokenMode::Missing => None,
             }
         }
         fn get<'a>(
             &'a self,
             key: &'a ConversationKey,
         ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
-            Box::pin(async move {
-                if self.armed.load(SeqCst) && self.views.fetch_add(1, SeqCst) == 2 {
-                    self.armed.store(false, SeqCst);
-                    self.hit.notify_one();
-                    self.go.notified().await;
-                }
-                self.repos.get(key).await
-            })
+            if self.freeze_active() {
+                let record = self.frozen_record.clone();
+                return Box::pin(async move { Ok(record) });
+            }
+            self.repos.get(key)
         }
         fn upsert<'a>(
             &'a self,
@@ -2830,18 +2848,28 @@ mod r9_unstable_access_policy_gate {
             &self,
             key: &ConversationKey,
         ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+            if self.freeze_active() {
+                return Box::pin(async move { Ok(Some(0)) });
+            }
             self.repos.conversation_revision(key)
         }
     }
 
-    struct PausingTools {
-        reads: AtomicUsize,
+    struct GateTools {
         calls: Mutex<Vec<String>>,
-        hit: Notify,
-        go: Notify,
+        barrier: Option<Arc<Barrier>>,
+        pause_first: AtomicBool,
+        first_hit: Notify,
+        first_go: Notify,
     }
 
-    impl ToolRegistryPort for PausingTools {
+    impl GateTools {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    impl ToolRegistryPort for GateTools {
         fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
             vec![
                 ToolSpec {
@@ -2865,7 +2893,7 @@ mod r9_unstable_access_policy_gate {
             key: &ConversationKey,
             role: PrincipalRole,
         ) -> (u64, Vec<ToolSpec>) {
-            (29, self.list_for_scope(key, role))
+            (31, self.list_for_scope(key, role))
         }
         fn invoke<'a>(
             &'a self,
@@ -2875,9 +2903,12 @@ mod r9_unstable_access_policy_gate {
         ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
             Box::pin(async move {
                 self.calls.lock().expect("calls").push(tool_name.to_owned());
-                if tool_name == "read_secret" && self.reads.fetch_add(1, SeqCst) == 0 {
-                    self.hit.notify_one();
-                    self.go.notified().await;
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait().await;
+                }
+                if self.pause_first.swap(false, SeqCst) {
+                    self.first_hit.notify_one();
+                    self.first_go.notified().await;
                 }
                 Ok(ToolOutput {
                     content: format!("ran:{tool_name}"),
@@ -2888,14 +2919,17 @@ mod r9_unstable_access_policy_gate {
         }
     }
 
-    struct TwoToolLlm {
+    struct ScriptedLlm {
         calls: AtomicUsize,
-        write: bool,
+        plan: Vec<Vec<&'static str>>,
+        change: Option<&'static str>,
+        repos: Arc<InMemoryRepos>,
+        conversations: Arc<TestConversations>,
     }
 
-    impl LlmProviderPort for TwoToolLlm {
+    impl LlmProviderPort for ScriptedLlm {
         fn provider_id(&self) -> &'static str {
-            "r9-two-tool"
+            "r10-scripted"
         }
         fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
             VisionCapability::Supported
@@ -2914,26 +2948,43 @@ mod r9_unstable_access_policy_gate {
         ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
             Box::pin(async move {
                 let turn = self.calls.fetch_add(1, SeqCst);
-                let names: &[&str] = if self.write {
-                    &["read_secret", "mutate_secret"]
+                if turn == 0 {
+                    match self.change {
+                        Some("deny") => replace_rules(
+                            &self.repos,
+                            vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+                        ),
+                        Some("mute") => self
+                            .repos
+                            .set_muted(
+                                &ConversationKey::parse(BATCH_SCOPE).expect("key"),
+                                MuteState::Muted,
+                            )
+                            .await
+                            .expect("mute"),
+                        Some(_) | None => {}
+                    }
                 } else {
-                    &["read_secret", "read_secret"]
-                };
-                let tool_calls = if turn == 0 {
-                    names
-                        .iter()
-                        .enumerate()
-                        .map(|(index, name)| LlmToolCall {
-                            call_id: format!("c{index}"),
-                            tool_name: (*name).to_owned(),
-                            arguments: serde_json::json!({}),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                    // Disarm the stale conversation view before finalization checks mute state.
+                    self.conversations.armed.store(false, SeqCst);
+                }
+                let tool_calls = self
+                    .plan
+                    .get(turn)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(index, name)| LlmToolCall {
+                                call_id: format!("c{index}"),
+                                tool_name: (*name).to_owned(),
+                                arguments: serde_json::json!({}),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Ok(LlmResponse {
-                    provider_id: "r9-two-tool".to_owned(),
+                    provider_id: "r10-scripted".to_owned(),
                     model: request.model_alias.clone(),
                     text: "answer".to_owned(),
                     tool_calls,
@@ -2943,25 +2994,42 @@ mod r9_unstable_access_policy_gate {
         }
     }
 
+    struct Setup {
+        access_sync: SyncTokenMode,
+        conversation_sync: SyncTokenMode,
+        access_async: AsyncSource,
+        conversation_async: AsyncSource,
+        plan: Vec<Vec<&'static str>>,
+        change: Option<&'static str>,
+        read_concurrency: usize,
+        barrier: Option<Arc<Barrier>>,
+        pause_first: bool,
+    }
+
+    impl Setup {
+        fn new(plan: Vec<Vec<&'static str>>) -> Self {
+            Self {
+                access_sync: SyncTokenMode::Present,
+                conversation_sync: SyncTokenMode::Present,
+                access_async: AsyncSource::Live,
+                conversation_async: AsyncSource::Live,
+                plan,
+                change: None,
+                read_concurrency: 1,
+                barrier: None,
+                pause_first: false,
+            }
+        }
+    }
+
     struct Harness {
         repos: Arc<InMemoryRepos>,
-        access: Arc<ToggleAccess>,
-        conversations: Arc<ToggleConversations>,
-        registry: Arc<PausingTools>,
-        llm: Arc<TwoToolLlm>,
+        tools: Arc<GateTools>,
+        llm: Arc<ScriptedLlm>,
         engine: EngineRuntime,
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum ToolMode {
-        Read,
-        Write,
-    }
-
-    async fn harness(mode: &'static str, tool: ToolMode) -> Harness {
-        let access_stable = matches!(mode, "both" | "conv_fallback");
-        let conversation_stable = matches!(mode, "both" | "access_fallback");
-        let write = matches!(tool, ToolMode::Write);
+    async fn harness(setup: Setup) -> Harness {
         let repos = Arc::new(InMemoryRepos::default());
         let key = ConversationKey::parse(BATCH_SCOPE).expect("key");
         repos
@@ -2976,31 +3044,36 @@ mod r9_unstable_access_policy_gate {
                 vec!["read_secret", "mutate_secret"],
             )],
         );
-        let access = Arc::new(ToggleAccess {
+        let frozen_rules = repos.list_rules().await.expect("rules");
+        let frozen_revision = repos.access_revision().await.expect("revision");
+        let frozen_record = repos.get(&key).await.expect("get");
+        let access: Arc<dyn AccessRuleRepo> = Arc::new(TestAccess {
             repos: repos.clone(),
-            stable: access_stable,
-            armed: AtomicBool::new(false),
-            reads: AtomicUsize::default(),
-            hit: Notify::new(),
-            go: Notify::new(),
+            sync: setup.access_sync,
+            async_source: setup.access_async,
+            frozen_rules,
+            frozen_revision,
         });
-        let conversations = Arc::new(ToggleConversations {
+        let conversations = Arc::new(TestConversations {
             repos: repos.clone(),
-            stable: conversation_stable,
-            armed: AtomicBool::new(false),
-            views: AtomicUsize::default(),
-            hit: Notify::new(),
-            go: Notify::new(),
+            sync: setup.conversation_sync,
+            async_source: setup.conversation_async,
+            frozen_record,
+            armed: AtomicBool::new(true),
         });
-        let registry = Arc::new(PausingTools {
-            reads: AtomicUsize::default(),
+        let tools = Arc::new(GateTools {
             calls: Mutex::new(Vec::new()),
-            hit: Notify::new(),
-            go: Notify::new(),
+            barrier: setup.barrier,
+            pause_first: AtomicBool::new(setup.pause_first),
+            first_hit: Notify::new(),
+            first_go: Notify::new(),
         });
-        let llm = Arc::new(TwoToolLlm {
+        let llm = Arc::new(ScriptedLlm {
             calls: AtomicUsize::default(),
-            write,
+            plan: setup.plan,
+            change: setup.change,
+            repos: repos.clone(),
+            conversations: conversations.clone(),
         });
         let guard = Arc::new(IngressGuard::new(
             IngressGuardConfig {
@@ -3008,52 +3081,43 @@ mod r9_unstable_access_policy_gate {
                 rate_limit_burst: 64,
                 ..IngressGuardConfig::default()
             },
-            access.clone(),
+            access,
             repos.clone(),
         ));
         let settings = EngineSettings {
             group_debounce_ms: 0,
             max_inflight_turns: 1,
-            max_read_tool_concurrency: 1,
+            max_read_tool_concurrency: setup.read_concurrency,
             ..EngineSettings::default()
         };
         let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
-        let conversations_port: Arc<dyn ConversationRepo> = conversations.clone();
         let llm_port: Arc<dyn LlmProviderPort> = llm.clone();
-        let tools: Arc<dyn ToolRegistryPort> = registry.clone();
+        let tool_port: Arc<dyn ToolRegistryPort> = tools.clone();
         let engine = EngineRuntime::with_ports(
             settings,
             pacing,
             guard,
             Arc::new(EnginePorts {
-                conversations: conversations_port,
+                conversations,
                 memory: repos.clone(),
                 llm: llm_port,
                 channels: BTreeMap::from([(
                     ChannelKind::Local,
                     repos.clone() as Arc<dyn ChannelOutboundPort>,
                 )]),
-                tools: Some(tools),
+                tools: Some(tool_port),
                 time_source: Arc::new(VirtualClock::new(100)),
             }),
         );
         Harness {
             repos,
-            access,
-            conversations,
-            registry,
+            tools,
             llm,
             engine,
         }
     }
 
-    // mode: "both" (both sync tokens), "access_fallback" (conversation token only),
-    // "conv_fallback" (access token only), "none" (neither token).
-    async fn run_case(mode: &'static str, tool: ToolMode, change: &str) {
-        let access_stable = matches!(mode, "both" | "conv_fallback");
-        let conversation_stable = matches!(mode, "both" | "access_fallback");
-        let write = matches!(tool, ToolMode::Write);
-        let h = harness(mode, tool).await;
+    async fn admit(h: &Harness) {
         assert_eq!(
             h.engine
                 .admit_webhook(batch_request(
@@ -3067,24 +3131,43 @@ mod r9_unstable_access_policy_gate {
                 .expect("admit"),
             Outcome::Accepted
         );
-        timeout(Duration::from_secs(2), h.registry.hit.notified())
-            .await
-            .expect("first read started");
-        if conversation_stable {
-            h.access.armed.store(true, SeqCst);
-        } else {
-            h.conversations.armed.store(true, SeqCst);
-        }
-        h.registry.go.notify_one();
-        if conversation_stable {
-            timeout(Duration::from_secs(2), h.access.hit.notified())
-                .await
-                .expect("last access revision read");
-        } else {
-            timeout(Duration::from_secs(2), h.conversations.hit.notified())
-                .await
-                .expect("final conversation read");
-        }
+    }
+
+    async fn wait_model_and_shutdown(h: &Harness) {
+        let expected = h.llm.plan.len().saturating_add(1);
+        timeout(Duration::from_secs(2), async {
+            while h.llm.calls.load(SeqCst) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("model rounds finished");
+        timeout(
+            Duration::from_secs(2),
+            h.engine.shutdown(Duration::from_secs(2)),
+        )
+        .await
+        .expect("shutdown");
+        assert_eq!(h.engine.active_actor_count(), 0);
+    }
+
+    async fn run_turn(h: &Harness) {
+        admit(h).await;
+        wait_model_and_shutdown(h).await;
+    }
+
+    fn outbound_count(h: &Harness) -> usize {
+        h.repos.sent_outbound.lock().expect("outbound").len()
+    }
+
+    fn flatten(plan: &[Vec<&'static str>]) -> Vec<String> {
+        plan.iter()
+            .flatten()
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+
+    async fn apply_change(h: &Harness, change: &str) {
         match change {
             "deny" => replace_rules(
                 &h.repos,
@@ -3100,85 +3183,232 @@ mod r9_unstable_access_policy_gate {
                 .expect("mute"),
             _ => {}
         }
-        if conversation_stable {
-            h.access.go.notify_one();
-        } else {
-            h.conversations.go.notify_one();
+    }
+
+    #[tokio::test]
+    async fn missing_sync_tokens_fail_closed_on_first_tool() {
+        let plans = [
+            vec![vec!["read_secret"]],
+            vec![vec!["mutate_secret"]],
+            vec![vec!["read_secret", "read_secret"]],
+            vec![vec!["read_secret", "mutate_secret"]],
+        ];
+        let modes = [
+            (SyncTokenMode::Missing, SyncTokenMode::Present),
+            (SyncTokenMode::Present, SyncTokenMode::Missing),
+            (SyncTokenMode::Missing, SyncTokenMode::Missing),
+        ];
+        for (access_sync, conversation_sync) in modes {
+            for plan in &plans {
+                let h = harness(Setup {
+                    access_sync,
+                    conversation_sync,
+                    ..Setup::new(plan.clone())
+                })
+                .await;
+                run_turn(&h).await;
+                assert!(
+                    h.tools.calls().is_empty(),
+                    "missing sync token must deny every tool from the first call: access={access_sync:?} conversation={conversation_sync:?} plan={plan:?}"
+                );
+                assert_eq!(outbound_count(&h), 1);
+            }
         }
-        timeout(Duration::from_secs(2), async {
-            while h.llm.calls.load(SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("model rounds finished");
-        timeout(
-            Duration::from_secs(2),
-            h.engine.shutdown(Duration::from_secs(2)),
-        )
-        .await
-        .expect("shutdown");
-        assert_eq!(h.engine.active_actor_count(), 0);
-        let calls = h.registry.calls.lock().expect("calls").clone();
-        let expected: &[&str] = if change == "control" && access_stable {
-            if write {
-                &["read_secret", "mutate_secret"]
-            } else {
-                &["read_secret", "read_secret"]
-            }
-        } else {
-            &["read_secret"]
-        };
-        let expected: Vec<String> = expected.iter().map(|name| (*name).to_owned()).collect();
-        assert_eq!(calls, expected, "mode={mode} tool={tool:?} change={change}");
-        if change == "mute" {
+    }
+
+    #[tokio::test]
+    async fn missing_sync_access_denies_despite_stale_async_rule_reads() {
+        for plan in [vec![vec!["read_secret"]], vec![vec!["mutate_secret"]]] {
+            let h = harness(Setup {
+                access_sync: SyncTokenMode::Missing,
+                access_async: AsyncSource::Frozen,
+                change: Some("deny"),
+                ..Setup::new(plan)
+            })
+            .await;
+            run_turn(&h).await;
             assert!(
-                h.repos.sent_outbound.lock().expect("outbound").is_empty(),
-                "muted turn must not deliver outbound"
+                h.tools.calls().is_empty(),
+                "stale async rule reads must not authorize a tool without a sync access token"
             );
         }
     }
 
     #[tokio::test]
-    async fn unstable_access_blocks_second_tool_after_downgrade() {
-        for mode in ["access_fallback", "none"] {
-            for tool in [ToolMode::Read, ToolMode::Write] {
-                run_case(mode, tool, "deny").await;
+    async fn missing_sync_conversation_denies_despite_stale_async_view() {
+        for plan in [vec![vec!["read_secret"]], vec![vec!["mutate_secret"]]] {
+            let h = harness(Setup {
+                conversation_sync: SyncTokenMode::Missing,
+                conversation_async: AsyncSource::Frozen,
+                change: Some("mute"),
+                ..Setup::new(plan)
+            })
+            .await;
+            run_turn(&h).await;
+            assert!(
+                h.tools.calls().is_empty(),
+                "stale async conversation view must not authorize a tool without a sync conversation token"
+            );
+            assert_eq!(outbound_count(&h), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_sync_tokens_deny_after_policy_change_and_suppress_mute() {
+        let modes = [
+            (SyncTokenMode::Missing, SyncTokenMode::Present),
+            (SyncTokenMode::Present, SyncTokenMode::Missing),
+            (SyncTokenMode::Missing, SyncTokenMode::Missing),
+        ];
+        for (access_sync, conversation_sync) in modes {
+            for change in ["deny", "mute"] {
+                for plan in [vec![vec!["read_secret"]], vec![vec!["mutate_secret"]]] {
+                    let h = harness(Setup {
+                        access_sync,
+                        conversation_sync,
+                        change: Some(change),
+                        ..Setup::new(plan)
+                    })
+                    .await;
+                    run_turn(&h).await;
+                    assert!(
+                        h.tools.calls().is_empty(),
+                        "missing sync token must deny tools after change={change}"
+                    );
+                    let expected_outbound = usize::from(change != "mute");
+                    assert_eq!(outbound_count(&h), expected_outbound);
+                }
             }
         }
     }
 
     #[tokio::test]
-    async fn stable_access_with_unstable_conversation_keeps_controls() {
-        for tool in [ToolMode::Read, ToolMode::Write] {
-            run_case("conv_fallback", tool, "control").await;
-            run_case("conv_fallback", tool, "deny").await;
+    async fn dual_sync_tokens_allow_multi_tool_and_multi_round() {
+        let plans = [
+            vec![vec!["read_secret", "read_secret"]],
+            vec![vec!["read_secret", "mutate_secret"]],
+            vec![vec!["read_secret"], vec!["mutate_secret"]],
+            vec![
+                vec!["read_secret", "mutate_secret"],
+                vec!["read_secret", "mutate_secret"],
+            ],
+        ];
+        for plan in plans {
+            let expected = flatten(&plan);
+            let h = harness(Setup::new(plan)).await;
+            run_turn(&h).await;
+            assert_eq!(
+                h.tools.calls(),
+                expected,
+                "dual sync tokens must allow every authorized tool across tools and rounds"
+            );
+            assert_eq!(outbound_count(&h), 1);
         }
     }
 
     #[tokio::test]
-    async fn unstable_access_fails_closed_without_downgrade() {
-        for mode in ["access_fallback", "none"] {
-            for tool in [ToolMode::Read, ToolMode::Write] {
-                run_case(mode, tool, "control").await;
+    async fn dual_sync_tokens_allow_concurrent_reads() {
+        let barrier = Arc::new(Barrier::new(4));
+        let plan = vec![vec!["read_secret"; 4]];
+        let h = harness(Setup {
+            read_concurrency: 4,
+            barrier: Some(barrier),
+            ..Setup::new(plan)
+        })
+        .await;
+        run_turn(&h).await;
+        let calls = h.tools.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|name| name == "read_secret"));
+        assert_eq!(outbound_count(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn dual_sync_tokens_block_policy_change_before_first_tool() {
+        for change in ["deny", "mute"] {
+            for plan in [vec![vec!["read_secret"]], vec![vec!["mutate_secret"]]] {
+                let h = harness(Setup {
+                    change: Some(change),
+                    ..Setup::new(plan)
+                })
+                .await;
+                run_turn(&h).await;
+                assert!(
+                    h.tools.calls().is_empty(),
+                    "change={change}: committed change must deny the first tool immediately"
+                );
+                let expected_outbound = usize::from(change != "mute");
+                assert_eq!(outbound_count(&h), expected_outbound);
             }
         }
     }
 
     #[tokio::test]
-    async fn sync_tokens_preserve_controls_and_mute() {
-        for tool in [ToolMode::Read, ToolMode::Write] {
-            run_case("both", tool, "control").await;
-            run_case("both", tool, "deny").await;
-            run_case("both", tool, "mute").await;
+    async fn dual_sync_tokens_block_change_hidden_by_stale_async_reads() {
+        for change in ["deny", "mute"] {
+            let access_async = if change == "deny" {
+                AsyncSource::Frozen
+            } else {
+                AsyncSource::Live
+            };
+            let conversation_async = if change == "mute" {
+                AsyncSource::Frozen
+            } else {
+                AsyncSource::Live
+            };
+            for plan in [
+                vec![vec!["read_secret", "read_secret"]],
+                vec![vec!["read_secret", "mutate_secret"]],
+            ] {
+                let h = harness(Setup {
+                    access_async,
+                    conversation_async,
+                    pause_first: true,
+                    ..Setup::new(plan)
+                })
+                .await;
+                admit(&h).await;
+                timeout(Duration::from_secs(2), h.tools.first_hit.notified())
+                    .await
+                    .expect("first tool started");
+                apply_change(&h, change).await;
+                h.tools.first_go.notify_one();
+                wait_model_and_shutdown(&h).await;
+                assert_eq!(
+                    h.tools.calls(),
+                    vec!["read_secret".to_owned()],
+                    "change={change}: zero-await sync token must deny the next tool even when async reads are stale"
+                );
+                if change == "mute" {
+                    assert_eq!(outbound_count(&h), 0);
+                }
+            }
         }
     }
 
     #[tokio::test]
-    async fn unstable_mute_suppresses_outbound() {
-        for mode in ["access_fallback", "conv_fallback", "none"] {
-            for tool in [ToolMode::Read, ToolMode::Write] {
-                run_case(mode, tool, "mute").await;
+    async fn dual_sync_tokens_block_policy_change_after_first_tool() {
+        for change in ["deny", "mute"] {
+            for plan in [
+                vec![vec!["read_secret", "read_secret"]],
+                vec![vec!["read_secret", "mutate_secret"]],
+            ] {
+                let h = harness(Setup {
+                    pause_first: true,
+                    ..Setup::new(plan)
+                })
+                .await;
+                admit(&h).await;
+                timeout(Duration::from_secs(2), h.tools.first_hit.notified())
+                    .await
+                    .expect("first tool started");
+                apply_change(&h, change).await;
+                h.tools.first_go.notify_one();
+                wait_model_and_shutdown(&h).await;
+                let expected: Vec<String> = vec!["read_secret".to_owned()];
+                assert_eq!(h.tools.calls(), expected, "change={change}");
+                let expected_outbound = usize::from(change != "mute");
+                assert_eq!(outbound_count(&h), expected_outbound);
             }
         }
     }

@@ -1817,6 +1817,36 @@ mod caller_cancel_gate {
             Box::pin(self.0.cancelled())
         }
     }
+    // Adapter that records every waker handed to its pending cancel future so tests can issue
+    // bare wakes that must be treated as re-poll hints rather than cancellation.
+    struct RecordedStop {
+        token: tokio_util::sync::CancellationToken,
+        waiters: Mutex<Vec<std::task::Waker>>,
+    }
+    impl RecordedStop {
+        fn new() -> Self {
+            Self {
+                token: tokio_util::sync::CancellationToken::new(),
+                waiters: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl CancelTokenPort for RecordedStop {
+        fn is_cancelled(&self) -> bool {
+            self.token.is_cancelled()
+        }
+        fn cancelled(&self) -> BoxFuture<'_, ()> {
+            let mut wait = Box::pin(self.token.cancelled());
+            let waiters = &self.waiters;
+            Box::pin(std::future::poll_fn(move |cx| {
+                let state = std::future::Future::poll(wait.as_mut(), cx);
+                if state.is_pending() {
+                    waiters.lock().unwrap().push(cx.waker().clone());
+                }
+                state
+            }))
+        }
+    }
     async fn prepared(key: &str) -> (QqOfficialChannel, Arc<Fixture>, TcpListener) {
         let (mut ch, f) = setup();
         ack(&ch, &event(key, "a", NOW), 0).await;
@@ -1995,6 +2025,61 @@ mod caller_cancel_gate {
             let receipt = reply.unwrap();
             assert_eq!(receipt.status, DeliveryStatus::Delivered);
             assert_eq!(receipt.primary_message_id.as_deref(), Some("ok"));
+        }
+    }
+    // A bare wake from the port only requests re-polling; an uncancelled queued send must still
+    // deliver on the wire while leaving the shared slot authorized for reuse.
+    #[tokio::test]
+    async fn spurious_wake_and_wake_by_ref_deliver_without_cancelling() {
+        for key in [DM, GROUP] {
+            for by_ref in [false, true] {
+                let (ch, f, listener) = prepared(key).await;
+                f.now.store(NOW + 3599, SeqCst);
+                let message = outbound(key);
+                let stop = RecordedStop::new();
+                let mut tx = ch.send_with_receipt(&message, Some(&stop));
+                assert!(futures_util::poll!(&mut tx).is_pending());
+                let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+                let mut buf = [0_u8; 4096];
+                assert!(
+                    timeout(Duration::from_millis(20), io.peek(&mut buf))
+                        .await
+                        .is_err()
+                );
+                assert!(futures_util::poll!(&mut tx).is_pending());
+                assert!(matches!(
+                    io.try_read(&mut buf),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+                let waiters: Vec<std::task::Waker> =
+                    std::mem::take(&mut *stop.waiters.lock().unwrap());
+                assert!(waiters.len() >= 2);
+                for waker in waiters {
+                    if by_ref {
+                        waker.wake_by_ref();
+                    } else {
+                        waker.wake();
+                    }
+                }
+                assert!(!stop.is_cancelled());
+                let slot = ch.tracker.slot(&ch.key(key, "a")).unwrap();
+                assert!(slot.check(ch.now(), None).is_ok());
+                let mut io = settle_peer(io, &mut buf).await;
+                let wire = async {
+                    let body = read_post(&mut io, &mut buf).await.expect("POST");
+                    assert_eq!(body.get("msg_seq").and_then(Value::as_u64), Some(1));
+                    assert_eq!(body.get("content").and_then(Value::as_str), Some("fixture"));
+                };
+                let (reply, ()) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                    .await
+                    .unwrap();
+                let receipt = reply.unwrap();
+                assert_eq!(receipt.status, DeliveryStatus::Delivered);
+                assert_eq!(receipt.primary_message_id.as_deref(), Some("ok"));
+                assert_eq!(receipt.delivered_text, "fixture");
+                assert!(slot.check(ch.now(), None).is_ok());
+                assert!(!slot.revoked_token().is_cancelled());
+            }
         }
     }
 }
