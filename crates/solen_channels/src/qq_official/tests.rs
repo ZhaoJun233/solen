@@ -1816,6 +1816,10 @@ mod caller_cancel_gate {
         fn cancelled(&self) -> BoxFuture<'_, ()> {
             Box::pin(self.0.cancelled())
         }
+        fn cancel_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+            let token = self.0.clone();
+            Arc::new(move || token.is_cancelled())
+        }
     }
     // Adapter that records every waker handed to its pending cancel future so tests can issue
     // bare wakes that must be treated as re-poll hints rather than cancellation.
@@ -1845,6 +1849,10 @@ mod caller_cancel_gate {
                 }
                 state
             }))
+        }
+        fn cancel_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+            let token = self.token.clone();
+            Arc::new(move || token.is_cancelled())
         }
     }
     async fn prepared(key: &str) -> (QqOfficialChannel, Arc<Fixture>, TcpListener) {
@@ -2080,6 +2088,64 @@ mod caller_cancel_gate {
                 assert!(slot.check(ch.now(), None).is_ok());
                 assert!(!slot.revoked_token().is_cancelled());
             }
+        }
+    }
+    // Cancellation after extra pending polls, with the connection task scheduled before the
+    // sender re-verifies, still releases no first frame and leaves the shared slot usable.
+    #[tokio::test]
+    async fn cancel_after_extra_pending_polls_blocks_first_write_and_keeps_slot_usable() {
+        for key in [DM, GROUP] {
+            let (ch, f, listener) = prepared(key).await;
+            f.now.store(NOW + 3599, SeqCst);
+            let message = outbound(key);
+            let stop = Stop(tokio_util::sync::CancellationToken::new());
+            let mut tx = ch.send_with_receipt(&message, Some(&stop));
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0_u8; 4096];
+            assert!(
+                timeout(Duration::from_millis(20), io.peek(&mut buf))
+                    .await
+                    .is_err()
+            );
+            for _ in 0..3 {
+                assert!(futures_util::poll!(&mut tx).is_pending());
+            }
+            assert!(matches!(
+                io.try_read(&mut buf),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            stop.0.cancel();
+            assert!(stop.is_cancelled());
+            let slot = ch.tracker.slot(&ch.key(key, "a")).unwrap();
+            assert!(slot.check(ch.now(), None).is_ok());
+            let mut io = settle_peer(io, &mut buf).await;
+            let wire = async { read_post(&mut io, &mut buf).await.is_some() };
+            let (reply, posted) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            let receipt = reply.unwrap();
+            assert!(!posted);
+            assert_eq!(receipt.status, DeliveryStatus::Uncertain);
+            assert!(receipt.delivered_text.is_empty());
+            assert!(receipt.message_ids.is_empty());
+            assert!(slot.check(ch.now(), None).is_ok());
+            assert!(!slot.revoked_token().is_cancelled());
+            let mut tx = ch.send_with_receipt(&message, None);
+            assert!(futures_util::poll!(&mut tx).is_pending());
+            let (mut io, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+            let wire = async {
+                let body = timeout(LIMIT, read_post(&mut io, &mut buf))
+                    .await
+                    .unwrap()
+                    .expect("follow-up POST");
+                assert_eq!(body.get("msg_seq").and_then(Value::as_u64), Some(2));
+                assert_eq!(body.get("content").and_then(Value::as_str), Some("fixture"));
+            };
+            let (reply, ()) = timeout(LIMIT, async { tokio::join!(tx, wire) })
+                .await
+                .unwrap();
+            assert_eq!(reply.unwrap().status, DeliveryStatus::Delivered);
         }
     }
 }

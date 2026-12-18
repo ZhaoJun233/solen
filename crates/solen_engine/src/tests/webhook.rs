@@ -3413,3 +3413,497 @@ mod r10_sync_token_tool_gate {
         }
     }
 }
+
+mod r11_enrichment_fallback_policy {
+    use super::*;
+    use solen_core::ports::{
+        AccessRule, AccessRuleRepo, ConversationRecord, LlmResponse, MuteState, StoredMessage,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    #[derive(Clone, Copy)]
+    enum SyncMode {
+        Dual,
+        MissingConversation,
+        MissingAccess,
+    }
+
+    impl SyncMode {
+        fn hides_access(self) -> bool {
+            matches!(self, Self::MissingAccess)
+        }
+        fn hides_conversation(self) -> bool {
+            matches!(self, Self::MissingConversation)
+        }
+    }
+
+    struct GatedAccess {
+        repos: Arc<InMemoryRepos>,
+        hide_sync: bool,
+        armed: AtomicBool,
+        triggered: AtomicBool,
+        count: AtomicUsize,
+        hit: Notify,
+        go: Notify,
+        recheck: Notify,
+    }
+
+    impl AccessRuleRepo for GatedAccess {
+        fn resolve_access<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            principal: &'a str,
+        ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
+            self.repos.resolve_access(key, principal)
+        }
+        fn upsert_rule<'a>(
+            &'a self,
+            rule: &'a AccessRule,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert_rule(rule)
+        }
+        fn list_rules(&self) -> BoxFuture<'_, Result<Vec<AccessRule>, SolenError>> {
+            self.repos.list_rules()
+        }
+        fn access_revision(&self) -> BoxFuture<'_, Result<u64, SolenError>> {
+            Box::pin(async move {
+                let revision = self.repos.access_revision().await?;
+                if self.triggered.load(SeqCst) {
+                    self.recheck.notify_one();
+                }
+                if self.armed.load(SeqCst) && self.count.fetch_add(1, SeqCst) == 2 {
+                    self.armed.store(false, SeqCst);
+                    self.triggered.store(true, SeqCst);
+                    self.hit.notify_one();
+                    self.go.notified().await;
+                }
+                Ok(revision)
+            })
+        }
+        fn sync_access_revision(&self) -> Option<u64> {
+            if self.hide_sync {
+                None
+            } else {
+                self.repos.sync_access_revision()
+            }
+        }
+    }
+
+    struct GatedConversations {
+        repos: Arc<InMemoryRepos>,
+        hide_sync: bool,
+    }
+
+    impl ConversationRepo for GatedConversations {
+        fn get<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+        ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+            self.repos.get(key)
+        }
+        fn upsert<'a>(
+            &'a self,
+            record: &'a ConversationRecord,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.upsert(record)
+        }
+        fn set_muted<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            state: MuteState,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.set_muted(key, state)
+        }
+        fn touch<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            channel: ChannelKind,
+            title: String,
+            now: i64,
+        ) -> BoxFuture<'a, Result<(), SolenError>> {
+            self.repos.touch(key, channel, title, now)
+        }
+        fn has_platform_message<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            self.repos.has_platform_message(key, platform_id)
+        }
+        fn append_message<'a>(
+            &'a self,
+            message: &'a StoredMessage,
+        ) -> BoxFuture<'a, Result<i64, SolenError>> {
+            self.repos.append_message(message)
+        }
+        fn recent_messages<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.repos.recent_messages(key, limit)
+        }
+        fn messages_after<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            after_id: i64,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+            self.repos.messages_after(key, after_id, limit)
+        }
+        fn conversation_revision(
+            &self,
+            key: &ConversationKey,
+        ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+            self.repos.conversation_revision(key)
+        }
+        fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+            if self.hide_sync {
+                None
+            } else {
+                self.repos.sync_conversation_revision(key)
+            }
+        }
+    }
+
+    struct TwoImageEnricher {
+        downloads: AtomicUsize,
+        at_second: Notify,
+        proceed: Notify,
+        decided: Notify,
+        second_rejected: AtomicBool,
+    }
+
+    impl InboundEnrichmentPort for TwoImageEnricher {
+        fn channel_kind(&self) -> ChannelKind {
+            ChannelKind::Local
+        }
+        fn enrich<'a>(
+            &'a self,
+            request: EnrichmentRequest,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>> {
+            Box::pin(async move {
+                let policy = request.policy.as_ref().ok_or(SolenError::Internal {
+                    component: "test",
+                    detail: "missing enrichment policy".to_owned(),
+                })?;
+                let mut out = EnrichmentOutcome::default();
+                for (index, _) in request.spec.image_locators.iter().enumerate() {
+                    if index == 1 {
+                        self.at_second.notify_one();
+                        self.proceed.notified().await;
+                    }
+                    if !policy.is_current().await? {
+                        if index == 1 {
+                            self.second_rejected.store(true, SeqCst);
+                            self.decided.notify_one();
+                        }
+                        return Err(SolenError::Cancelled { component: "local" });
+                    }
+                    self.downloads.fetch_add(1, SeqCst);
+                    if index == 1 {
+                        self.second_rejected.store(false, SeqCst);
+                        self.decided.notify_one();
+                    }
+                    out.image_blocks.push(ContentBlock::Text {
+                        text: format!("image-{index}"),
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    struct AnswerLlm {
+        calls: AtomicUsize,
+    }
+
+    impl LlmProviderPort for AnswerLlm {
+        fn provider_id(&self) -> &'static str {
+            "r11-answer"
+        }
+        fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
+            VisionCapability::Supported
+        }
+        fn complete<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            self.complete_stream(request, None, None)
+        }
+        fn complete_stream<'a>(
+            &'a self,
+            request: &'a LlmRequest,
+            _sink: Option<&'a dyn LlmStreamSink>,
+            _cancel: Option<&'a dyn CancelTokenPort>,
+        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, SeqCst);
+                Ok(LlmResponse {
+                    provider_id: "r11-answer".to_owned(),
+                    model: request.model_alias.clone(),
+                    text: "answer".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Change {
+        None,
+        Mute,
+        Deny,
+    }
+
+    struct TestHarness {
+        repos: Arc<InMemoryRepos>,
+        key: ConversationKey,
+        access: Arc<GatedAccess>,
+        conversations: Arc<GatedConversations>,
+        enricher: Arc<TwoImageEnricher>,
+        llm: Arc<AnswerLlm>,
+        engine: EngineRuntime,
+    }
+
+    async fn test_harness(mode: SyncMode) -> TestHarness {
+        let repos = Arc::new(InMemoryRepos::default());
+        let key = ConversationKey::parse(BATCH_SCOPE).expect("key");
+        repos
+            .touch(&key, ChannelKind::Local, "fixture".into(), 100)
+            .await
+            .expect("touch");
+        replace_rules(
+            &repos,
+            vec![batch_rule("user-a", PrincipalRole::Admin, vec![])],
+        );
+        let access = Arc::new(GatedAccess {
+            repos: repos.clone(),
+            hide_sync: mode.hides_access(),
+            armed: AtomicBool::new(false),
+            triggered: AtomicBool::new(false),
+            count: AtomicUsize::default(),
+            hit: Notify::new(),
+            go: Notify::new(),
+            recheck: Notify::new(),
+        });
+        let conversations = Arc::new(GatedConversations {
+            repos: repos.clone(),
+            hide_sync: mode.hides_conversation(),
+        });
+        let enricher = Arc::new(TwoImageEnricher {
+            downloads: AtomicUsize::default(),
+            at_second: Notify::new(),
+            proceed: Notify::new(),
+            decided: Notify::new(),
+            second_rejected: AtomicBool::new(false),
+        });
+        let llm = Arc::new(AnswerLlm {
+            calls: AtomicUsize::default(),
+        });
+        let guard = Arc::new(IngressGuard::new(
+            IngressGuardConfig {
+                max_inflight_turns: 1,
+                rate_limit_burst: 64,
+                ..IngressGuardConfig::default()
+            },
+            access.clone(),
+            repos.clone(),
+        ));
+        let settings = EngineSettings {
+            group_debounce_ms: 0,
+            max_inflight_turns: 1,
+            ..EngineSettings::default()
+        };
+        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
+        let engine = EngineRuntime::with_ports(
+            settings,
+            pacing,
+            guard,
+            Arc::new(EnginePorts {
+                conversations: conversations.clone(),
+                memory: repos.clone(),
+                llm: llm.clone(),
+                channels: BTreeMap::from([(
+                    ChannelKind::Local,
+                    repos.clone() as Arc<dyn ChannelOutboundPort>,
+                )]),
+                tools: None,
+                time_source: Arc::new(VirtualClock::new(100)),
+            }),
+        );
+        engine.register_enricher(enricher.clone(), Duration::from_secs(3));
+        TestHarness {
+            repos,
+            key,
+            access,
+            conversations,
+            enricher,
+            llm,
+            engine,
+        }
+    }
+
+    fn image_request(key: &ConversationKey) -> WebhookAdmissionRequest {
+        WebhookAdmissionRequest {
+            message: InboundMessage {
+                channel: ChannelKind::Local,
+                conversation_key: key.clone(),
+                event_id: "img".into(),
+                platform_msg_id: Some("p-img".into()),
+                sender_id: "user-a".into(),
+                sender_name: "user-a".into(),
+                visibility: ChatVisibility::Group,
+                mentions_bot: true,
+                blocks: vec![ContentBlock::Text { text: "hi".into() }],
+                model_alias: None,
+            },
+            dedup_keys: vec!["alias:img".into()],
+            enrichment: Some(DeferredEnrichment {
+                channel: ChannelKind::Local,
+                conversation_key: key.clone(),
+                platform_msg_id: "p-img".into(),
+                quote_message_id: None,
+                image_locators: vec!["a".into(), "b".into()],
+            }),
+            on_admitted: None,
+        }
+    }
+
+    async fn apply_change(h: &TestHarness, change: Change) {
+        match change {
+            Change::Mute => {
+                let before = h
+                    .conversations
+                    .conversation_revision(&h.key)
+                    .await
+                    .expect("revision")
+                    .expect("revision tracked");
+                h.repos
+                    .set_muted(&h.key, MuteState::Muted)
+                    .await
+                    .expect("mute");
+                let record = h
+                    .conversations
+                    .get(&h.key)
+                    .await
+                    .expect("get")
+                    .expect("record");
+                assert!(record.muted);
+                assert_ne!(
+                    h.conversations
+                        .conversation_revision(&h.key)
+                        .await
+                        .expect("revision")
+                        .expect("revision tracked"),
+                    before
+                );
+            }
+            Change::Deny => replace_rules(
+                &h.repos,
+                vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
+            ),
+            Change::None => {}
+        }
+    }
+
+    async fn wait_for_reply(h: &TestHarness) {
+        timeout(LIMIT, async {
+            while h.llm.calls.load(SeqCst) == 0
+                || h.repos.sent_outbound.lock().expect("outbound").is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("model and reply completed");
+        assert_eq!(h.llm.calls.load(SeqCst), 1);
+        assert_eq!(h.repos.sent_outbound.lock().expect("outbound").len(), 1);
+    }
+
+    async fn run_image_post(mode: SyncMode, change: Change) {
+        let h = test_harness(mode).await;
+        assert_eq!(
+            h.engine
+                .admit_webhook(image_request(&h.key))
+                .await
+                .expect("admit"),
+            Outcome::Accepted
+        );
+        timeout(LIMIT, h.enricher.at_second.notified())
+            .await
+            .expect("first download reached");
+        assert_eq!(h.enricher.downloads.load(SeqCst), 1);
+        let mutating = !matches!(change, Change::None);
+        if mutating {
+            h.access.armed.store(true, SeqCst);
+        }
+        h.enricher.proceed.notify_one();
+        if mutating {
+            timeout(LIMIT, h.access.hit.notified())
+                .await
+                .expect("second policy check paused");
+            assert_eq!(h.enricher.downloads.load(SeqCst), 1);
+            apply_change(&h, change).await;
+            h.access.go.notify_one();
+        }
+        timeout(LIMIT, h.enricher.decided.notified())
+            .await
+            .expect("second policy check finished");
+        match change {
+            Change::None => {
+                assert!(!h.enricher.second_rejected.load(SeqCst));
+                assert_eq!(h.enricher.downloads.load(SeqCst), 2);
+                wait_for_reply(&h).await;
+            }
+            Change::Mute => {
+                assert!(h.enricher.second_rejected.load(SeqCst));
+                assert_eq!(h.enricher.downloads.load(SeqCst), 1);
+                timeout(LIMIT, h.access.recheck.notified())
+                    .await
+                    .expect("post-enrichment freshness check started");
+                assert_eq!(h.llm.calls.load(SeqCst), 0);
+                assert!(h.repos.sent_outbound.lock().expect("outbound").is_empty());
+            }
+            Change::Deny => {
+                assert!(h.enricher.second_rejected.load(SeqCst));
+                assert_eq!(h.enricher.downloads.load(SeqCst), 1);
+                timeout(LIMIT, h.access.recheck.notified())
+                    .await
+                    .expect("post-enrichment freshness check started");
+                wait_for_reply(&h).await;
+            }
+        }
+        timeout(LIMIT, h.engine.shutdown(Duration::from_secs(2)))
+            .await
+            .expect("shutdown");
+        assert_eq!(h.engine.active_actor_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn image_post_fallback_conversation_mute_starts_one_download() {
+        run_image_post(SyncMode::MissingConversation, Change::Mute).await;
+    }
+
+    #[tokio::test]
+    async fn image_post_sync_conversation_mute_starts_one_download() {
+        run_image_post(SyncMode::Dual, Change::Mute).await;
+    }
+
+    #[tokio::test]
+    async fn image_post_controls_download_both_images() {
+        run_image_post(SyncMode::MissingConversation, Change::None).await;
+        run_image_post(SyncMode::Dual, Change::None).await;
+    }
+
+    #[tokio::test]
+    async fn image_post_missing_access_sync_deny_starts_one_download() {
+        run_image_post(SyncMode::MissingAccess, Change::Deny).await;
+    }
+}

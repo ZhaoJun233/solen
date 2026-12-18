@@ -74,6 +74,11 @@ impl CancelTokenPort for TokioCancelAdapter {
             self.token.cancelled().await;
         })
     }
+
+    fn cancel_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let token = self.token.clone();
+        Arc::new(move || token.is_cancelled())
+    }
 }
 
 /// Three-state circuit breaker status for a single upstream provider.

@@ -316,6 +316,11 @@ impl CancelTokenPort for RegistryCancelAdapter {
             self.token.cancelled().await;
         })
     }
+
+    fn cancel_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let token = self.token.clone();
+        Arc::new(move || token.is_cancelled())
+    }
 }
 
 impl ToolRegistryPort for ToolRegistry {

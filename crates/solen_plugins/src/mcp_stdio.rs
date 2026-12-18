@@ -1045,6 +1045,10 @@ while True:
         fn cancelled(&self) -> solen_core::ports::BoxFuture<'_, ()> {
             Box::pin(self.0.cancelled())
         }
+        fn cancel_probe(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+            let token = self.0.clone();
+            std::sync::Arc::new(move || token.is_cancelled())
+        }
     }
 
     fn hang_server_cfg(id: &str, py: String, script: &Path, timeout_ms: u64) -> McpServerConfig {

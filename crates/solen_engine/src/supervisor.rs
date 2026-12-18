@@ -16,10 +16,10 @@ use solen_core::policy::{
     ToolGrant, ToolMutability, evaluate_tool_access,
 };
 use solen_core::ports::{
-    BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRecord, ConversationRepo,
-    InboundMessage, LlmMessage, LlmProviderPort, LlmResponse, LlmStreamSink, LlmToolCall,
-    MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage, ToolAuthorizationContext,
-    ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
+    AccessRule, BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRecord,
+    ConversationRepo, InboundMessage, LlmMessage, LlmProviderPort, LlmResponse, LlmStreamSink,
+    LlmToolCall, MAX_TOOL_OUTPUT_BYTES, MemoryRepo, OutboundMessage, StoredMessage,
+    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
 };
 use solen_core::redaction::redact_text_shape;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -279,6 +279,11 @@ impl CancelTokenPort for EngineCancelAdapter {
         Box::pin(async move {
             self.token.cancelled().await;
         })
+    }
+
+    fn cancel_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let token = self.token.clone();
+        Arc::new(move || token.is_cancelled())
     }
 }
 
@@ -1187,7 +1192,13 @@ struct PolicySnapshot {
     conversation_revision: Option<u64>,
     conversation: ConversationPolicy,
     sync: Box<SyncTokens>,
+    // Present only when the access repository has no sync token; non-tool fallback checks compare
+    // full rule contents after the last await.
+    access_rules: Option<Box<AccessRulesSnapshot>>,
 }
+
+#[derive(Clone)]
+struct AccessRulesSnapshot(Vec<AccessRule>);
 
 #[derive(Clone, PartialEq, Eq)]
 struct ConversationView {
@@ -1271,6 +1282,25 @@ async fn policy_snapshot_current_parts(
     let access_after = ingress.access_revision(Some(cancel)).await?;
     if access_after != snapshot.access_revision {
         return Ok(false);
+    }
+    // Repositories without a sync token need a final async re-read after the last access await;
+    // sync double-reads below close the remaining window for repositories that do expose tokens.
+    if snapshot.sync.conversation.is_none() {
+        let view_final = load_conversation_view_with(conversations, key, Some(cancel)).await?;
+        if !view_matches_snapshot(&view_final, snapshot) {
+            return Ok(false);
+        }
+    }
+    if snapshot.sync.access.is_none() {
+        let rules = ingress.access_rules_snapshot(Some(cancel)).await?;
+        if snapshot
+            .access_rules
+            .as_deref()
+            .map(|stored| stored.0.as_slice())
+            != Some(rules.as_slice())
+        {
+            return Ok(false);
+        }
     }
     Ok(policy_sync_revisions_current(
         ingress,
@@ -1623,6 +1653,15 @@ async fn consistent_policy_snapshot(
         if access_before != access_after || before_view != after_view {
             continue;
         }
+        let access_rules = if shared.ingress.sync_access_revision().is_none() {
+            let rules = shared.ingress.access_rules_snapshot(Some(cancel)).await?;
+            if shared.ingress.access_revision(Some(cancel)).await? != access_after {
+                continue;
+            }
+            Some(Box::new(AccessRulesSnapshot(rules)))
+        } else {
+            None
+        };
         let sync_access_after = shared.ingress.sync_access_revision();
         let sync_conversation_after = shared.ports.conversations.sync_conversation_revision(key);
         // Snapshot tokens are only adopted when neither repository mutated across the async reads.
@@ -1639,6 +1678,7 @@ async fn consistent_policy_snapshot(
                 access: sync_access_after,
                 conversation: sync_conversation_after,
             }),
+            access_rules,
         };
         return Ok(Some((after_view, snapshot)));
     }
