@@ -1178,8 +1178,9 @@ struct SyncTokens {
     conversation: Option<u64>,
 }
 
-// Tool side effects require zero-await proof from both policy repositories; a repository
-// without a sync token cannot close the window between the last async read and tool startup.
+// Tool side effects and external enrichment downloads both require zero-await proof from both
+// policy repositories; a repository without a sync token cannot close the window between the
+// last async read and tool startup or the next external download.
 impl SyncTokens {
     fn verifiable(self) -> bool {
         self.access.is_some() && self.conversation.is_some()
@@ -1327,8 +1328,9 @@ async fn policy_tool_execution_current_parts(
 
 /// Zero-await policy gate: double-read both repositories' sync revisions so a commit on the
 /// other repository during any earlier await cannot be accepted as a consistent snapshot.
-/// Missing tokens are tolerated here only for non-tool freshness checks; tool execution requires
-/// [`SyncTokens::verifiable`] first.
+/// Missing tokens are tolerated here only for non-tool freshness checks and turn progression;
+/// tool execution requires [`SyncTokens::verifiable`] first, and external enrichment skips all
+/// downloads when it is false.
 fn policy_sync_revisions_current(
     ingress: &IngressGuard,
     conversations: &dyn ConversationRepo,

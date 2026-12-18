@@ -456,6 +456,16 @@ async fn enrich_item(state: &mut EnrichState<'_>, item: &mut TurnWork) -> Result
     Ok(false)
 }
 
+// External quote/image downloads require zero-await sync tokens from both policy repositories;
+// without them drop deferred specs so the plain-text inbound continues without side effects.
+fn skip_unverifiable_enrichment(batch: &mut [TurnWork]) {
+    for item in batch {
+        if let Some(webhook) = item.webhook.as_mut() {
+            webhook.spec = None;
+        }
+    }
+}
+
 pub(super) async fn enrich_batch(
     shared: &ActorSharedContext,
     batch: &mut [TurnWork],
@@ -465,6 +475,10 @@ pub(super) async fn enrich_batch(
     conversation_key: &ConversationKey,
     cancel: &CancellationToken,
 ) -> Result<EnrichmentResult, SolenError> {
+    if !snapshot.sync.verifiable() {
+        skip_unverifiable_enrichment(batch);
+        return Ok(EnrichmentResult::Complete { media: None });
+    }
     let mut has_operation = false;
     let mut needs_media = false;
     for item in batch.iter() {

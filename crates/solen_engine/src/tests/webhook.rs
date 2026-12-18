@@ -3425,21 +3425,28 @@ mod r11_enrichment_fallback_policy {
 
     const LIMIT: Duration = Duration::from_secs(2);
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SyncMode {
         Dual,
         MissingConversation,
         MissingAccess,
+        MissingDual,
     }
 
     impl SyncMode {
         fn hides_access(self) -> bool {
-            matches!(self, Self::MissingAccess)
+            matches!(self, Self::MissingAccess | Self::MissingDual)
         }
         fn hides_conversation(self) -> bool {
-            matches!(self, Self::MissingConversation)
+            matches!(self, Self::MissingConversation | Self::MissingDual)
         }
     }
+
+    const MISSING_MODES: [SyncMode; 3] = [
+        SyncMode::MissingAccess,
+        SyncMode::MissingConversation,
+        SyncMode::MissingDual,
+    ];
 
     struct GatedAccess {
         repos: Arc<InMemoryRepos>,
@@ -3571,6 +3578,7 @@ mod r11_enrichment_fallback_policy {
     }
 
     struct TwoImageEnricher {
+        invocations: AtomicUsize,
         downloads: AtomicUsize,
         at_second: Notify,
         proceed: Notify,
@@ -3588,6 +3596,7 @@ mod r11_enrichment_fallback_policy {
             _cancel: Option<&'a dyn CancelTokenPort>,
         ) -> BoxFuture<'a, Result<EnrichmentOutcome, SolenError>> {
             Box::pin(async move {
+                self.invocations.fetch_add(1, SeqCst);
                 let policy = request.policy.as_ref().ok_or(SolenError::Internal {
                     component: "test",
                     detail: "missing enrichment policy".to_owned(),
@@ -3621,6 +3630,7 @@ mod r11_enrichment_fallback_policy {
 
     struct AnswerLlm {
         calls: AtomicUsize,
+        prompts: Mutex<Vec<String>>,
     }
 
     impl LlmProviderPort for AnswerLlm {
@@ -3644,6 +3654,19 @@ mod r11_enrichment_fallback_policy {
         ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, SeqCst);
+                let prompt = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| message.blocks.iter())
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::QuoteRef { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::Image { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.prompts.lock().expect("prompts").push(prompt);
                 Ok(LlmResponse {
                     provider_id: "r11-answer".to_owned(),
                     model: request.model_alias.clone(),
@@ -3655,11 +3678,12 @@ mod r11_enrichment_fallback_policy {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Change {
         None,
         Mute,
         Deny,
+        Block,
     }
 
     struct TestHarness {
@@ -3698,6 +3722,7 @@ mod r11_enrichment_fallback_policy {
             hide_sync: mode.hides_conversation(),
         });
         let enricher = Arc::new(TwoImageEnricher {
+            invocations: AtomicUsize::default(),
             downloads: AtomicUsize::default(),
             at_second: Notify::new(),
             proceed: Notify::new(),
@@ -3706,6 +3731,7 @@ mod r11_enrichment_fallback_policy {
         });
         let llm = Arc::new(AnswerLlm {
             calls: AtomicUsize::default(),
+            prompts: Mutex::new(Vec::new()),
         });
         let guard = Arc::new(IngressGuard::new(
             IngressGuardConfig {
@@ -3769,7 +3795,7 @@ mod r11_enrichment_fallback_policy {
                 channel: ChannelKind::Local,
                 conversation_key: key.clone(),
                 platform_msg_id: "p-img".into(),
-                quote_message_id: None,
+                quote_message_id: Some("q".into()),
                 image_locators: vec!["a".into(), "b".into()],
             }),
             on_admitted: None,
@@ -3809,6 +3835,10 @@ mod r11_enrichment_fallback_policy {
                 &h.repos,
                 vec![batch_rule("user-a", PrincipalRole::Member, vec![])],
             ),
+            Change::Block => replace_rules(
+                &h.repos,
+                vec![batch_rule("user-a", PrincipalRole::Blocked, vec![])],
+            ),
             Change::None => {}
         }
     }
@@ -3827,8 +3857,15 @@ mod r11_enrichment_fallback_policy {
         assert_eq!(h.repos.sent_outbound.lock().expect("outbound").len(), 1);
     }
 
-    async fn run_image_post(mode: SyncMode, change: Change) {
-        let h = test_harness(mode).await;
+    async fn shutdown(h: &TestHarness) {
+        timeout(LIMIT, h.engine.shutdown(Duration::from_secs(2)))
+            .await
+            .expect("shutdown");
+        assert_eq!(h.engine.active_actor_count(), 0);
+    }
+
+    async fn run_dual_post(change: Change) {
+        let h = test_harness(SyncMode::Dual).await;
         assert_eq!(
             h.engine
                 .admit_webhook(image_request(&h.key))
@@ -3839,71 +3876,136 @@ mod r11_enrichment_fallback_policy {
         timeout(LIMIT, h.enricher.at_second.notified())
             .await
             .expect("first download reached");
+        assert_eq!(h.enricher.invocations.load(SeqCst), 1);
         assert_eq!(h.enricher.downloads.load(SeqCst), 1);
-        let mutating = !matches!(change, Change::None);
-        if mutating {
+        if matches!(change, Change::None) {
+            h.enricher.proceed.notify_one();
+            timeout(LIMIT, h.enricher.decided.notified())
+                .await
+                .expect("second policy check finished");
+            assert!(!h.enricher.second_rejected.load(SeqCst));
+            assert_eq!(h.enricher.downloads.load(SeqCst), 2);
+            wait_for_reply(&h).await;
+            let prompts = h.llm.prompts.lock().expect("prompts");
+            assert!(prompts.first().is_some_and(|prompt| prompt.contains("hi")));
+        } else {
             h.access.armed.store(true, SeqCst);
-        }
-        h.enricher.proceed.notify_one();
-        if mutating {
+            h.enricher.proceed.notify_one();
             timeout(LIMIT, h.access.hit.notified())
                 .await
                 .expect("second policy check paused");
             assert_eq!(h.enricher.downloads.load(SeqCst), 1);
             apply_change(&h, change).await;
             h.access.go.notify_one();
-        }
-        timeout(LIMIT, h.enricher.decided.notified())
-            .await
-            .expect("second policy check finished");
-        match change {
-            Change::None => {
-                assert!(!h.enricher.second_rejected.load(SeqCst));
-                assert_eq!(h.enricher.downloads.load(SeqCst), 2);
-                wait_for_reply(&h).await;
-            }
-            Change::Mute => {
-                assert!(h.enricher.second_rejected.load(SeqCst));
-                assert_eq!(h.enricher.downloads.load(SeqCst), 1);
-                timeout(LIMIT, h.access.recheck.notified())
-                    .await
-                    .expect("post-enrichment freshness check started");
-                assert_eq!(h.llm.calls.load(SeqCst), 0);
-                assert!(h.repos.sent_outbound.lock().expect("outbound").is_empty());
-            }
-            Change::Deny => {
-                assert!(h.enricher.second_rejected.load(SeqCst));
-                assert_eq!(h.enricher.downloads.load(SeqCst), 1);
-                timeout(LIMIT, h.access.recheck.notified())
-                    .await
-                    .expect("post-enrichment freshness check started");
+            timeout(LIMIT, h.enricher.decided.notified())
+                .await
+                .expect("second policy check finished");
+            assert!(h.enricher.second_rejected.load(SeqCst));
+            assert_eq!(h.enricher.downloads.load(SeqCst), 1);
+            timeout(LIMIT, h.access.recheck.notified())
+                .await
+                .expect("post-enrichment freshness check started");
+            if matches!(change, Change::Deny) {
                 wait_for_reply(&h).await;
             }
         }
-        timeout(LIMIT, h.engine.shutdown(Duration::from_secs(2)))
+        shutdown(&h).await;
+        if matches!(change, Change::Mute | Change::Block) {
+            assert_eq!(h.llm.calls.load(SeqCst), 0);
+            assert!(h.repos.sent_outbound.lock().expect("outbound").is_empty());
+        }
+    }
+
+    async fn run_missing_reply(mode: SyncMode) {
+        let h = test_harness(mode).await;
+        assert_eq!(
+            h.engine
+                .admit_webhook(image_request(&h.key))
+                .await
+                .expect("admit"),
+            Outcome::Accepted
+        );
+        wait_for_reply(&h).await;
+        assert_eq!(h.enricher.invocations.load(SeqCst), 0, "mode={mode:?}");
+        assert_eq!(h.enricher.downloads.load(SeqCst), 0, "mode={mode:?}");
+        {
+            let prompts = h.llm.prompts.lock().expect("prompts");
+            assert_eq!(prompts.len(), 1, "mode={mode:?}");
+            assert!(
+                prompts.first().is_some_and(|prompt| prompt.contains("hi")),
+                "mode={mode:?}"
+            );
+        }
+        shutdown(&h).await;
+    }
+
+    async fn run_missing_suppressed(mode: SyncMode, change: Change) {
+        let h = test_harness(mode).await;
+        if matches!(change, Change::Block) {
+            replace_rules(
+                &h.repos,
+                vec![batch_rule("user-a", PrincipalRole::Blocked, vec![])],
+            );
+        } else {
+            h.repos
+                .set_muted(&h.key, MuteState::Muted)
+                .await
+                .expect("mute");
+        }
+        let outcome = h
+            .engine
+            .admit_webhook(image_request(&h.key))
             .await
-            .expect("shutdown");
-        assert_eq!(h.engine.active_actor_count(), 0);
+            .expect("admit");
+        if matches!(change, Change::Block) {
+            assert_eq!(
+                outcome,
+                Outcome::Ignored {
+                    reason: "principal_blocked"
+                }
+            );
+        } else {
+            assert_eq!(outcome, Outcome::Accepted);
+        }
+        shutdown(&h).await;
+        assert_eq!(h.enricher.invocations.load(SeqCst), 0, "mode={mode:?}");
+        assert_eq!(h.enricher.downloads.load(SeqCst), 0, "mode={mode:?}");
+        assert_eq!(h.llm.calls.load(SeqCst), 0, "mode={mode:?}");
+        assert!(h.repos.sent_outbound.lock().expect("outbound").is_empty());
     }
 
     #[tokio::test]
-    async fn image_post_fallback_conversation_mute_starts_one_download() {
-        run_image_post(SyncMode::MissingConversation, Change::Mute).await;
+    async fn missing_sync_tokens_skip_downloads_and_keep_plain_text_reply() {
+        for mode in MISSING_MODES {
+            run_missing_reply(mode).await;
+        }
     }
 
     #[tokio::test]
-    async fn image_post_sync_conversation_mute_starts_one_download() {
-        run_image_post(SyncMode::Dual, Change::Mute).await;
+    async fn missing_sync_tokens_keep_mute_and_block_suppression() {
+        for mode in MISSING_MODES {
+            run_missing_suppressed(mode, Change::Mute).await;
+            run_missing_suppressed(mode, Change::Block).await;
+        }
     }
 
     #[tokio::test]
-    async fn image_post_controls_download_both_images() {
-        run_image_post(SyncMode::MissingConversation, Change::None).await;
-        run_image_post(SyncMode::Dual, Change::None).await;
+    async fn dual_sync_tokens_download_all_images_and_reply() {
+        run_dual_post(Change::None).await;
     }
 
     #[tokio::test]
-    async fn image_post_missing_access_sync_deny_starts_one_download() {
-        run_image_post(SyncMode::MissingAccess, Change::Deny).await;
+    async fn dual_sync_tokens_mute_blocks_second_download_and_reply() {
+        run_dual_post(Change::Mute).await;
+    }
+
+    #[tokio::test]
+    async fn dual_sync_tokens_block_blocks_second_download_and_reply() {
+        run_dual_post(Change::Block).await;
+    }
+
+    #[tokio::test]
+    async fn dual_sync_tokens_rule_change_blocks_second_download() {
+        run_dual_post(Change::Deny).await;
     }
 }

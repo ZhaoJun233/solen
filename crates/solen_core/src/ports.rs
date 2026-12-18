@@ -119,11 +119,12 @@ pub trait ConversationRepo: Send + Sync {
 
     /// Zero-await revision token for last-moment policy gates paired with the async revision.
     ///
-    /// Returns `None` when the repository cannot expose an atomic in-memory token; non-tool
-    /// freshness checks may then rely on asynchronous revision reads, while the tool execution
-    /// path is strictly Fail-Closed and denies execution unless both access and conversation
-    /// sync tokens are present. Implementations must return a token that changes on every
-    /// committed metadata mutation observed by this repository instance.
+    /// Returns `None` when the repository cannot expose an atomic in-memory token. Both tool
+    /// execution and external enrichment downloads strictly require sync tokens from both the
+    /// access and conversation repositories: when either is missing, tools are Fail-Closed denied
+    /// and external enrichment skips all quote/image downloads while retaining the plain-text
+    /// inbound. Implementations must return a token that changes on every committed metadata
+    /// mutation observed by this repository instance.
     fn sync_conversation_revision(&self, _key: &ConversationKey) -> Option<u64> {
         None
     }
@@ -516,11 +517,12 @@ pub trait AccessRuleRepo: Send + Sync {
 
     /// Zero-await revision token for last-moment policy gates paired with the async revision.
     ///
-    /// Returns `None` when the repository cannot expose an atomic in-memory token; non-tool
-    /// freshness checks may then rely on asynchronous revision reads, while the tool execution
-    /// path is strictly Fail-Closed and denies execution unless both access and conversation
-    /// sync tokens are present. Tokens are opaque and only compared for equality against an
-    /// earlier token from the same instance; every committed rule mutation must advance them.
+    /// Returns `None` when the repository cannot expose an atomic in-memory token. Both tool
+    /// execution and external enrichment downloads strictly require sync tokens from both the
+    /// access and conversation repositories: when either is missing, tools are Fail-Closed denied
+    /// and external enrichment skips all quote/image downloads while retaining the plain-text
+    /// inbound. Tokens are opaque and only compared for equality against an earlier token from
+    /// the same instance; every committed rule mutation must advance them.
     fn sync_access_revision(&self) -> Option<u64> {
         None
     }
@@ -1022,7 +1024,9 @@ pub enum VisionCapability {
 }
 
 /// Engine-supplied revalidation hook consulted by channel enrichers before each quote or image
-/// download so a policy change committed mid-enrichment stops remaining side effects.
+/// download so a policy change committed mid-enrichment stops remaining side effects. External
+/// enrichment also strictly requires both sync policy tokens: when either is missing the engine
+/// skips all quote/image downloads and keeps the plain-text inbound.
 pub trait EnrichmentPolicyPort: Send + Sync + std::fmt::Debug {
     /// Returns `Ok(true)` only while the turn's authorization and conversation snapshot is current.
     fn is_current(&self) -> BoxFuture<'_, Result<bool, SolenError>>;
