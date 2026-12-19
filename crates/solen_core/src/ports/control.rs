@@ -7,6 +7,7 @@ use super::{
 use crate::channel::{ChannelKind, ConversationKey};
 use crate::config::{ConversationPacingOverride, ProviderProtocol};
 use crate::error::SolenError;
+use crate::redaction::redact_text_shape;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Control failures carry stable public codes. Domain details stay inside the process.
@@ -256,6 +257,45 @@ pub struct ControlStatus {
     /// Selectable providers.
     pub providers: Vec<ProviderStatus>,
 }
+/// Minimal reminder metadata safe to expose to the browser; payload and creator are excluded by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReminderMetadata {
+    /// Reminder identifier.
+    pub id: String,
+    /// Display-redacted conversation scope key.
+    pub conversation_key_masked: String,
+    /// One-shot vs recurring cron.
+    pub schedule_kind: super::ScheduleKind,
+    /// Validated 5-field UTC cron expression when recurring.
+    pub cron_expr: Option<String>,
+    /// Next scheduled execution Unix timestamp (seconds).
+    pub next_run_at: i64,
+    /// Most recent firing Unix timestamp (seconds), if any.
+    pub last_run_at: Option<i64>,
+    /// Whether the reminder is currently active.
+    pub enabled: bool,
+    /// Creation Unix timestamp (seconds).
+    pub created_at: i64,
+    /// Last modification Unix timestamp (seconds).
+    pub updated_at: i64,
+}
+impl ReminderMetadata {
+    /// Strips payload text and creator identity while redacting the conversation key.
+    #[must_use]
+    pub fn from_job(job: ScheduledJob) -> Self {
+        Self {
+            id: job.id,
+            conversation_key_masked: redact_text_shape(job.conversation_key.as_str()),
+            schedule_kind: job.schedule_kind,
+            cron_expr: job.cron_expr,
+            next_run_at: job.next_run_at,
+            last_run_at: job.last_run_at,
+            enabled: job.enabled,
+            created_at: job.created_at,
+            updated_at: job.updated_at,
+        }
+    }
+}
 /// Committed MCP registry change.
 #[derive(Serialize)]
 pub struct ReloadResult {
@@ -313,16 +353,71 @@ pub trait ControlAdminPort: Send + Sync {
     fn reload_mcp(&self) -> ControlFuture<'_, ReloadResult>;
     /// Check whether reminder operations are available.
     fn reminders_enabled(&self) -> bool;
-    /// List active reminders in one conversation.
-    fn reminders(&self, key: ConversationKey) -> ControlFuture<'_, Vec<ScheduledJob>>;
+    /// List active reminders in one conversation as a redacted metadata projection.
+    fn reminders(&self, key: ConversationKey) -> ControlFuture<'_, Vec<ReminderMetadata>>;
     /// Cancel a reminder in one conversation.
     fn cancel_reminder(&self, key: ConversationKey, id: String, now: i64) -> ControlFuture<'_, ()>;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConversationPatch, FieldPatch};
+    use super::{ConversationPatch, FieldPatch, ReminderMetadata};
     use crate::channel::ConversationKey;
+    use crate::ports::{ScheduleKind, ScheduledJob};
+    #[test]
+    fn reminder_metadata_projection_strips_payload_and_creator() {
+        let job = ScheduledJob {
+            id: "job-10001".into(),
+            conversation_key: ConversationKey::parse("group:10001").expect("scope"),
+            created_by: "synthetic-creator-probe-10001".into(),
+            schedule_kind: ScheduleKind::Cron,
+            cron_expr: Some("0 9 * * *".into()),
+            next_run_at: 4_000_000_000,
+            payload_text: "synthetic-payload-probe-10001".into(),
+            enabled: true,
+            last_run_at: None,
+            created_at: 100,
+            updated_at: 200,
+        };
+        let value = serde_json::to_value(ReminderMetadata::from_job(job)).expect("metadata json");
+        let object = value.as_object().expect("object");
+        let keys = object
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "conversation_key_masked",
+                "created_at",
+                "cron_expr",
+                "enabled",
+                "id",
+                "last_run_at",
+                "next_run_at",
+                "schedule_kind",
+                "updated_at",
+            ])
+        );
+        assert_eq!(
+            object.get("conversation_key_masked"),
+            Some(&serde_json::json!("<redacted chars=11 bytes=11>"))
+        );
+        assert_eq!(
+            object.get("schedule_kind"),
+            Some(&serde_json::json!("cron"))
+        );
+        let text = value.to_string();
+        for forbidden in [
+            "payload_text",
+            "created_by",
+            "synthetic-payload-probe-10001",
+            "synthetic-creator-probe-10001",
+            "group:10001",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}");
+        }
+    }
     #[test]
     fn patch_preserves_null_false_and_missing_fields() {
         let patch: ConversationPatch = serde_json::from_str(

@@ -9,7 +9,7 @@ use solen_core::{
         ControlAdminPort, ControlAuthPort, ControlFuture, ControlPortError as Error,
         ControlRuntime, ControlStatus, ConversationDetail, ConversationListQuery, ConversationPage,
         ConversationPatch, ConversationRecord, ConversationRepo, MemoryFact, MemoryRepo,
-        ProviderStatus, ReloadResult, ScheduledJob, SecretStore, SecretValue, SummaryWatermark,
+        ProviderStatus, ReloadResult, ReminderMetadata, SecretStore, SecretValue, SummaryWatermark,
         ToolRegistryPort,
     },
 };
@@ -253,12 +253,18 @@ impl ControlAdminPort for ControlFacade {
     fn reminders_enabled(&self) -> bool {
         self.reminders_enabled
     }
-    fn reminders(&self, key: ConversationKey) -> ControlFuture<'_, Vec<ScheduledJob>> {
+    fn reminders(&self, key: ConversationKey) -> ControlFuture<'_, Vec<ReminderMetadata>> {
         Box::pin(async move {
             #[cfg(feature = "reminders")]
             if self.reminders_enabled {
                 use solen_core::ports::ReminderStorePort;
-                return Ok(self.storage.list_jobs_for_conversation(&key).await?);
+                return Ok(self
+                    .storage
+                    .list_jobs_for_conversation(&key)
+                    .await?
+                    .into_iter()
+                    .map(ReminderMetadata::from_job)
+                    .collect());
             }
             drop(key);
             Err(DISABLED)

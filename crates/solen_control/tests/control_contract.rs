@@ -158,6 +158,14 @@ async fn manifest_matches_all_mounted_operations_and_explicit_security() {
     .await;
     assert_eq!(response.status(), 200);
     let doc = body(response).await;
+    assert_eq!(
+        doc.pointer(
+            "/paths/~1api~1v1~1reminders/get/responses/200/content/application~1json/schema/required"
+        )
+        .and_then(Value::as_array)
+        .map(Vec::len),
+        Some(2)
+    );
     assert_eq!(doc.get("openapi"), Some(&json!("3.1.0")));
     assert!(doc.get("security").is_none());
     let paths = doc.get("paths").and_then(Value::as_object).expect("paths");
@@ -177,6 +185,18 @@ async fn manifest_matches_all_mounted_operations_and_explicit_security() {
     }
     assert_eq!(documented.len(), 18);
     assert_eq!(ROUTE_MANIFEST.len(), 18);
+    let reminder_item = doc
+        .pointer(
+            "/paths/~1api~1v1~1reminders/get/responses/200/content/application~1json/schema/properties/items/items",
+        )
+        .expect("reminder item schema");
+    let reminder_fields = reminder_item
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("reminder properties");
+    assert_eq!(reminder_fields.len(), 9);
+    assert!(reminder_fields.get("payload_text").is_none());
+    assert!(reminder_fields.get("created_by").is_none());
     for route in ROUTE_MANIFEST {
         assert!(documented.remove(&(route.path, route.method.as_str().to_ascii_lowercase())));
         let path = route

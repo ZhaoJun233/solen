@@ -640,6 +640,187 @@ async fn runtime_capabilities_and_reminder_scope_follow_both_feature_sets() {
     check(app.request("DELETE", "/reminders"), 501).await;
     app.stop().await;
 }
+const REMINDER_PAYLOAD_PROBE: &str = "synthetic-reminder-payload-probe-10001";
+const REMINDER_CREATOR_PROBE: &str = "synthetic-reminder-creator-probe-10001";
+struct ReminderExpectation<'a> {
+    scope: &'a str,
+    id: &'a str,
+    kind: &'a str,
+    cron: Value,
+    next_run_at: i64,
+    timestamp: i64,
+}
+#[cfg(feature = "reminders")]
+async fn seed_reminder_probes(storage: &SolenStorage) {
+    use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind};
+    for (id, scope, kind, cron, next_run_at, now_unix) in [
+        (
+            "onebot-job",
+            "group:10001",
+            ScheduleKind::Once,
+            None,
+            4_000_000_000,
+            100,
+        ),
+        (
+            "feishu-job",
+            "feishu:group:room",
+            ScheduleKind::Cron,
+            Some("0 9 * * *"),
+            4_000_100_000,
+            200,
+        ),
+    ] {
+        storage
+            .create_job(&NewScheduledJob {
+                id: id.into(),
+                conversation_key: key(scope),
+                created_by: REMINDER_CREATOR_PROBE.into(),
+                schedule_kind: kind,
+                cron_expr: cron.map(str::to_owned),
+                next_run_at,
+                payload_text: REMINDER_PAYLOAD_PROBE.into(),
+                now_unix,
+            })
+            .await
+            .expect("create reminder");
+    }
+}
+async fn assert_reminder_metadata_response(app: &App, expected: &ReminderExpectation<'_>) {
+    let response = app
+        .request(
+            "GET",
+            &format!("/reminders?conversation_key={}", expected.scope),
+        )
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.expect("body");
+    for forbidden in [
+        "payload_text",
+        "created_by",
+        REMINDER_PAYLOAD_PROBE,
+        REMINDER_CREATOR_PROBE,
+        expected.scope,
+    ] {
+        assert!(!text.contains(forbidden), "response leaked {forbidden}");
+    }
+    let body: Value = serde_json::from_str(&text).expect("json");
+    let masked = solen_core::redaction::redact_text_shape(expected.scope);
+    assert_eq!(body.get("conversation_key_masked"), Some(&json!(masked)));
+    let items = body.get("items").and_then(Value::as_array).expect("items");
+    assert_eq!(items.len(), 1);
+    let item = items.first().and_then(Value::as_object).expect("item");
+    let fields = item
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fields,
+        std::collections::BTreeSet::from([
+            "conversation_key_masked",
+            "created_at",
+            "cron_expr",
+            "enabled",
+            "id",
+            "last_run_at",
+            "next_run_at",
+            "schedule_kind",
+            "updated_at",
+        ])
+    );
+    assert_eq!(item.get("id"), Some(&json!(expected.id)));
+    assert_eq!(item.get("conversation_key_masked"), Some(&json!(masked)));
+    assert_eq!(item.get("schedule_kind"), Some(&json!(expected.kind)));
+    assert_eq!(item.get("cron_expr"), Some(&expected.cron));
+    assert_eq!(item.get("next_run_at"), Some(&json!(expected.next_run_at)));
+    assert_eq!(item.get("last_run_at"), Some(&Value::Null));
+    assert_eq!(item.get("enabled"), Some(&json!(true)));
+    assert_eq!(item.get("created_at"), Some(&json!(expected.timestamp)));
+    assert_eq!(item.get("updated_at"), Some(&json!(expected.timestamp)));
+}
+#[tokio::test]
+async fn reminder_metadata_projection_is_redacted_and_channel_scoped() {
+    let dir = TempDir::new().expect("tmp");
+    let mut cfg = config(&dir);
+    let server =
+        prepare_server_with_config_path(&cfg, Arc::new(SystemClock), options(Some(TOKEN)), None)
+            .await
+            .expect("prepare");
+    #[cfg(feature = "reminders")]
+    seed_reminder_probes(server.storage()).await;
+    let app = App::run(server);
+    if cfg!(feature = "reminders") {
+        for expected in [
+            ReminderExpectation {
+                scope: "group:10001",
+                id: "onebot-job",
+                kind: "once",
+                cron: Value::Null,
+                next_run_at: 4_000_000_000,
+                timestamp: 100,
+            },
+            ReminderExpectation {
+                scope: "feishu:group:room",
+                id: "feishu-job",
+                kind: "cron",
+                cron: json!("0 9 * * *"),
+                next_run_at: 4_000_100_000,
+                timestamp: 200,
+            },
+        ] {
+            assert_reminder_metadata_response(&app, &expected).await;
+        }
+        for scope in [
+            "official:group:10001",
+            "OFFICIAL:group:10001",
+            "OfFicial:dm:10001",
+        ] {
+            let denied = check(
+                app.request("GET", &format!("/reminders?conversation_key={scope}")),
+                403,
+            )
+            .await;
+            assert_eq!(
+                denied.pointer("/error/code"),
+                Some(&json!("official_reminder_forbidden"))
+            );
+        }
+    } else {
+        for scope in [
+            "group:10001",
+            "feishu:group:room",
+            "official:group:10001",
+            "OFFICIAL:group:10001",
+        ] {
+            let disabled = check(
+                app.request("GET", &format!("/reminders?conversation_key={scope}")),
+                501,
+            )
+            .await;
+            assert_eq!(
+                disabled.pointer("/error/code"),
+                Some(&json!("feature_disabled"))
+            );
+        }
+    }
+    app.stop().await;
+    cfg.tools.reminders.enabled = false;
+    let app = start(&cfg).await;
+    for scope in ["group:10001", "feishu:group:room", "OFFICIAL:group:10001"] {
+        let disabled = check(
+            app.request("GET", &format!("/reminders?conversation_key={scope}")),
+            501,
+        )
+        .await;
+        assert_eq!(
+            disabled.pointer("/error/code"),
+            Some(&json!("feature_disabled"))
+        );
+    }
+    app.stop().await;
+}
 fn blocking_mcp(dir: &TempDir, port: u16) -> std::path::PathBuf {
     let python = ["python3", "python"]
         .into_iter()

@@ -285,29 +285,6 @@ fn rule_fact_reminder_secret_and_reload_schemas_are_calibrated() {
         &serde_json::json!(["string", "null"])
     );
 
-    let reminders = response_schema(&doc, "/api/v1/reminders", "get", "200");
-    let reminder = pointer(reminders, "/properties/items/items");
-    assert_required_contains(
-        reminder,
-        &[
-            "id",
-            "conversation_key",
-            "created_by",
-            "schedule_kind",
-            "cron_expr",
-            "next_run_at",
-            "payload_text",
-            "enabled",
-            "last_run_at",
-            "created_at",
-            "updated_at",
-        ],
-    );
-    assert_eq!(
-        pointer(reminder, "/properties/schedule_kind/enum"),
-        &serde_json::json!(["once", "cron"])
-    );
-
     let put_secret = response_schema(&doc, "/api/v1/secrets/{name}", "put", "200");
     assert_required_contains(
         put_secret,
@@ -347,6 +324,66 @@ fn rule_fact_reminder_secret_and_reload_schemas_are_calibrated() {
             "internal"
         ])
     );
+}
+
+#[test]
+fn reminder_schema_is_minimal_metadata_without_raw_payload_or_creator() {
+    let doc = document(VERSION);
+    let reminders = response_schema(&doc, "/api/v1/reminders", "get", "200");
+    assert_required_contains(reminders, &["conversation_key_masked", "items"]);
+    assert_eq!(
+        pointer(reminders, "/properties/conversation_key_masked/type"),
+        &Value::from("string")
+    );
+    let reminder = pointer(reminders, "/properties/items/items");
+    assert_required_contains(
+        reminder,
+        &[
+            "id",
+            "conversation_key_masked",
+            "schedule_kind",
+            "cron_expr",
+            "next_run_at",
+            "enabled",
+            "last_run_at",
+            "created_at",
+            "updated_at",
+        ],
+    );
+    let reminder_properties = pointer(reminder, "/properties")
+        .as_object()
+        .expect("reminder properties");
+    assert_eq!(reminder_properties.len(), 9);
+    assert!(reminder_properties.get("payload_text").is_none());
+    assert!(reminder_properties.get("created_by").is_none());
+    assert_eq!(
+        pointer(reminder, "/properties/schedule_kind/enum"),
+        &serde_json::json!(["once", "cron"])
+    );
+    assert_eq!(
+        pointer(reminder, "/properties/cron_expr/type"),
+        &serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        pointer(reminder, "/properties/last_run_at/type"),
+        &serde_json::json!(["integer", "null"])
+    );
+    for status in ["403", "501"] {
+        assert!(
+            doc.pointer(&format!(
+                "/paths/~1api~1v1~1reminders/get/responses/{status}"
+            ))
+            .is_some(),
+            "reminders must document {status}"
+        );
+    }
+    let serialized = doc.to_string();
+    for forbidden in ["payload_text", "created_by"] {
+        assert!(
+            !serialized.contains(forbidden),
+            "OpenAPI document must never expose {forbidden}"
+        );
+    }
 }
 
 #[test]

@@ -149,7 +149,8 @@ async fn handle(
             let q: input::Reminders = input::query(&parts.uri)?;
             check_reminder_scope(&q.conversation_key)?;
             let items = admin.reminders(q.conversation_key.clone()).await?;
-            Ok(Json(json!({"conversation_key":q.conversation_key,"items":items})).into_response())
+            let scope = solen_core::redaction::redact_text_shape(q.conversation_key.as_str());
+            Ok(Json(json!({"conversation_key_masked":scope,"items":items})).into_response())
         }
         Operation::Health | Operation::Ready | Operation::Document => Err(ApiError::invalid()),
     }

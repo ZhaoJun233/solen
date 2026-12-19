@@ -150,14 +150,15 @@ fn success(op: Operation) -> Value {
             "reloaded":flag,"provider_count":integer,"tool_count":integer,
             "mcp_servers_active":integer,"retired_mcp_providers":integer
         })),
-        Operation::Reminders => object(
-            json!({"conversation_key":string,"items":array(object(json!({
-                "id":string,"conversation_key":string,"created_by":string,
+        Operation::Reminders => object(json!({
+            "conversation_key_masked":string,
+            "items":array(object(json!({
+                "id":string,"conversation_key_masked":string,
                 "schedule_kind":{"enum":["once","cron"]},
-                "cron_expr":nullable_string(),"next_run_at":int64(),"payload_text":string,
-                "enabled":flag,"last_run_at":nullable_int64(),"created_at":int64(),"updated_at":int64()
-            })))}),
-        ),
+                "cron_expr":nullable_string(),"next_run_at":int64(),
+                "last_run_at":nullable_int64(),"enabled":flag,"created_at":int64(),"updated_at":int64()
+            })))
+        })),
         Operation::Cancel => object(json!({"id":string,"cancelled":flag})),
     }
 }
