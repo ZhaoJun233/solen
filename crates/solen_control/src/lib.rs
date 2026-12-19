@@ -2,6 +2,7 @@
 //!
 //! Provides `/healthz`, `/readyz` (aggregating live subsystem [`ReadinessProbe`]s), `/metrics`,
 //! and the Fail-Closed `/web/assets/*` 404 `Cache-Control: no-store` anti-CDN-poisoning guardrail.
+//! The optional `web-ui` feature embeds a validated `frontend/dist` under `/ui/` and `/web/assets/*`.
 
 #![cfg_attr(
     not(test),
@@ -20,6 +21,8 @@ mod auth;
 mod error;
 mod input;
 pub mod openapi;
+#[cfg(feature = "web-ui")]
+mod web_ui;
 mod webhook;
 pub use openapi::ROUTE_MANIFEST;
 use solen_core::ports::{ControlAdminPort, ControlAuthPort, MetricsAuthMode};
@@ -143,6 +146,12 @@ impl ControlPlaneState {
     ) -> Result<Self, solen_core::config::ConfigError> {
         let path = port.mount_path();
         solen_core::config::validate_channel_mount_path(path)?;
+        #[cfg(feature = "web-ui")]
+        if web_ui_mount_conflict(path) {
+            return Err(solen_core::config::ConfigError::InvalidChannelSetting {
+                detail: "webhook mount conflicts with embedded web UI".into(),
+            });
+        }
         if self.webhooks.iter().any(|p| p.mount_path() == path)
             || self
                 .reverse_ws
@@ -231,6 +240,16 @@ struct ReadyResponse {
     components: BTreeMap<&'static str, bool>,
 }
 
+/// Returns `true` when a custom channel mount path collides with an embedded web UI route.
+#[must_use]
+pub fn web_ui_mount_conflict(path: &str) -> bool {
+    path == "/ui"
+        || path == "/ui/"
+        || path.starts_with("/ui/")
+        || path == "/web/assets"
+        || path.starts_with("/web/assets/")
+}
+
 /// Builds the Axum control-plane router with observability endpoints, optional authenticated
 /// reverse `WebSocket` channel ingress, and strict cache headers.
 pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Router {
@@ -243,7 +262,14 @@ pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Route
             axum::middleware::from_fn_with_state(state.clone(), auth::require_control_bearer),
         ),
     };
-    let mut router = Router::new().route("/web/assets/{*path}", get(missing_web_asset));
+    let mut router = Router::new();
+    #[cfg(not(feature = "web-ui"))]
+    {
+        router = router
+            .route("/web/assets", get(missing_web_asset))
+            .route("/web/assets/", get(missing_web_asset))
+            .route("/web/assets/{*path}", get(missing_web_asset));
+    }
     for route in ROUTE_MANIFEST.iter().filter(|route| route.public()) {
         router = router.route(
             route.path,
@@ -260,13 +286,22 @@ pub fn build_router(state: ControlPlaneState, metrics: MetricsProvider) -> Route
         router = router.route(&mount_path, get(reverse_ws_upgrade));
     }
 
-    router
+    let core = router
         .merge(webhook::webhook_router(&state))
         .merge(api::router(&state))
         .fallback(api::missing)
         .with_state(state)
         .merge(metrics_router)
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new());
+    #[cfg(feature = "web-ui")]
+    {
+        // Merged after the compression layer so embedded assets negotiate gzip themselves.
+        core.merge(web_ui::router())
+    }
+    #[cfg(not(feature = "web-ui"))]
+    {
+        core
+    }
 }
 
 #[derive(Deserialize)]
@@ -430,6 +465,7 @@ async fn readyz(State(state): State<ControlPlaneState>) -> Response {
 }
 
 /// Preserves the anti-CDN-poisoning invariant: missing `/web/assets/*` never falls back to HTML.
+#[cfg(not(feature = "web-ui"))]
 async fn missing_web_asset() -> Response {
     no_store_response(StatusCode::NOT_FOUND, "not found")
 }

@@ -25,7 +25,7 @@
 
 - **轻量单二进制守护进程（`solend`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8`、SeaORM `2`（SQLite WAL）与按需引入的 `AsterForge` 通用服务原语（`runtime`、`logging`、`panic`、`observability`、`metrics`、`utils`），目标常驻 RSS `< 35–50 MiB`。
 - **默认 Fail-Closed 与编译期护栏**：默认仅绑定回环地址，内置三级权限（`Owner` / `Admin` / `Member` + `Blocked`）读写分离与 `official:` 信任域隔离；全仓零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`，并通过 `scripts/check-crate-layers.py` 自动守卫 9-Crate 单向无环分层。
-- **彻底无头控制面（`/api/v1/*`）**：零前端代码包袱，提供 `/healthz` `/readyz` `/metrics`、平台验签回调与极简 `/api/v1/*` 管理接口，保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。
+- **默认完全无头（`/api/v1/*`）**：默认与 `minimal` 构建不编译前端、不嵌入静态资产、不引入 Node/Vite 构建依赖，提供 `/healthz` `/readyz` `/metrics`、平台验签回调与极简 `/api/v1/*` 管理接口，保留 `/web/assets/*` 缺失即 `404 no-store` 护栏；另提供显式 opt-in 的 `web-ui` 特性变体（`web` / `web-minimal`），以 `/ui/` 挂载轻量同源控制台，详见 [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md)。
 - **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选核心工具（`websearch`、`fetch_doc`、独立可选 `reminder`）+ SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
 - **精选核心数据只读迁移**：`solen migrate-from-botagent` 严格只读导入历史 `botagent.db` 核心 Bot 数据与 `.env`，绝不原地修改旧库。
 
@@ -51,6 +51,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 ## 文档导航
 
 - [纯净 Bot 助手架构正式规划（v1.0）](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
+- [RFC 0003：Solen 可选 Web UI 变体](docs/rfcs/0003-solen-optional-web-ui.md)
 - [RFC 0002：纯净 Bot 助手架构优化与范围收敛](docs/rfcs/0002-solen-pure-bot-architecture.md)
 - [RFC 0001：Phase 0 历史架构基线](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Solen 品牌与视觉规范](docs/brand/BRAND-GUIDE.md)

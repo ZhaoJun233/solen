@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Solen's strict acyclic 9-crate layer boundaries and non-test panic guards."""
+"""Enforce Solen's strict acyclic 9-crate layer boundaries, build-script guards and panic guards."""
 
 from __future__ import annotations
 
@@ -80,6 +80,21 @@ CFG_ATTR_GUARD_BODY_PATTERN = re.compile(
 )
 
 SUPPRESSION_CALL_PATTERN = re.compile(r"\b(?:r#)?(?:allow|expect|warn)\s*\(")
+
+# Build-script guard constants.
+BUILD_SCRIPT_TARGET_KINDS: frozenset[str] = frozenset({"custom-build"})
+# `crates/<pkg>` sits two levels below the workspace root; deeper `..` traversal escapes it.
+MAX_BUILD_SCRIPT_PARENT_DEPTH = 2
+WORKSPACE_CRATE_DIRS: frozenset[str] = frozenset(LAYERS)
+PROCESS_SPAWN_PATTERN = re.compile(
+    r"\b(?:std\s*::\s*)?process\s*::\s*Command\b"
+    r"|\bprocess\s*::\s*\{[^}]*\bCommand\b"
+    r"|\bCommand\s*::\s*new\s*\("
+)
+NETWORK_IO_PATTERN = re.compile(
+    r"\bstd\s*::\s*net\b|\btokio\s*::\s*net\b|\b(?:reqwest|ureq)\b"
+)
+ABSOLUTE_HOST_PATH_PATTERN = re.compile(r"^(?:[A-Za-z]:[\\/]|//)")
 
 
 def _normalize_lint_path(raw: str) -> str:
@@ -221,6 +236,83 @@ def strip_rust_comments_and_strings(source: str) -> str:
     return "".join(out)
 
 
+def extract_rust_string_literals(source: str) -> list[str]:
+    """Collect normal, byte, c-string and raw literal bodies while skipping comments."""
+    if source.startswith("\ufeff"):
+        source = source[1:]
+
+    literals: list[str] = []
+    i = 0
+    n = len(source)
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and source[i] == "/" and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and source[i] == "*" and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        raw_match = _match_raw_string_prefix(source, i)
+        if raw_match is not None:
+            cursor, hashes = raw_match
+            closing = '"' + ("#" * hashes)
+            end = source.find(closing, cursor)
+            if end == -1:
+                break
+            literals.append(source[cursor:end])
+            i = end + len(closing)
+            continue
+
+        if ch == '"' or (
+            ch in ("b", "c")
+            and nxt == '"'
+            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            if ch in ("b", "c"):
+                i += 1
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                current = source[i]
+                if current == "\\" and i + 1 < n:
+                    buf.append(source[i : i + 2])
+                    i += 2
+                    continue
+                if current == '"':
+                    i += 1
+                    break
+                buf.append(current)
+                i += 1
+            literals.append("".join(buf))
+            continue
+
+        char_end = _match_char_literal(source, i)
+        if char_end is not None:
+            i = char_end
+            continue
+
+        i += 1
+
+    return literals
+
+
 def extract_crate_prologue_inner_attributes(stripped: str) -> list[str]:
     """Extract only top-level crate `#![...]` attribute bodies before the first item or block."""
     attrs: list[str] = []
@@ -323,8 +415,79 @@ def check_crate_root_source(
     return violations
 
 
+def scan_build_script_path_literal(
+    pkg_name: str, build_path: str, literal: str
+) -> list[str]:
+    """Reject absolute host paths, workspace-root escapes, and sibling crate path references."""
+    normalized = literal.replace("\\", "/")
+    if ABSOLUTE_HOST_PATH_PATTERN.match(normalized):
+        return [
+            f"build script {pkg_name} ({build_path}) embeds absolute host path literal: "
+            f"{literal!r}"
+        ]
+
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    violations: list[str] = []
+    if ".." in parts:
+        parent_steps = sum(1 for part in parts if part == "..")
+        if parent_steps > MAX_BUILD_SCRIPT_PARENT_DEPTH:
+            violations.append(
+                f"build script {pkg_name} ({build_path}) path literal escapes workspace root: "
+                f"{literal!r}"
+            )
+    if len(parts) > 1 or ".." in parts:
+        for part in parts:
+            if part in WORKSPACE_CRATE_DIRS and part != pkg_name:
+                violations.append(
+                    f"build script {pkg_name} ({build_path}) path literal references another "
+                    f"workspace crate directory '{part}': {literal!r}"
+                )
+                break
+    return violations
+
+
+def check_build_script_source(pkg_name: str, build_path: str, source: str) -> list[str]:
+    """Audit a crate build script against layer, process/network and path boundaries."""
+    if pkg_name not in LAYERS:
+        return []
+    violations: list[str] = []
+
+    # L0 crates are pure DTO/port definitions and must not carry build-time codegen or IO.
+    if LAYERS[pkg_name] == 0:
+        return [f"layer 0 crate {pkg_name} must not define a build script ({build_path})"]
+
+    stripped = strip_rust_comments_and_strings(source)
+    violations.extend(scan_forbidden_suppressions(pkg_name, build_path, source))
+
+    if PROCESS_SPAWN_PATTERN.search(stripped):
+        violations.append(
+            f"build script {pkg_name} ({build_path}) must not spawn external processes or "
+            "package managers (npm/node)"
+        )
+    if NETWORK_IO_PATTERN.search(stripped):
+        violations.append(f"build script {pkg_name} ({build_path}) must not use network APIs")
+
+    allowed = ALLOWED_DEPS[pkg_name]
+    for dep_name in sorted(LAYERS):
+        if dep_name == pkg_name or dep_name in allowed:
+            continue
+        if re.search(rf"\b{re.escape(dep_name)}\b", stripped):
+            violations.append(
+                f"build script {pkg_name} ({build_path}) references forbidden workspace crate "
+                f"'{dep_name}' (L{LAYERS[dep_name]})"
+            )
+
+    seen_literals: set[str] = set()
+    for literal in extract_rust_string_literals(source):
+        if literal in seen_literals:
+            continue
+        seen_literals.add(literal)
+        violations.extend(scan_build_script_path_literal(pkg_name, build_path, literal))
+    return violations
+
+
 def validate_metadata(meta: dict[str, Any], *, check_sources: bool = True) -> list[str]:
-    """Validate workspace layer DAG rules, crate-prologue panic guards, and src/ suppressions."""
+    """Validate workspace layer DAG rules, build scripts, panic guards, and src/ suppressions."""
     workspace_packages = {pkg["name"]: pkg for pkg in meta.get("packages", [])}
     violations: list[str] = []
 
@@ -390,6 +553,32 @@ def validate_metadata(meta: dict[str, Any], *, check_sources: bool = True) -> li
                     violations.extend(
                         scan_forbidden_suppressions(pkg_name, str(rs_file), source)
                     )
+
+        # Audit build scripts, which live at the crate root rather than under `src/`.
+        build_script_paths: list[pathlib.Path] = []
+        for target in pkg.get("targets", []):
+            kinds = set(target.get("kind", []))
+            if not (kinds & BUILD_SCRIPT_TARGET_KINDS):
+                continue
+            src_path = target.get("src_path")
+            if not src_path:
+                continue
+            resolved_build = pathlib.Path(src_path).resolve()
+            if resolved_build not in build_script_paths:
+                build_script_paths.append(resolved_build)
+        if manifest_path:
+            default_build = (pathlib.Path(manifest_path).resolve().parent / "build.rs").resolve()
+            if default_build.is_file() and default_build not in build_script_paths:
+                build_script_paths.append(default_build)
+        for resolved_build in build_script_paths:
+            try:
+                build_source = resolved_build.read_text(encoding="utf-8")
+            except OSError as exc:
+                violations.append(f"unable to read build script {resolved_build}: {exc}")
+                continue
+            violations.extend(
+                check_build_script_source(pkg_name, str(resolved_build), build_source)
+            )
 
     return violations
 

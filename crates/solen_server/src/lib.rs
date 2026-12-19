@@ -469,6 +469,8 @@ async fn prepare(
     synthetic: Synthetic,
 ) -> Result<PreparedServer, ServerError> {
     config.validate_with_policy(PortPolicy::AllowEphemeral)?;
+    #[cfg(feature = "web-ui")]
+    validate_web_ui_mounts(config)?;
     let storage =
         SolenStorage::open_with_options(&config.storage, Arc::clone(&time_source), storage_options)
             .await?;
@@ -570,6 +572,22 @@ async fn prepare(
         local_channel,
         shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
     })
+}
+
+#[cfg(feature = "web-ui")]
+fn validate_web_ui_mounts(config: &SolenConfig) -> Result<(), ConfigError> {
+    for path in [
+        config.channels.feishu.webhook_path.as_str(),
+        config.channels.qq_official.webhook_path.as_str(),
+        config.channels.onebot_v11.reverse_ws_path.as_str(),
+    ] {
+        if solen_control::web_ui_mount_conflict(path) {
+            return Err(ConfigError::InvalidChannelSetting {
+                detail: "channel mount path conflicts with embedded web UI".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn require_credential(

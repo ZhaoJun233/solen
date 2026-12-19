@@ -142,6 +142,15 @@ fn parameter(op: Operation, name: &str) -> Value {
         "muted" => json!({"type":"boolean"}),
         "channel" => json!({"enum":["qq_private","qq_official","feishu","local"]}),
         "domain" => json!({"enum":["private","official"]}),
+        "key" => json!({"type":"string","minLength":1,"maxLength":256,"x-utf8-max-bytes":256}),
+        "name" => json!({"type":"string","minLength":1,"maxLength":128,"x-utf8-max-bytes":128}),
+        "scope_key" | "conversation_key" => {
+            json!({"type":"string","minLength":1,"maxLength":256,"x-utf8-max-bytes":256})
+        }
+        "principal_id" | "id" => {
+            json!({"type":"string","minLength":1,"maxLength":128,"x-unicode-max-scalars":128})
+        }
+        "q" => json!({"type":"string","maxLength":256,"x-utf8-max-bytes":256}),
         _ => json!({"type":"string"}),
     };
     json!({"name":name,"in":location,"required":required,"schema":schema})
@@ -150,13 +159,21 @@ fn request_schema(op: Operation) -> Value {
     let (properties, required) = match op {
         Operation::Patch => {
             return json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{
-                "muted":{"type":["boolean","null"]},"persona_id":{"type":["string","null"],"maxLength":128},"model_override":{"type":["string","null"],"maxLength":128},
-                "pacing":{"type":["object","null"],"additionalProperties":false,"properties":{
+                "muted":{"type":["boolean","null"],"description":"true mutes; null clears back to false."},
+                "persona_id":{"type":["string","null"],"maxLength":128,"x-unicode-max-scalars":128,"description":"Up to 128 Unicode scalars without control characters; null clears."},
+                "model_override":{"type":["string","null"],"maxLength":128,"x-unicode-max-scalars":128,"description":"Up to 128 Unicode scalars without control characters; null clears."},
+                "pacing":{"type":["object","null"],"additionalProperties":false,"description":"Whole-object replacement (not a sub-field merge); null resets pacing.","properties":{
                     "debounce_ms":{"type":"integer","minimum":0,"maximum":5000},"debounce_max_messages":{"type":"integer","minimum":1,"maximum":32},"interjection_enabled":{"type":"boolean"},"interjection_probability":{"type":"integer","minimum":0,"maximum":20},"interjection_cooldown_secs":{"type":"integer","minimum":30}}}
             }});
         }
         Operation::PutRule => (
-            json!({"scope_key":{"type":"string"},"principal_id":{"type":"string","maxLength":128},"role":{"enum":["owner","admin","member","blocked"],"description":"For official: scopes (case-insensitive), only member or blocked is allowed and direct_allowlisted must be false."},"direct_allowlisted":{"type":"boolean"},"allowed_tools":{"type":"array","description":"For official: scopes every tool must be registered and read-only.","maxItems":64,"items":{"type":"string"}}}),
+            json!({
+                "scope_key":{"type":"string","minLength":1,"maxLength":256,"x-utf8-max-bytes":256,"description":"Valid conversation key or '*' for the global default."},
+                "principal_id":{"type":"string","minLength":1,"maxLength":128,"x-unicode-max-scalars":128,"description":"1..128 Unicode scalars without whitespace or control characters; '*' is distinct from a concrete principal."},
+                "role":{"enum":["owner","admin","member","blocked"],"description":"For official: scopes (case-insensitive), only member or blocked is allowed and direct_allowlisted must be false."},
+                "direct_allowlisted":{"type":"boolean"},
+                "allowed_tools":{"type":"array","description":"For official: scopes every tool must be registered and read-only; global '*' scopes cannot be direct-allowlisted.","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$"}}
+            }),
             json!([
                 "scope_key",
                 "principal_id",
@@ -166,7 +183,7 @@ fn request_schema(op: Operation) -> Value {
             ]),
         ),
         Operation::PutSecret => (
-            json!({"value":{"type":"string","minLength":1,"maxLength":8192,"writeOnly":true}}),
+            json!({"value":{"type":"string","minLength":1,"maxLength":8192,"x-utf8-max-bytes":8192,"writeOnly":true,"description":"1..8192 UTF-8 bytes without NUL; write-only."}}),
             json!(["value"]),
         ),
         Operation::Clear

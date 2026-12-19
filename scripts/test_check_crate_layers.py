@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import tempfile
 import unittest
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "check-crate-layers.py"
@@ -295,6 +296,204 @@ const FAKE_RAW: &str = r##"#![cfg_attr(not(test), forbid(clippy::unwrap_used, cl
 '''
         violations_raw = MOD.check_crate_root_source("solen_core", "src/lib.rs", spoofed_raw)
         self.assertEqual(len(violations_raw), 1)
+
+    def test_build_dependency_on_forbidden_layer_is_rejected(self) -> None:
+        meta = {
+            "packages": [
+                make_pkg("solen_core", []),
+                make_pkg("solen_storage", [("solen_core", None)]),
+                make_pkg("solen_control", [("solen_core", None), ("solen_storage", "build")]),
+            ]
+        }
+        violations = MOD.validate_metadata(meta, check_sources=False)
+        self.assertTrue(any("solen_control (L2) -> solen_storage (L1)" in v for v in violations))
+
+        allowed = {
+            "packages": [
+                make_pkg("solen_core", []),
+                make_pkg("solen_control", [("solen_core", None)]),
+                make_pkg(
+                    "solen_server",
+                    [("solen_core", None), ("solen_control", "build")],
+                ),
+            ]
+        }
+        self.assertEqual(MOD.validate_metadata(allowed, check_sources=False), [])
+
+    def test_l2_control_build_script_asset_pipeline_passes(self) -> None:
+        build_script = r'''
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    // Comments may mention npm, std::process::Command or ../../../etc/passwd safely.
+    println!("cargo:rerun-if-changed=../../frontend/dist/index.html");
+    let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let dist = PathBuf::from(manifest).join("../../frontend/dist");
+    let _ = fs::read(dist.join("index.html"));
+    let own_manifest = "../../crates/solen_control/build.rs";
+    let route = "/web/assets/";
+    println!("cargo:warning=run npm run build in frontend if assets are missing");
+    let _ = (own_manifest, route);
+}
+'''
+        self.assertEqual(
+            MOD.check_build_script_source(
+                "solen_control", "crates/solen_control/build.rs", build_script
+            ),
+            [],
+        )
+
+    def test_l0_build_script_is_rejected(self) -> None:
+        violations = MOD.check_build_script_source("solen_core", "build.rs", "fn main() {}\n")
+        self.assertEqual(len(violations), 1)
+        self.assertIn("layer 0 crate solen_core must not define a build script", violations[0])
+
+    def test_build_script_forbidden_workspace_crate_reference_is_rejected(self) -> None:
+        cases = [
+            ("solen_control", "use solen_storage::Db;\nfn main() {}\n", "solen_storage"),
+            ("solen_control", "extern crate solen_engine;\nfn main() {}\n", "solen_engine"),
+            ("solen_engine", "use solen_control::api;\nfn main() {}\n", "solen_control"),
+            ("solen_storage", "use solen_providers::client;\nfn main() {}\n", "solen_providers"),
+            ("solen_control", "use solen_core::error;\nfn main() {}\n", None),
+        ]
+        for pkg_name, source, forbidden in cases:
+            violations = MOD.check_build_script_source(pkg_name, "build.rs", source)
+            if forbidden is None:
+                self.assertEqual(violations, [])
+            else:
+                self.assertTrue(
+                    any(
+                        f"references forbidden workspace crate '{forbidden}'" in v
+                        for v in violations
+                    ),
+                    f"expected forbidden crate rejection for {pkg_name}: {source}",
+                )
+
+    def test_build_script_process_and_package_manager_spawn_is_rejected(self) -> None:
+        cases = [
+            'use std::process::Command;\nfn main() { let _ = Command::new("npm"); }\n',
+            'fn main() { let _ = std::process::Command::new("node"); }\n',
+            (
+                "use std::process::{self, Command};\n"
+                'fn main() { let _ = process::Command::new("pnpm"); }\n'
+            ),
+            (
+                "use std::process::{self, Command as C};\n"
+                'fn main() { let _ = C::new("yarn"); }\n'
+            ),
+        ]
+        for source in cases:
+            violations = MOD.check_build_script_source("solen_control", "build.rs", source)
+            self.assertTrue(
+                any("must not spawn external processes" in v for v in violations),
+                f"expected process spawn rejection: {source}",
+            )
+
+    def test_build_script_network_and_path_boundary_violations_are_rejected(self) -> None:
+        network_source = "use std::net::TcpStream;\nfn main() { let _ = TcpStream::connect; }\n"
+        network_violations = MOD.check_build_script_source(
+            "solen_control", "build.rs", network_source
+        )
+        self.assertTrue(any("must not use network APIs" in v for v in network_violations))
+
+        cases = [
+            (
+                r'fn main() { let _ = "../../../etc/passwd"; }',
+                "path literal escapes workspace root",
+            ),
+            (
+                r'fn main() { let _ = "../solen_storage/src/lib.rs"; }',
+                "references another workspace crate directory 'solen_storage'",
+            ),
+            (
+                r'fn main() { let _ = "crates/solen_engine/src/lib.rs"; }',
+                "references another workspace crate directory 'solen_engine'",
+            ),
+            (
+                r'fn main() { let _ = r"C:\tools\asset.bin"; }',
+                "absolute host path literal",
+            ),
+            (
+                r'fn main() { let _ = "//server/share/assets"; }',
+                "absolute host path literal",
+            ),
+            (
+                r'fn main() { let _ = r#"../../solen_providers/src/lib.rs"#; }',
+                "references another workspace crate directory 'solen_providers'",
+            ),
+        ]
+        for source, expected in cases:
+            violations = MOD.check_build_script_source("solen_control", "build.rs", source)
+            self.assertTrue(
+                any(expected in v for v in violations),
+                f"expected {expected!r} for: {source}",
+            )
+
+    def test_build_script_comment_and_inert_string_do_not_false_positive(self) -> None:
+        source = r'''
+// std::process::Command::new("npm"); "../../../etc/passwd"; use solen_storage::Db;
+/* std::net::TcpStream; ../solen_engine/src */
+const HINT: &str = "run npm install in frontend";
+fn main() { let _ = HINT; }
+'''
+        self.assertEqual(
+            MOD.check_build_script_source("solen_control", "build.rs", source),
+            [],
+        )
+
+    def test_validate_metadata_scans_custom_build_target_and_default_build_rs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            crate_dir = pathlib.Path(tmp) / "crates" / "solen_control"
+            src_dir = crate_dir / "src"
+            src_dir.mkdir(parents=True)
+            lib_rs = src_dir / "lib.rs"
+            lib_rs.write_text(VALID_FORBID_HEADER, encoding="utf-8")
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text('[package]\nname = "solen_control"\n', encoding="utf-8")
+            build_rs = crate_dir / "build.rs"
+            build_rs.write_text(
+                'fn main() { println!("cargo:rerun-if-changed=../../frontend/dist/index.html"); }\n',
+                encoding="utf-8",
+            )
+            meta = {
+                "packages": [
+                    {
+                        "name": "solen_control",
+                        "dependencies": [{"name": "solen_core", "kind": None}],
+                        "targets": [
+                            {"kind": ["lib"], "src_path": str(lib_rs)},
+                            {"kind": ["custom-build"], "src_path": str(build_rs)},
+                        ],
+                        "manifest_path": str(manifest),
+                    }
+                ]
+            }
+            self.assertEqual(MOD.validate_metadata(meta, check_sources=True), [])
+
+            build_rs.write_text(
+                'fn main() { let _ = std::process::Command::new("npm"); }\n',
+                encoding="utf-8",
+            )
+            violations = MOD.validate_metadata(meta, check_sources=True)
+            self.assertTrue(any("must not spawn external processes" in v for v in violations))
+
+            # Fallback discovery still catches build.rs when metadata omits a custom-build target.
+            meta["packages"][0]["targets"] = [{"kind": ["lib"], "src_path": str(lib_rs)}]
+            fallback_violations = MOD.validate_metadata(meta, check_sources=True)
+            self.assertTrue(
+                any("must not spawn external processes" in v for v in fallback_violations)
+            )
+
+            build_rs.write_text(
+                '#[allow(clippy::unwrap_used, reason = "bypass")]\nfn main() {}\n',
+                encoding="utf-8",
+            )
+            suppression_violations = MOD.validate_metadata(meta, check_sources=True)
+            self.assertTrue(
+                any("suppresses protected panic lints" in v for v in suppression_violations)
+            )
 
 
 if __name__ == "__main__":

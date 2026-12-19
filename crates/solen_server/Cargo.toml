@@ -22,6 +22,7 @@ reminders = [
     "solen_plugins/reminders",
     "solen_engine/reminders",
 ]
+web-ui = ["solen_control/web-ui"]
 
 [dependencies]
 aster_forge_logging.workspace = true

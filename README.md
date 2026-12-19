@@ -26,7 +26,7 @@
 - **Two lean binaries (`solend` + `solen`)** built on Rust Edition 2024 (`MSRV 1.95.0`), Axum `0.8`, SeaORM `2` (SQLite WAL), and selective product-neutral primitives from `AsterForge` (`runtime`, `logging`, `panic`, `observability`, `metrics`, `utils`).
 - **Fail-Closed by default**: loopback bind by default, three-tier RBAC (`Owner` / `Admin` / `Member` + explicit `Blocked`) with read/write tool gating, strict `official:` trust-domain isolation, and compile-time zero-`unsafe` / zero-panic workspace lint floor.
 - **9-crate acyclic layered workspace**: strict Layer 0 → Layer 3 boundaries (with isolated Layer 1 `solen_providers` and zero-IO Layer 2 `solen_engine`) enforced automatically in CI via `scripts/check-crate-layers.py`.
-- **Headless control plane (`/api/v1/*`)**: zero frontend bundle, `/healthz` / `/readyz` / `/metrics` + concise REST admin endpoints + OpenAPI 3.1, preserving `/web/assets/*` `404 no-store` guardrails.
+- **Headless by default (`/api/v1/*`)**: default and `minimal` builds ship zero frontend bundle, no Node/Vite build, and no embedded assets; `/healthz` / `/readyz` / `/metrics` + concise REST admin endpoints + OpenAPI 3.1, preserving `/web/assets/*` `404 no-store` guardrails. An explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) serves a lightweight same-origin console at `/ui/` under [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md).
 - **Native Rust tools + standard MCP**: focused built-in tools (`websearch`, `fetch_doc`, optional `reminder`) and SSRF-guarded Streamable HTTP / optional stdio MCP behind a single `ToolProvider` abstraction.
 - **Selective read-only legacy migration**: `solen migrate-from-botagent` reads legacy `botagent.db` (`v20`) in strict read-only mode to import core bot data without mutating source files.
 
@@ -66,6 +66,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 ## Documentation
 
 - [Pure Bot Architecture Plan (v1.0)](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
+- [RFC 0003: Optional `web-ui` Variant](docs/rfcs/0003-solen-optional-web-ui.md)
 - [RFC 0002: Pure Bot Assistant Architecture](docs/rfcs/0002-solen-pure-bot-architecture.md)
 - [RFC 0001: Historical Phase 0 Baseline](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Brand & Visual Guide](docs/brand/BRAND-GUIDE.md)

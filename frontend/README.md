@@ -1,8 +1,18 @@
-# Solen 无头控制面说明（零前端代码）
+# Solen 可选 Web UI 变体说明
 
-根据 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) 已锁定的核心架构决策，Solen 定位为**彻底无头的纯净 Bot 助手**，**不迁入或维护前端 Web 控制台代码**。
+依据 [RFC 0003](../docs/rfcs/0003-solen-optional-web-ui.md)（限定修订 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) §2.1），Solen 的默认构建与 `--no-default-features`（`minimal`）构建**保持完全无头**：不编译前端、不嵌入静态资产、不引入 Node/Vite 构建或联网依赖。
 
-## 保留的安全边界
-- 运维与交互入口统一收敛为声明式 `config.toml`、`solen` CLI 与极简 `/api/v1/*` HTTP 管理接口（默认仅绑定 `127.0.0.1:18245`）；
-- `solen_control` 永久保留 `/web/assets/{*path}` 缺失即返回 `404` + `Cache-Control: no-store` 护栏，避免在反代或未来挂载静态资源时发生缓存投毒；
-- 本目录仅保留本说明文件作为架构决策记录，不引入 Node/Vite/Playwright 前端构建链。
+前端仅作为**显式 opt-in** 的 `web-ui` feature 变体（`web` / `web-minimal`）交付物，在启用时挂载于 `/ui/`，并采用 Hash 路由与确定性静态资产处理器 `/web/assets/{*path}`。
+
+## 首版边界
+
+- **不展示长期记忆正文**：不提供 `/api/v1/memory/facts` 入口，浏览器端零请求、零接收长期事实正文。
+- **提醒仅消费服务端最小脱敏元数据投影**：禁止接收 `payload_text` 与 `created_by` 原文；投影未就绪时自动延后或隐藏提醒明细。
+- **不新增工具目录接口**：官方域（`official:`，ASCII 大小写无关）已有工具仅只读展示与移除，不提供网页端未验证新增。
+- **三通道互相隔离**：OneBot、飞书与 QQ 官方按通道独立展示与筛选，不出现「私域」标识；`official:` 强防护策略零退化。
+- **保留的安全边界**：同源调用、令牌仅驻留内存、严格 CSP、无在线聊天/消息回放、无插件市场、无在线改写静态配置、无浏览器端自运维/自重启；`solen_control` 永久保留 `/web/assets/*` 缺失即 `404` + `Cache-Control: no-store` 护栏。
+
+## 构建纪律
+
+- 前端构建链、OpenAPI 快照与契约校准、四变体矩阵及部署文档按既定分批门禁分别落地；本目录在对应批次开始前仅保留本说明。
+- `solen_control` 的 `build.rs` 禁止调用 `npm`/`node` 或任何包管理器；未启用 `web-ui` 时不读取 `dist/`，启用时校验清单哈希与路径边界，失败即中止编译。

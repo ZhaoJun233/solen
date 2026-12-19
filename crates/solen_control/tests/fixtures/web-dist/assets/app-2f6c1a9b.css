@@ -1,0 +1,9 @@
+:root {
+  color-scheme: light dark;
+  --solen-bg-surface: #ffffff;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}

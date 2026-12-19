@@ -1,10 +1,22 @@
 use super::Operation;
 use serde_json::{Map, Value, json};
 
-fn object(properties: Value) -> Value {
+fn object_with_required(properties: Value, required: &[&str]) -> Value {
     Value::Object(Map::from_iter([
         ("type".into(), json!("object")),
         ("properties".into(), properties),
+        ("required".into(), json!(required)),
+    ]))
+}
+fn object(properties: Value) -> Value {
+    let required = properties
+        .as_object()
+        .map(|map| map.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    Value::Object(Map::from_iter([
+        ("type".into(), json!("object")),
+        ("properties".into(), properties),
+        ("required".into(), json!(required)),
     ]))
 }
 fn array(items: Value) -> Value {
@@ -13,12 +25,59 @@ fn array(items: Value) -> Value {
         ("items".into(), items),
     ]))
 }
+fn int64() -> Value {
+    json!({"type":"integer","format":"int64"})
+}
+fn nullable_int64() -> Value {
+    json!({"type":["integer","null"],"format":"int64"})
+}
+fn nullable_string() -> Value {
+    json!({"type":["string","null"]})
+}
+fn channel_kind() -> Value {
+    json!({"enum":["qq_private","qq_official","feishu","local"]})
+}
+fn role() -> Value {
+    json!({"enum":["owner","admin","member","blocked"]})
+}
 fn conversation() -> Value {
+    object_with_required(
+        json!({
+            "conversation_key":{"type":"string"},
+            "channel_kind":channel_kind(),
+            "title_masked":{"type":"string"},
+            "persona_id":nullable_string(),
+            "model_override":nullable_string(),
+            "pacing_json":{"type":"string","description":"Optional serialized ConversationPacingOverride JSON string; omitted when unset."},
+            "muted":{"type":"boolean"},
+            "last_active_unix":int64()
+        }),
+        &[
+            "conversation_key",
+            "channel_kind",
+            "title_masked",
+            "persona_id",
+            "model_override",
+            "muted",
+            "last_active_unix",
+        ],
+    )
+}
+fn health() -> Value {
     object(json!({
-        "conversation_key":{"type":"string"},"channel_kind":{"type":"string"},
-        "title_masked":{"type":"string"},"persona_id":{"type":["string","null"]},
-        "model_override":{"type":["string","null"]},"pacing_json":{"type":"string"},
-        "muted":{"type":"boolean"},"last_active_unix":{"type":"integer","format":"int64"}
+        "status":{"const":"ok"},
+        "service":{"type":"string"},
+        "version":{"type":"string"},
+        "timestamp_unix":int64()
+    }))
+}
+fn ready() -> Value {
+    object(json!({
+        "status":{"enum":["ready","not_ready"]},
+        "service":{"type":"string"},
+        "version":{"type":"string"},
+        "timestamp_unix":int64(),
+        "components":{"type":"object","additionalProperties":{"type":"boolean"}}
     }))
 }
 fn status() -> Value {
@@ -30,14 +89,15 @@ fn status() -> Value {
         "backpressure":object(json!({"dropped_turns":counter,"mailbox_full":counter}))
     }));
     let provider = object(json!({
-        "id":{"type":"string"},"kind":{"type":"string"},"default_model":{"type":"string"},
-        "priority":counter,"supports_vision":{"type":"boolean"},
+        "id":{"type":"string"},"kind":{"enum":["openai_compatible","anthropic","gemini"]},
+        "default_model":{"type":"string"},
+        "priority":{"type":"integer","minimum":0},"supports_vision":{"type":"boolean"},
         "circuit_state":{"enum":["closed","open","half_open","unknown"]}
     }));
     object(json!({
-        "service":{"const":"solend"},"version":{"type":"string"},"timestamp_unix":{"type":"integer"},
+        "service":{"const":"solend"},"version":{"type":"string"},"timestamp_unix":int64(),
         "ready":{"type":"boolean"},"components":components,"runtime":runtime,
-        "channels":array(object(json!({"kind":{"type":"string"},"label":{"type":"string"}}))),
+        "channels":array(object(json!({"kind":channel_kind(),"label":{"type":"string"}}))),
         "providers":array(provider)
     }))
 }
@@ -46,40 +106,45 @@ fn success(op: Operation) -> Value {
     let integer = json!({"type":"integer"});
     let flag = json!({"type":"boolean"});
     match op {
-        Operation::Health | Operation::Ready => object(
-            json!({"status":string,"service":string,"version":string,"timestamp_unix":integer,"components":{"type":"object","additionalProperties":flag}}),
-        ),
-        Operation::Document => {
-            object(json!({"openapi":{"const":"3.1.0"},"paths":{"type":"object"}}))
-        }
+        Operation::Health => health(),
+        Operation::Ready => ready(),
+        Operation::Document => object(json!({
+            "openapi":{"const":"3.1.0"},
+            "info":{"type":"object"},
+            "paths":{"type":"object"},
+            "components":{"type":"object"}
+        })),
         Operation::Status => status(),
         Operation::Conversations => object(json!({
-            "items":array(conversation()),"next_cursor":{"type":["object","null"],
+            "items":array(conversation()),
+            "next_cursor":{
+                "type":["object","null"],
                 "required":["cursor_last_active_unix","cursor_conversation_key"],
-                "properties":{"cursor_last_active_unix":integer,"cursor_conversation_key":string}}
+                "properties":{"cursor_last_active_unix":int64(),"cursor_conversation_key":string}
+            }
         })),
         Operation::Conversation => {
             json!({"allOf":[conversation(),object(json!({"summary":object(json!({
-                "present":flag,"covered_until_msg_id":{"type":["integer","null"]},
-                "updated_unix":{"type":["integer","null"]},"chars":integer
+                "present":flag,"covered_until_msg_id":nullable_int64(),
+                "updated_unix":nullable_int64(),"chars":integer
             }))}))]})
         }
         Operation::Patch => conversation(),
         Operation::Clear => object(json!({"conversation_key":string,"cleared":flag})),
         Operation::Facts => object(json!({"items":array(object(json!({
-            "id":integer,"scope_key":string,"subject_id":{"type":["string","null"]},
-            "category":string,"content":string,"updated_unix":integer
+            "id":int64(),"scope_key":string,"subject_id":nullable_string(),
+            "category":string,"content":string,"updated_unix":int64()
         })))})),
         Operation::Rules => object(json!({"items":array(object(json!({
-            "scope_key":string,"principal_id":string,"role":string,
-            "direct_allowlisted":flag,"allowed_tools":array(string.clone()),"updated_unix":integer
+            "scope_key":string,"principal_id":string,"role":role(),
+            "direct_allowlisted":flag,"allowed_tools":array(string.clone()),"updated_unix":int64()
         })))})),
         Operation::PutRule => object(json!({"stored":flag})),
         Operation::DeleteRule => object(json!({"deleted":flag})),
         Operation::Secrets => object(json!({"names":array(string)})),
-        Operation::PutSecret => object(
-            json!({"name":string,"stored":flag,"updated_unix":integer,"restart_required":flag}),
-        ),
+        Operation::PutSecret => object(json!({
+            "name":string,"stored":flag,"updated_unix":int64(),"restart_required":flag
+        })),
         Operation::DeleteSecret => object(json!({"name":string,"deleted":flag})),
         Operation::Reload => object(json!({
             "reloaded":flag,"provider_count":integer,"tool_count":integer,
@@ -87,9 +152,10 @@ fn success(op: Operation) -> Value {
         })),
         Operation::Reminders => object(
             json!({"conversation_key":string,"items":array(object(json!({
-                "id":string,"conversation_key":string,"created_by":string,"schedule_kind":string,
-                "cron_expr":{"type":["string","null"]},"next_run_at":integer,"payload_text":string,
-                "enabled":flag,"last_run_at":{"type":["integer","null"]},"created_at":integer,"updated_at":integer
+                "id":string,"conversation_key":string,"created_by":string,
+                "schedule_kind":{"enum":["once","cron"]},
+                "cron_expr":nullable_string(),"next_run_at":int64(),"payload_text":string,
+                "enabled":flag,"last_run_at":nullable_int64(),"created_at":int64(),"updated_at":int64()
             })))}),
         ),
         Operation::Cancel => object(json!({"id":string,"cancelled":flag})),
@@ -170,12 +236,20 @@ pub(super) fn describe(route: &super::Route) -> Value {
             );
         }
         if route.operation == Operation::Reload {
-            for code in ["409", "429"] {
-                out.insert(
-                    code.into(),
-                    json!({"$ref":"#/components/responses/ControlError"}),
-                );
-            }
+            out.insert(
+                "409".into(),
+                json!({"$ref":"#/components/responses/ControlError"}),
+            );
+            out.insert(
+                "429".into(),
+                json!({
+                    "$ref":"#/components/responses/ControlError",
+                    "headers":{"Retry-After":{
+                        "description":"Whole seconds to wait before retrying.",
+                        "schema":{"type":"integer","minimum":1}
+                    }}
+                }),
+            );
         }
     }
     Value::Object(out)
