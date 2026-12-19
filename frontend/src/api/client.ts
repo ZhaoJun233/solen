@@ -8,11 +8,22 @@ import {
 } from './auth-session';
 import {
   SolenApiError,
+  type ClearContextResponse,
+  type ConversationCursor,
+  type ConversationDetailResponse,
+  type ConversationPatchRequest,
+  type ConversationRecord,
+  type ConversationsListResponse,
   type HealthResponse,
   type ReadyResponse,
   type StatusResponse,
 } from './types';
 import {
+  validateClearContextResponse,
+  validateConversationDetailResponse,
+  validateConversationPatchRequest,
+  validateConversationRecord,
+  validateConversationsListResponse,
   validateHealthResponse,
   validateReadyResponse,
   validateStatusResponse,
@@ -21,6 +32,7 @@ import {
 const ALLOWED_PREFIXES = ['/healthz', '/readyz', '/api/v1/'] as const;
 const FORBIDDEN_PATHS = ['/api/v1/memory/facts'] as const;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const MAX_PATCH_BODY_BYTES = 65_536;
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -153,9 +165,18 @@ function parseRetryAfter(response: Response): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-function friendlyErrorMessage(status: number, code: string, fallback: string): string {
+function friendlyErrorMessage(status: number, code: string): string {
   if (status === 401 || code === 'unauthorized') {
     return '访问令牌无效或已失效，请重新输入控制令牌解锁。';
+  }
+  if (status === 403 && code === 'official_domain_forbidden') {
+    return 'QQ 官方通道受隔离策略保护，不允许此操作（如开启主动插话）。';
+  }
+  if (status === 404 && code === 'conversation_not_found') {
+    return '未找到对应对话，可能已被移除或尚未同步。';
+  }
+  if (status === 400 && code === 'invalid_cursor') {
+    return '分页游标无效，请返回第一页重新加载。';
   }
   if (status === 503 && code === 'control_auth_unconfigured') {
     return '服务端尚未配置控制面访问令牌（SOLEN_CONTROL_TOKEN），请联系运维配置后重试。';
@@ -172,7 +193,7 @@ function friendlyErrorMessage(status: number, code: string, fallback: string): s
   if (status === 501 || code === 'feature_disabled') {
     return '当前构建或配置未启用此功能。';
   }
-  return fallback || `请求失败（HTTP ${status}）。`;
+  return `请求失败（HTTP ${status}）。`;
 }
 
 async function parseErrorResponse(response: Response): Promise<SolenApiError> {
@@ -190,12 +211,11 @@ async function parseErrorResponse(response: Response): Promise<SolenApiError> {
         const errObj = (payload as { error: Record<string, unknown> }).error;
         const code = typeof errObj.code === 'string' ? errObj.code : `http_${response.status}`;
         const kind = typeof errObj.kind === 'string' ? errObj.kind : 'internal';
-        const rawMessage = typeof errObj.message === 'string' ? errObj.message : '';
         return new SolenApiError({
           status: response.status,
           code,
           kind,
-          message: friendlyErrorMessage(response.status, code, rawMessage),
+          message: friendlyErrorMessage(response.status, code),
           retryAfterSecs,
         });
       }
@@ -216,9 +236,27 @@ async function fetchWithTimeout(
   url: URL,
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  externalSignal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();
   const unregister = registerInFlight(controller);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      unregister();
+      throw new SolenApiError({
+        status: 0,
+        code: 'request_aborted',
+        kind: 'cancelled',
+        message: '请求已中止或超时。',
+      });
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
   const timer = setTimeout(() => {
     controller.abort();
   }, timeoutMs);
@@ -247,6 +285,9 @@ async function fetchWithTimeout(
     });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
     unregister();
   }
 }
@@ -293,7 +334,12 @@ export async function fetchReadyz(): Promise<ReadyResponse> {
 
 async function fetchProtectedJson(
   path: string,
-  options: { method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; tokenOverride?: string; body?: string },
+  options: {
+    method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+    tokenOverride?: string;
+    body?: string;
+    signal?: AbortSignal;
+  },
 ): Promise<{ data: unknown; epoch: number }> {
   const url = normalizeSameOriginUrl(path);
   const epoch = getAuthEpoch();
@@ -315,11 +361,16 @@ async function fetchProtectedJson(
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetchWithTimeout(url, {
-    method: options.method,
-    headers,
-    body: options.body,
-  });
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: options.method,
+      headers,
+      body: options.body,
+    },
+    DEFAULT_TIMEOUT_MS,
+    options.signal,
+  );
 
   if (!response.ok) {
     const apiErr = await parseErrorResponse(response);
@@ -383,6 +434,105 @@ export async function unlockWithToken(candidateToken: string): Promise<StatusRes
 export async function fetchStatus(): Promise<StatusResponse> {
   const { data } = await fetchProtectedJson('/api/v1/status', { method: 'GET' });
   return validateStatusResponse(data);
+}
+
+export type ConversationChannelFilter = 'all' | 'qq_private' | 'feishu' | 'qq_official';
+
+export interface FetchConversationsParams {
+  channel?: ConversationChannelFilter;
+  muted?: boolean;
+  limit?: number;
+  cursor?: ConversationCursor | null;
+  signal?: AbortSignal;
+}
+
+/**
+ * Queries `GET /api/v1/conversations` using channel-level isolation filters (O4)
+ * and paired keyset pagination cursors (`cursor_last_active_unix` + `cursor_conversation_key`).
+ */
+export async function fetchConversations(
+  params: FetchConversationsParams = {},
+): Promise<ConversationsListResponse> {
+  const query = new URLSearchParams();
+  const limit = params.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new SolenApiError({
+      status: 400,
+      code: 'invalid_limit',
+      kind: 'permanent',
+      message: '分页数量必须在 1..100 之间。',
+    });
+  }
+  query.set('limit', String(limit));
+
+  if (params.channel && params.channel !== 'all') {
+    query.set('channel', params.channel);
+  }
+  if (params.muted !== undefined) {
+    query.set('muted', params.muted ? 'true' : 'false');
+  }
+  if (params.cursor) {
+    query.set('cursor_last_active_unix', String(params.cursor.cursor_last_active_unix));
+    query.set('cursor_conversation_key', params.cursor.cursor_conversation_key);
+  }
+
+  const { data } = await fetchProtectedJson(`/api/v1/conversations?${query.toString()}`, {
+    method: 'GET',
+    signal: params.signal,
+  });
+  return validateConversationsListResponse(data);
+}
+
+function sameTarget<T extends { conversation_key: string }>(result: T, key: string): T {
+  if (result.conversation_key !== key) {
+    throw new SolenApiError({ status: 502, code: 'invalid_target', kind: 'internal', message: '响应目标不一致，请刷新。' });
+  }
+  return result;
+}
+
+export async function fetchConversationDetail(
+  conversationKey: string,
+  signal?: AbortSignal,
+): Promise<ConversationDetailResponse> {
+  const encodedKey = encodePathSegment(conversationKey);
+  const { data } = await fetchProtectedJson(`/api/v1/conversations/${encodedKey}`, {
+    method: 'GET',
+    signal,
+  });
+  return sameTarget(validateConversationDetailResponse(data), conversationKey);
+}
+
+export async function patchConversation(
+  conversationKey: string,
+  patch: ConversationPatchRequest,
+): Promise<ConversationRecord> {
+  const validated = validateConversationPatchRequest(patch, conversationKey);
+  const encodedKey = encodePathSegment(conversationKey);
+  const body = JSON.stringify(validated);
+  if (new TextEncoder().encode(body).byteLength > MAX_PATCH_BODY_BYTES) {
+    throw new SolenApiError({
+      status: 413,
+      code: 'payload_too_large',
+      kind: 'permanent',
+      message: '请求体超出服务端 64 KiB 上限。',
+    });
+  }
+  const { data } = await fetchProtectedJson(`/api/v1/conversations/${encodedKey}`, {
+    method: 'PATCH',
+    body,
+  });
+  return sameTarget(validateConversationRecord(data, 'patched_conversation'), conversationKey);
+}
+
+export async function clearConversationContext(
+  conversationKey: string,
+): Promise<ClearContextResponse> {
+  const encodedKey = encodePathSegment(conversationKey);
+  const { data } = await fetchProtectedJson(`/api/v1/conversations/${encodedKey}/clear-context`, {
+    method: 'POST',
+    body: '{}',
+  });
+  return sameTarget(validateClearContextResponse(data), conversationKey);
 }
 
 /**

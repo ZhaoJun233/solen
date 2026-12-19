@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
+import { governance, seedConversations } from '../tests/e2e/governance.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -203,6 +204,8 @@ async function run() {
       });
 
       await waitForHealthz(baseUrl);
+      assert.equal((await fetch(`${baseUrl}/readyz`)).status, 200);
+      seedConversations(tempDir);
     }
 
     // 1. Verify real HTTP redirect & strict CSP headers from solend
@@ -343,7 +346,15 @@ async function run() {
     // 8. Hash navigation & Lock teardown
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.click('aside nav a[href="#/topology"]');
-    await page.waitForSelector('[data-testid="placeholder-topology"]');
+    await page.getByTestId('topology-view').waitFor();
+    if (tempDir) {
+      await governance(page, baseUrl, SYNTHETIC_TOKEN, async label => {
+        await assertStorageWhitelist(page, label);
+        const text = await page.locator('body').innerText();
+        assert.ok(!/私域|private:|solen chat|synthetic-summary/i.test(text), label);
+        axeReports.push(await assertAxeClean(page, label));
+      });
+    }
     await page.click('[data-testid="lock-session-btn"]');
     await page.waitForSelector('[data-testid="token-input"]');
     await assertStorageWhitelist(page, 'After Lock');

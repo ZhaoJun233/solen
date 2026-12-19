@@ -5,6 +5,8 @@ import type { StatusResponse } from './api/types';
 import { createStatusPoller } from './composables/useStatusPoller';
 import { useHashRouter } from './router/hash-router';
 import AppShell from './components/AppShell.vue';
+import ConversationsView from './views/ConversationsView.vue';
+import TopologyView from './views/TopologyView.vue';
 import OverviewView from './views/OverviewView.vue';
 import PlaceholderView from './views/PlaceholderView.vue';
 import UnlockView from './views/UnlockView.vue';
@@ -50,6 +52,15 @@ onBeforeUnmount(() => {
       :last-success-at="poller.lastSuccessAt.value"
       @refresh="poller.refresh"
     />
+    <TopologyView
+      v-else-if="currentRoute === 'topology'"
+      :status="poller.status.value"
+      :ready="poller.ready.value"
+      :loading="poller.loading.value"
+      :error="poller.error.value"
+      @refresh="poller.refresh"
+    />
+    <ConversationsView v-else-if="currentRoute === 'conversations'" />
     <PlaceholderView
       v-else
       :key="currentRoute"
