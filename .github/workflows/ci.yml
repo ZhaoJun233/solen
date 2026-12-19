@@ -75,6 +75,43 @@ jobs:
       - name: Run workspace unit and integration tests (--no-default-features)
         run: cargo test --workspace --no-default-features --locked
 
+  frontend:
+    name: Frontend Typecheck, Unit, Build & OpenAPI Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js 22.x
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run Vue / TypeScript strict typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm run test:unit
+
+      - name: Build assets, manifest and enforce gzip budget
+        working-directory: frontend
+        run: npm run build
+
+      - name: Verify zero OpenAPI schema drift
+        working-directory: frontend
+        run: npm run check:openapi
+
   contracts:
     name: Repository Automation & Lint Floor Contract
     runs-on: ubuntu-latest

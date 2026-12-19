@@ -1,0 +1,2006 @@
+{
+  "components": {
+    "responses": {
+      "ControlError": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "properties": {
+                "error": {
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "enum": [
+                        "permanent",
+                        "transient",
+                        "cancelled",
+                        "policy_denied",
+                        "internal"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "kind",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "Request failed"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "Solen control API",
+    "version": "0.1.0-alpha.1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/access-rules": {
+      "delete": {
+        "operationId": "DeleteRule",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          },
+          {
+            "in": "query",
+            "name": "principal_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string",
+              "x-unicode-max-scalars": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "deleted"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "get": {
+        "operationId": "Rules",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_key",
+            "required": false,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "allowed_tools": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "direct_allowlisted": {
+                            "type": "boolean"
+                          },
+                          "principal_id": {
+                            "type": "string"
+                          },
+                          "role": {
+                            "enum": [
+                              "owner",
+                              "admin",
+                              "member",
+                              "blocked"
+                            ]
+                          },
+                          "scope_key": {
+                            "type": "string"
+                          },
+                          "updated_unix": {
+                            "format": "int64",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "allowed_tools",
+                          "direct_allowlisted",
+                          "principal_id",
+                          "role",
+                          "scope_key",
+                          "updated_unix"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "PutRule",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "allowed_tools": {
+                    "description": "For official: scopes every tool must be registered and read-only; global '*' scopes cannot be direct-allowlisted.",
+                    "items": {
+                      "maxLength": 64,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$",
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "type": "array"
+                  },
+                  "direct_allowlisted": {
+                    "type": "boolean"
+                  },
+                  "principal_id": {
+                    "description": "1..128 Unicode scalars without whitespace or control characters; '*' is distinct from a concrete principal.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string",
+                    "x-unicode-max-scalars": 128
+                  },
+                  "role": {
+                    "description": "For official: scopes (case-insensitive), only member or blocked is allowed and direct_allowlisted must be false.",
+                    "enum": [
+                      "owner",
+                      "admin",
+                      "member",
+                      "blocked"
+                    ]
+                  },
+                  "scope_key": {
+                    "description": "Valid conversation key or '*' for the global default.",
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string",
+                    "x-utf8-max-bytes": 256
+                  }
+                },
+                "required": [
+                  "scope_key",
+                  "principal_id",
+                  "role",
+                  "direct_allowlisted",
+                  "allowed_tools"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true,
+          "x-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "stored": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "stored"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError",
+            "description": "official_domain_forbidden: official: requires member or blocked, no direct allowlist, and registered read-only tools"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "415": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/conversations": {
+      "get": {
+        "operationId": "Conversations",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor_last_active_unix",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor_conversation_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "channel",
+            "required": false,
+            "schema": {
+              "enum": [
+                "qq_private",
+                "qq_official",
+                "feishu",
+                "local"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "muted",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "domain",
+            "required": false,
+            "schema": {
+              "enum": [
+                "private",
+                "official"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "channel_kind": {
+                            "enum": [
+                              "qq_private",
+                              "qq_official",
+                              "feishu",
+                              "local"
+                            ]
+                          },
+                          "conversation_key": {
+                            "type": "string"
+                          },
+                          "last_active_unix": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "model_override": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "muted": {
+                            "type": "boolean"
+                          },
+                          "pacing_json": {
+                            "description": "Optional serialized ConversationPacingOverride JSON string; omitted when unset.",
+                            "type": "string"
+                          },
+                          "persona_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "title_masked": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "conversation_key",
+                          "channel_kind",
+                          "title_masked",
+                          "persona_id",
+                          "model_override",
+                          "muted",
+                          "last_active_unix"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "properties": {
+                        "cursor_conversation_key": {
+                          "type": "string"
+                        },
+                        "cursor_last_active_unix": {
+                          "format": "int64",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "cursor_last_active_unix",
+                        "cursor_conversation_key"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/conversations/{key}": {
+      "get": {
+        "operationId": "Conversation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "properties": {
+                        "channel_kind": {
+                          "enum": [
+                            "qq_private",
+                            "qq_official",
+                            "feishu",
+                            "local"
+                          ]
+                        },
+                        "conversation_key": {
+                          "type": "string"
+                        },
+                        "last_active_unix": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "model_override": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "muted": {
+                          "type": "boolean"
+                        },
+                        "pacing_json": {
+                          "description": "Optional serialized ConversationPacingOverride JSON string; omitted when unset.",
+                          "type": "string"
+                        },
+                        "persona_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "title_masked": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "conversation_key",
+                        "channel_kind",
+                        "title_masked",
+                        "persona_id",
+                        "model_override",
+                        "muted",
+                        "last_active_unix"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "properties": {
+                        "summary": {
+                          "properties": {
+                            "chars": {
+                              "type": "integer"
+                            },
+                            "covered_until_msg_id": {
+                              "format": "int64",
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "present": {
+                              "type": "boolean"
+                            },
+                            "updated_unix": {
+                              "format": "int64",
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "chars",
+                            "covered_until_msg_id",
+                            "present",
+                            "updated_unix"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "summary"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "Patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "model_override": {
+                    "description": "Up to 128 Unicode scalars without control characters; null clears.",
+                    "maxLength": 128,
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "x-unicode-max-scalars": 128
+                  },
+                  "muted": {
+                    "description": "true mutes; null clears back to false.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "pacing": {
+                    "additionalProperties": false,
+                    "description": "Whole-object replacement (not a sub-field merge); null resets pacing.",
+                    "properties": {
+                      "debounce_max_messages": {
+                        "maximum": 32,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "debounce_ms": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "interjection_cooldown_secs": {
+                        "minimum": 30,
+                        "type": "integer"
+                      },
+                      "interjection_enabled": {
+                        "type": "boolean"
+                      },
+                      "interjection_probability": {
+                        "maximum": 20,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "persona_id": {
+                    "description": "Up to 128 Unicode scalars without control characters; null clears.",
+                    "maxLength": 128,
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "x-unicode-max-scalars": 128
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true,
+          "x-max-bytes": 65536
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "channel_kind": {
+                      "enum": [
+                        "qq_private",
+                        "qq_official",
+                        "feishu",
+                        "local"
+                      ]
+                    },
+                    "conversation_key": {
+                      "type": "string"
+                    },
+                    "last_active_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "model_override": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "muted": {
+                      "type": "boolean"
+                    },
+                    "pacing_json": {
+                      "description": "Optional serialized ConversationPacingOverride JSON string; omitted when unset.",
+                      "type": "string"
+                    },
+                    "persona_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title_masked": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "conversation_key",
+                    "channel_kind",
+                    "title_masked",
+                    "persona_id",
+                    "model_override",
+                    "muted",
+                    "last_active_unix"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "415": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/conversations/{key}/clear-context": {
+      "post": {
+        "operationId": "Clear",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false,
+          "x-max-bytes": 4096
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "cleared": {
+                      "type": "boolean"
+                    },
+                    "conversation_key": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "cleared",
+                    "conversation_key"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "415": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/memory/facts": {
+      "get": {
+        "operationId": "Facts",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "maxLength": 256,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "category": {
+                            "type": "string"
+                          },
+                          "content": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "scope_key": {
+                            "type": "string"
+                          },
+                          "subject_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "updated_unix": {
+                            "format": "int64",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "category",
+                          "content",
+                          "id",
+                          "scope_key",
+                          "subject_id",
+                          "updated_unix"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError",
+            "description": "official_memory_read_forbidden: no official: fact access"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "Document",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "components": {
+                      "type": "object"
+                    },
+                    "info": {
+                      "type": "object"
+                    },
+                    "openapi": {
+                      "const": "3.1.0"
+                    },
+                    "paths": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "components",
+                    "info",
+                    "openapi",
+                    "paths"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/reminders": {
+      "delete": {
+        "operationId": "Cancel",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "conversation_key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string",
+              "x-unicode-max-scalars": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "cancelled": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "cancelled",
+                    "id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError",
+            "description": "official_reminder_forbidden: no official: reminders; disabled feature returns 501 first"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "501": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "get": {
+        "operationId": "Reminders",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "conversation_key",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "conversation_key_masked": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "conversation_key_masked": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "cron_expr": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "last_run_at": {
+                            "format": "int64",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "next_run_at": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "schedule_kind": {
+                            "enum": [
+                              "once",
+                              "cron"
+                            ]
+                          },
+                          "updated_at": {
+                            "format": "int64",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "conversation_key_masked",
+                          "created_at",
+                          "cron_expr",
+                          "enabled",
+                          "id",
+                          "last_run_at",
+                          "next_run_at",
+                          "schedule_kind",
+                          "updated_at"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "conversation_key_masked",
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError",
+            "description": "official_reminder_forbidden: no official: reminders; disabled feature returns 501 first"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "501": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/secrets": {
+      "get": {
+        "operationId": "Secrets",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "names": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "names"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/secrets/{name}": {
+      "delete": {
+        "operationId": "DeleteSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "deleted",
+                    "name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "PutSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string",
+              "x-utf8-max-bytes": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "value": {
+                    "description": "1..8192 UTF-8 bytes without NUL; write-only.",
+                    "maxLength": 8192,
+                    "minLength": 1,
+                    "type": "string",
+                    "writeOnly": true,
+                    "x-utf8-max-bytes": 8192
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true,
+          "x-max-bytes": 16384
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "restart_required": {
+                      "type": "boolean"
+                    },
+                    "stored": {
+                      "type": "boolean"
+                    },
+                    "updated_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "restart_required",
+                    "stored",
+                    "updated_unix"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "415": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "operationId": "Status",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "channels": {
+                      "items": {
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "qq_private",
+                              "qq_official",
+                              "feishu",
+                              "local"
+                            ]
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "components": {
+                      "additionalProperties": {
+                        "type": "boolean"
+                      },
+                      "type": "object"
+                    },
+                    "providers": {
+                      "items": {
+                        "properties": {
+                          "circuit_state": {
+                            "enum": [
+                              "closed",
+                              "open",
+                              "half_open",
+                              "unknown"
+                            ]
+                          },
+                          "default_model": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "openai_compatible",
+                              "anthropic",
+                              "gemini"
+                            ]
+                          },
+                          "priority": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "supports_vision": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "circuit_state",
+                          "default_model",
+                          "id",
+                          "kind",
+                          "priority",
+                          "supports_vision"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "ready": {
+                      "type": "boolean"
+                    },
+                    "runtime": {
+                      "properties": {
+                        "active_actors": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "backpressure": {
+                          "properties": {
+                            "dropped_turns": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "mailbox_full": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "dropped_turns",
+                            "mailbox_full"
+                          ],
+                          "type": "object"
+                        },
+                        "channel_count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "provider_count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "reminders_compiled": {
+                          "type": "boolean"
+                        },
+                        "reminders_enabled": {
+                          "type": "boolean"
+                        },
+                        "tool_count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "active_actors",
+                        "backpressure",
+                        "channel_count",
+                        "provider_count",
+                        "reminders_compiled",
+                        "reminders_enabled",
+                        "tool_count"
+                      ],
+                      "type": "object"
+                    },
+                    "service": {
+                      "const": "solend"
+                    },
+                    "timestamp_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "channels",
+                    "components",
+                    "providers",
+                    "ready",
+                    "runtime",
+                    "service",
+                    "timestamp_unix",
+                    "version"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/reload-mcp": {
+      "post": {
+        "operationId": "Reload",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": false,
+          "x-max-bytes": 4096
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "mcp_servers_active": {
+                      "type": "integer"
+                    },
+                    "provider_count": {
+                      "type": "integer"
+                    },
+                    "reloaded": {
+                      "type": "boolean"
+                    },
+                    "retired_mcp_providers": {
+                      "type": "integer"
+                    },
+                    "tool_count": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "mcp_servers_active",
+                    "provider_count",
+                    "reloaded",
+                    "retired_mcp_providers",
+                    "tool_count"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "413": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "415": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ControlError",
+            "headers": {
+              "Retry-After": {
+                "description": "Whole seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ControlError"
+          },
+          "default": {
+            "$ref": "#/components/responses/ControlError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "Health",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "service": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "const": "ok"
+                    },
+                    "timestamp_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "service",
+                    "status",
+                    "timestamp_unix",
+                    "version"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          }
+        },
+        "security": []
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "Ready",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "components": {
+                      "additionalProperties": {
+                        "type": "boolean"
+                      },
+                      "type": "object"
+                    },
+                    "service": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "ready",
+                        "not_ready"
+                      ]
+                    },
+                    "timestamp_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "components",
+                    "service",
+                    "status",
+                    "timestamp_unix",
+                    "version"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "components": {
+                      "additionalProperties": {
+                        "type": "boolean"
+                      },
+                      "type": "object"
+                    },
+                    "service": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "ready",
+                        "not_ready"
+                      ]
+                    },
+                    "timestamp_unix": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "components",
+                    "service",
+                    "status",
+                    "timestamp_unix",
+                    "version"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Not ready"
+          }
+        },
+        "security": []
+      }
+    }
+  }
+}

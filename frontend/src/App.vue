@@ -1,0 +1,60 @@
+<script setup lang="ts">
+import { onBeforeUnmount } from 'vue';
+import { useAuthSession } from './api/auth-session';
+import type { StatusResponse } from './api/types';
+import { createStatusPoller } from './composables/useStatusPoller';
+import { useHashRouter } from './router/hash-router';
+import AppShell from './components/AppShell.vue';
+import OverviewView from './views/OverviewView.vue';
+import PlaceholderView from './views/PlaceholderView.vue';
+import UnlockView from './views/UnlockView.vue';
+
+const { unlocked, lockNotice, lockSession } = useAuthSession();
+const { currentRoute, navigateTo } = useHashRouter();
+const poller = createStatusPoller();
+
+function handleUnlocked(initialStatus: StatusResponse): void {
+  poller.seedStatus(initialStatus);
+  poller.start();
+}
+
+function handleLock(): void {
+  lockSession('已手动锁定控制台并清空内存访问令牌。');
+}
+
+onBeforeUnmount(() => {
+  poller.dispose();
+});
+</script>
+
+<template>
+  <UnlockView
+    v-if="!unlocked"
+    :lock-notice="lockNotice"
+    @unlocked="handleUnlocked"
+  />
+  <AppShell
+    v-else
+    :current-route="currentRoute"
+    :status="poller.status.value"
+    @navigate="navigateTo"
+    @lock="handleLock"
+  >
+    <OverviewView
+      v-if="currentRoute === 'overview'"
+      :status="poller.status.value"
+      :ready="poller.ready.value"
+      :health="poller.health.value"
+      :loading="poller.loading.value"
+      :error="poller.error.value"
+      :last-success-at="poller.lastSuccessAt.value"
+      @refresh="poller.refresh"
+    />
+    <PlaceholderView
+      v-else
+      :key="currentRoute"
+      :route="currentRoute"
+      @back-overview="navigateTo('overview')"
+    />
+  </AppShell>
+</template>

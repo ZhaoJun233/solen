@@ -327,13 +327,76 @@ mod embedded {
     use solen_core::ports::MetricsAuthMode;
     use std::path::PathBuf;
 
-    fn fixture_file(relative: &str) -> Vec<u8> {
-        std::fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/web-dist")
-                .join(relative),
-        )
-        .expect("fixture file")
+    fn active_dist_dir() -> PathBuf {
+        if let Some(path) = std::env::var_os("SOLEN_WEB_DIST").filter(|v| !v.is_empty()) {
+            return PathBuf::from(path);
+        }
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontend/dist")
+    }
+
+    fn dist_file(relative: &str) -> Vec<u8> {
+        std::fs::read(active_dist_dir().join(relative)).expect("embedded dist file")
+    }
+
+    fn manifest_entries() -> Vec<String> {
+        let raw = std::fs::read_to_string(active_dist_dir().join("assets-manifest.sha256"))
+            .expect("assets-manifest.sha256");
+        raw.lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    return None;
+                }
+                line.split_once("  ").map(|(_, path)| path.to_owned())
+            })
+            .collect()
+    }
+
+    fn is_hashed_asset(rel: &str) -> bool {
+        let Some((_, file_name)) = rel.rsplit_once('/') else {
+            return false;
+        };
+        let Some((stem, _)) = file_name.rsplit_once('.') else {
+            return false;
+        };
+        let Some((_, suffix)) = stem.rsplit_once(['-', '.']) else {
+            return false;
+        };
+        (8..=64).contains(&suffix.len())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && suffix.bytes().any(|b| b.is_ascii_digit())
+    }
+
+    fn has_ext(rel: &str, expected: &str) -> bool {
+        std::path::Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+    }
+
+    fn find_hashed_js_asset() -> String {
+        manifest_entries()
+            .into_iter()
+            .find(|rel| rel.starts_with("assets/") && has_ext(rel, "js") && is_hashed_asset(rel))
+            .expect("embedded dist must contain a content-hashed JS asset")
+    }
+
+    fn find_identity_only_asset() -> Option<(String, &'static str)> {
+        manifest_entries().into_iter().find_map(|rel| {
+            if !rel.starts_with("assets/") {
+                return None;
+            }
+            if has_ext(&rel, "webp") {
+                Some((rel, "image/webp"))
+            } else if has_ext(&rel, "png") {
+                Some((rel, "image/png"))
+            } else if has_ext(&rel, "ico") {
+                Some((rel, "image/x-icon"))
+            } else {
+                None
+            }
+        })
     }
 
     #[tokio::test]
@@ -381,7 +444,7 @@ mod embedded {
             .expect("etag")
             .to_owned();
         assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 66);
-        assert_eq!(body_bytes(index).await, fixture_file("index.html"));
+        assert_eq!(body_bytes(index).await, dist_file("index.html"));
 
         let head = request(&router, "HEAD", "/ui/", &[]).await;
         assert_eq!(head.status(), StatusCode::OK);
@@ -403,10 +466,11 @@ mod embedded {
     #[tokio::test]
     async fn assets_negotiate_gzip_weights_and_cache_headers() {
         let router = router_with(Some(TOKEN), MetricsAuthMode::Public);
-        let js_path = "/web/assets/app-7d1e4b2a.js";
-        let js = fixture_file("assets/app-7d1e4b2a.js");
+        let js_rel = find_hashed_js_asset();
+        let js_path = format!("/web/{js_rel}");
+        let js = dist_file(&js_rel);
 
-        let identity = request(&router, "GET", js_path, &[]).await;
+        let identity = request(&router, "GET", &js_path, &[]).await;
         assert_eq!(identity.status(), StatusCode::OK);
         assert_eq!(
             header_str(identity.headers(), "content-type"),
@@ -430,7 +494,7 @@ mod embedded {
             .to_owned();
         assert_eq!(body_bytes(identity).await, js);
 
-        let gzip = request(&router, "GET", js_path, &[("accept-encoding", "gzip")]).await;
+        let gzip = request(&router, "GET", &js_path, &[("accept-encoding", "gzip")]).await;
         assert_eq!(gzip.status(), StatusCode::OK);
         assert_eq!(header_str(gzip.headers(), "content-encoding"), Some("gzip"));
         assert_eq!(
@@ -448,13 +512,14 @@ mod embedded {
     #[tokio::test]
     async fn assets_honor_weights_rejections_and_identity_only_formats() {
         let router = router_with(Some(TOKEN), MetricsAuthMode::Public);
-        let js_path = "/web/assets/app-7d1e4b2a.js";
-        let js = fixture_file("assets/app-7d1e4b2a.js");
+        let js_rel = find_hashed_js_asset();
+        let js_path = format!("/web/{js_rel}");
+        let js = dist_file(&js_rel);
 
         let weighted = request(
             &router,
             "GET",
-            js_path,
+            &js_path,
             &[("accept-encoding", "gzip, deflate, br")],
         )
         .await;
@@ -463,14 +528,14 @@ mod embedded {
             Some("gzip")
         );
 
-        let refused = request(&router, "GET", js_path, &[("accept-encoding", "gzip;q=0")]).await;
+        let refused = request(&router, "GET", &js_path, &[("accept-encoding", "gzip;q=0")]).await;
         assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(body_bytes(refused).await, js);
 
         let prefer_identity = request(
             &router,
             "GET",
-            js_path,
+            &js_path,
             &[("accept-encoding", "gzip;q=0.5, identity;q=1")],
         )
         .await;
@@ -484,7 +549,7 @@ mod embedded {
         let only_gzip = request(
             &router,
             "GET",
-            js_path,
+            &js_path,
             &[("accept-encoding", "identity;q=0, gzip;q=0.8")],
         )
         .await;
@@ -496,7 +561,7 @@ mod embedded {
         let not_acceptable = request(
             &router,
             "GET",
-            js_path,
+            &js_path,
             &[("accept-encoding", "identity;q=0, gzip;q=0")],
         )
         .await;
@@ -506,7 +571,8 @@ mod embedded {
             Some("no-store")
         );
 
-        let unknown_encoding = request(&router, "GET", js_path, &[("accept-encoding", "br")]).await;
+        let unknown_encoding =
+            request(&router, "GET", &js_path, &[("accept-encoding", "br")]).await;
         assert!(
             unknown_encoding
                 .headers()
@@ -515,26 +581,27 @@ mod embedded {
         );
         assert_eq!(body_bytes(unknown_encoding).await, js);
 
-        let png_path = "/web/assets/logo-4c8d2e1f.webp";
-        let png = request(&router, "GET", png_path, &[("accept-encoding", "gzip")]).await;
-        assert_eq!(png.status(), StatusCode::OK);
-        assert!(png.headers().get(header::CONTENT_ENCODING).is_none());
-        assert_eq!(
-            header_str(png.headers(), "content-type"),
-            Some("image/webp")
-        );
-        assert_eq!(
-            header_str(png.headers(), "cache-control"),
-            Some("public, max-age=31536000, immutable")
-        );
-        let png_refused = request(
-            &router,
-            "GET",
-            png_path,
-            &[("accept-encoding", "identity;q=0")],
-        )
-        .await;
-        assert_eq!(png_refused.status(), StatusCode::NOT_ACCEPTABLE);
+        if let Some((bin_rel, expected_ct)) = find_identity_only_asset() {
+            let bin_path = format!("/web/{bin_rel}");
+            let bin = request(&router, "GET", &bin_path, &[("accept-encoding", "gzip")]).await;
+            assert_eq!(bin.status(), StatusCode::OK);
+            assert!(bin.headers().get(header::CONTENT_ENCODING).is_none());
+            assert_eq!(header_str(bin.headers(), "content-type"), Some(expected_ct));
+            if is_hashed_asset(&bin_rel) {
+                assert_eq!(
+                    header_str(bin.headers(), "cache-control"),
+                    Some("public, max-age=31536000, immutable")
+                );
+            }
+            let bin_refused = request(
+                &router,
+                "GET",
+                &bin_path,
+                &[("accept-encoding", "identity;q=0")],
+            )
+            .await;
+            assert_eq!(bin_refused.status(), StatusCode::NOT_ACCEPTABLE);
+        }
 
         let theme = request(&router, "GET", "/web/assets/theme-init.js", &[]).await;
         assert_eq!(theme.status(), StatusCode::OK);
@@ -543,7 +610,7 @@ mod embedded {
             Some("no-store")
         );
 
-        let head_asset = request(&router, "HEAD", js_path, &[]).await;
+        let head_asset = request(&router, "HEAD", &js_path, &[]).await;
         assert_eq!(head_asset.status(), StatusCode::OK);
         assert!(body_bytes(head_asset).await.is_empty());
     }

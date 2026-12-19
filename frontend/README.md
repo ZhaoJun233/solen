@@ -1,4 +1,6 @@
-# Solen 可选 Web UI 变体说明
+# Solen 可选 Web UI
+
+`Vue 3` · `TypeScript` · `Tailwind CSS` · `Reka UI` · `Vite`
 
 依据 [RFC 0003](../docs/rfcs/0003-solen-optional-web-ui.md)（限定修订 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) §2.1），Solen 的默认构建与 `--no-default-features`（`minimal`）构建**保持完全无头**：不编译前端、不嵌入静态资产、不引入 Node/Vite 构建或联网依赖。
 
@@ -14,5 +16,5 @@
 
 ## 构建纪律
 
-- 前端构建链、OpenAPI 快照与契约校准、四变体矩阵及部署文档按既定分批门禁分别落地；本目录在对应批次开始前仅保留本说明。
+- 统一使用 `npm` 与精确版本锁（`package.json` / `package-lock.json`），支持 `npm ci`、`npm run typecheck`、`npm run test:unit`、`npm run build`（自动生成 `assets-manifest.sha256` 并校验首屏 `<= 120 KiB` / 总资源 `<= 180 KiB` gzip 预算）、`npm run check:openapi` 与真实 CSP `npm run test:e2e`。
 - `solen_control` 的 `build.rs` 禁止调用 `npm`/`node` 或任何包管理器；未启用 `web-ui` 时不读取 `dist/`，启用时校验清单哈希与路径边界，失败即中止编译。

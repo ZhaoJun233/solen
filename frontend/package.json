@@ -1,0 +1,40 @@
+{
+  "name": "solen-web-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json",
+    "test:unit": "vitest run",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "openapi:generate": "openapi-typescript openapi/solen-openapi.json -o src/api/schema.d.ts",
+    "check:openapi": "node scripts/check-openapi.mjs",
+    "manifest:generate": "node scripts/generate-manifest.mjs",
+    "check:budget": "node scripts/check-budget.mjs",
+    "build": "vite build && node scripts/generate-manifest.mjs && node scripts/check-budget.mjs"
+  },
+  "dependencies": {
+    "lucide-vue-next": "1.0.0",
+    "reka-ui": "2.12.0",
+    "vue": "3.5.48"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "22.20.8",
+    "@vitejs/plugin-vue": "6.1.2",
+    "@vue/test-utils": "2.6.0",
+    "happy-dom": "21.0.4",
+    "openapi-typescript": "7.13.0",
+    "playwright": "1.66.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.1",
+    "vitest": "4.1.4",
+    "vue-tsc": "3.4.3"
+  }
+}

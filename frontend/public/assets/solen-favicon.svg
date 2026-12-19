@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Solen favicon">
+  <rect width="32" height="32" rx="6" fill="#0E1117" />
+  <path d="M8 6 H24 V10 H12 V16 H8 Z" fill="#60A5FA" />
+  <path d="M24 26 H8 V22 H20 V16 H24 Z" fill="#60A5FA" />
+  <rect x="14" y="14" width="4" height="4" fill="#EA7A4E" />
+</svg>

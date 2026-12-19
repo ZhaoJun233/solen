@@ -83,8 +83,52 @@ mod embedded {
     use reqwest::{Client, redirect::Policy};
     use solen_core::config::{ConfigError, SolenConfig};
     use solen_server::{ServerError, prepare_server_with_config_path};
-    use std::{sync::Arc, time::Duration};
+    use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio_util::sync::CancellationToken;
+
+    fn find_embedded_hashed_js_path() -> String {
+        let dist = std::env::var_os("SOLEN_WEB_DIST")
+            .filter(|v| !v.is_empty())
+            .map_or_else(
+                || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontend/dist"),
+                PathBuf::from,
+            );
+        let raw =
+            std::fs::read_to_string(dist.join("assets-manifest.sha256")).expect("manifest file");
+        let rel = raw
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    return None;
+                }
+                line.split_once("  ").map(|(_, path)| path)
+            })
+            .find(|rel| {
+                let is_js = std::path::Path::new(rel)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
+                if !rel.starts_with("assets/") || !is_js {
+                    return false;
+                }
+                let Some((_, name)) = rel.rsplit_once('/') else {
+                    return false;
+                };
+                let Some((stem, _)) = name.rsplit_once('.') else {
+                    return false;
+                };
+                let Some((_, suffix)) = stem.rsplit_once(['-', '.']) else {
+                    return false;
+                };
+                (8..=64).contains(&suffix.len())
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && suffix.bytes().any(|b| b.is_ascii_digit())
+            })
+            .expect("embedded dist must contain a content-hashed JS asset");
+        format!("/web/{rel}")
+    }
 
     async fn assert_conflict(cfg: SolenConfig) {
         let result =
@@ -224,8 +268,9 @@ mod embedded {
         let shutdown: CancellationToken = server.shutdown_token();
         let task = tokio::spawn(server.run());
 
+        let asset_path = find_embedded_hashed_js_path();
         let asset = client
-            .get(format!("{base}/web/assets/app-7d1e4b2a.js"))
+            .get(format!("{base}{asset_path}"))
             .header("accept-encoding", "gzip")
             .send()
             .await

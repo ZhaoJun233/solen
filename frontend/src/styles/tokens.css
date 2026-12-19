@@ -1,0 +1,116 @@
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --solen-chrome-bg: #f2f2f7;
+  --solen-bg-surface: #ffffff;
+  --solen-bg-subtle: #eef2f6;
+  --solen-bg-sky-tint: #e8f3fa;
+
+  /* Borders */
+  --solen-border-hairline: #e5e7eb;
+  --solen-border-control: #8a94a6;
+
+  /* Typography */
+  --solen-text-primary: #1b1c1d;
+  --solen-text-muted: #545a64;
+
+  /* Brand & Actions (WCAG >= 4.5:1 verified) */
+  --solen-primary: #3c96ca;
+  --solen-primary-action: #1e6fa0;
+  --solen-primary-hover: #185c85;
+  --solen-on-primary: #ffffff;
+
+  /* Semantic status */
+  --solen-ok-text: #0d7a38;
+  --solen-ok-bg: #e8f7ee;
+  --solen-ok-dot: #129a47;
+
+  --solen-warn-text: #8c5000;
+  --solen-warn-bg: #fef6e4;
+  --solen-warn-dot: #d98200;
+
+  --solen-danger-action: #c62828;
+  --solen-danger-bg: #fdecec;
+  --solen-on-danger: #ffffff;
+
+  --solen-official-text: #5343c6;
+  --solen-official-bg: #efedfc;
+  --solen-official-border: #d5cff7;
+
+  /* Soft KPI card surfaces (light) */
+  --solen-kpi-sky-bg: #eff6fc;
+  --solen-kpi-sky-icon-bg: #d9ecf9;
+  --solen-kpi-mint-bg: #edf8f1;
+  --solen-kpi-mint-icon-bg: #d3f0de;
+  --solen-kpi-cyan-bg: #ecf7f8;
+  --solen-kpi-cyan-icon-bg: #d0eef0;
+  --solen-kpi-amber-bg: #fdf7ea;
+  --solen-kpi-amber-icon-bg: #fae9c6;
+
+  /* Overlay & shadow */
+  --solen-overlay: rgba(15, 23, 42, 0.36);
+  --solen-shadow-drawer: -8px 0 28px rgba(15, 23, 42, 0.14);
+  --solen-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --solen-chrome-bg: #1a1a1a;
+  --solen-bg-surface: #242424;
+  --solen-bg-subtle: #1a2e3d;
+  --solen-bg-sky-tint: #1e3446;
+
+  /* Borders */
+  --solen-border-hairline: #33363c;
+  --solen-border-control: #6b7280;
+
+  /* Typography */
+  --solen-text-primary: #e8eaed;
+  --solen-text-muted: #a0a6b2;
+
+  /* Brand & Actions (WCAG >= 4.5:1 verified) */
+  --solen-primary: #5ba4d4;
+  --solen-primary-action: #5ba4d4;
+  --solen-primary-hover: #74b5df;
+  --solen-on-primary: #0b1924;
+
+  /* Semantic status */
+  --solen-ok-text: #52c41a;
+  --solen-ok-bg: #162a1d;
+  --solen-ok-dot: #52c41a;
+
+  --solen-warn-text: #faad14;
+  --solen-warn-bg: #2e2412;
+  --solen-warn-dot: #faad14;
+
+  --solen-danger-action: #ff7875;
+  --solen-danger-bg: #351a1b;
+  --solen-on-danger: #2a0a0a;
+
+  --solen-official-text: #a78bfa;
+  --solen-official-bg: #292342;
+  --solen-official-border: #43386d;
+
+  /* Soft KPI card surfaces (dark) */
+  --solen-kpi-sky-bg: #1d2834;
+  --solen-kpi-sky-icon-bg: #23384c;
+  --solen-kpi-mint-bg: #1b2b22;
+  --solen-kpi-mint-icon-bg: #223c2c;
+  --solen-kpi-cyan-bg: #1a2c30;
+  --solen-kpi-cyan-icon-bg: #213c42;
+  --solen-kpi-amber-bg: #2c261b;
+  --solen-kpi-amber-icon-bg: #3d3320;
+
+  /* Overlay & shadow */
+  --solen-overlay: rgba(0, 0, 0, 0.56);
+  --solen-shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.48);
+  --solen-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
