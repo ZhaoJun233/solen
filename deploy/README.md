@@ -14,3 +14,18 @@ For migration use the scripts instead of Compose. Export `LEGACY_DB`, `LEGACY_EN
 Before switching features, stop the process and take an offline backup. Both variants recognize existing core and full histories. A fresh minimal database has no job table; first full startup creates it. A minimal startup preserves existing jobs without running them. Review outstanding jobs before enabling reminders again. Minimal imports do not import legacy jobs retroactively. Restore the backup for a downgrade to a previous release.
 
 Legacy cron defaults to Asia/Shanghai. The importer translates hour sets and shifts unrestricted-month weekday schedules (including ranges, lists and Sunday 7) to the previous UTC day when needed. Only successful conversions count toward `cron_timezone_converted_notice`. Unsupported time zones and complex shifts are stored disabled (`cron_timezone_review_disabled`); review the original schedule and recreate it in UTC before use.
+
+## Build and verify a release
+
+Use BuildKit on Linux amd64. Plain `docker build .` selects the headless target. For a specific release run `docker build --platform linux/amd64 --target TARGET -t solen:ci-smoke .` with the corresponding build argument before the final dot.
+
+| Variant | Target | Build argument | Expect reminders | Expect Web UI |
+| --- | --- | --- | --- | --- |
+| default | headless | none | true | false |
+| minimal | headless | `--build-arg SOLEN_CARGO_FLAGS=--no-default-features` | false | false |
+| web | web | none | true | true |
+| web-minimal | web | `--build-arg SOLEN_CARGO_FLAGS=--no-default-features` | false | true |
+
+Headless builds skip Node and contain no UI. Web builds use the pinned Node image, verify every asset and copy only the two statically linked executables and runtime directories into distroless/static. Both targets use UID 65532. Supply `--read-only` at runtime and keep the data mount writable. The container listens on all interfaces. Compose publishes only on host loopback. Isolate the container network and expose the control plane only through a trusted same-origin HTTPS proxy or private tunnel. Keep `/ui/`, `/web/assets/` and `/api/v1/` off public webhook routes. Log only route templates, excluding raw URIs, queries, authorization headers and bodies.
+
+On GitHub-hosted Linux runners, run e.g. `bash deploy/scripts/ci-smoke.sh web --expect-reminders true --expect-web-ui true`. Positional variants retain their defaults. For web builds export the matching manifest with `docker build --target manifest --output type=local,dest=frontend/dist .` in a clean checkout or set `SOLEN_MANIFEST` to its exported path. Use only the synthetic fixture. The smoke checks the 200 metadata or 501 disabled response, redirect, CSP, cache policy, gzip and asset hashes. It requires an image under 50 MiB and three positive one-second VmRSS samples below 51200 KiB after the assets and status refresh. The reported idle peak excludes sustained load and other container memory. CI compares image, executable and idle RSS differences for each pair. The image delta includes the different runtime bases and linking modes.

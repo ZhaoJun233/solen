@@ -1,5 +1,9 @@
 """Offline deployment contract tests; no host Docker daemon or HTTP access."""
+import gzip
+import hashlib
+import json
 import os
+import ci_smoke
 from pathlib import Path
 import secrets
 import shutil
@@ -18,6 +22,78 @@ CUT = "cutover-from-botagent.sh"
 BACK = "rollback-to-botagent.sh"
 OLD = f"{3:064d}"
 NEW = f"{1:064d}"
+
+class Smoke(unittest.TestCase):
+    def test_capabilities(self):
+        # Stop at the first Docker call so even malformed input cannot touch a daemon.
+        script = 'docker() { echo "$reminders $web"; exit 42; }; source deploy/scripts/ci-smoke.sh'
+        for variant, expected in [('default', 'true false'), ('minimal', 'false false'),
+                                  ('web', 'true true'), ('web-minimal', 'false true'),
+                                  ('default --expect-reminders false --expect-web-ui true', 'false true'),
+                                  ('web --expect-web-ui false --expect-reminders true', 'true false'),
+                                  ('minimal --expect-reminders 1', None), ('default --expect-web-ui', None),
+                                  ('default --unknown false', None), ('other', None)]:
+            with self.subTest(variant=variant):
+                run = subprocess.run([BASH, '-c', script, 'smoke', *variant.split()], cwd=ROOT,
+                                     capture_output=True, encoding='utf-8',
+                                     env=dict(os.environ, GITHUB_ACTIONS='true', RUNNER_OS='Linux'))
+                self.assertEqual(run.returncode, 42 if expected else 2, run.stderr)
+                if expected:
+                    self.assertEqual(run.stdout.strip(), expected)
+
+    def test_reminders(self):
+        def response(status, data):
+            def get(path, expected):
+                self.assertEqual(status, expected)
+                self.assertEqual(path, '/api/v1/reminders?conversation_key=group%3A10001')
+                return {}, json.dumps(data).encode()
+            return get
+        valid = {'conversation_key_masked': '<redacted chars=11 bytes=11>', 'items': []}
+        ci_smoke.check_reminders(response(200, valid), True)
+        ci_smoke.check_reminders(response(501, {'error': {'code': 'feature_disabled'}}), False)
+        for change in [{'payload_text': 'synthetic'}, {'created_by': '10001'},
+                       {'conversation_key_masked': 'group:10001'}, {'items': [{'payload_text': 'synthetic'}]}]:
+            with self.assertRaises(ValueError):
+                ci_smoke.check_reminders(response(200, valid | change), True)
+        with self.assertRaises(ValueError):
+            ci_smoke.check_reminders(response(501, {'error': {'code': 'other'}}), False)
+
+    def test_ui(self):
+        name = 'assets/app-12345678.js'
+        index = f'<script src="/web/{name}"></script>'.encode()
+        js = b'export {}'
+        manifest = chr(10).join(f'{hashlib.sha256(body).hexdigest()}  {path}'
+                                for path, body in [('index.html', index), (name, js)])
+        headers = {'content-security-policy': ci_smoke.CSP, 'referrer-policy': 'no-referrer',
+                   'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+                   'permissions-policy': 'camera=(), microphone=(), geolocation=()'}
+        responses = {('/ui', 'identity'): (308, {'location': '/ui/', 'cache-control': 'no-store'}, b''),
+                     ('/ui/', 'identity'): (200, headers, index),
+                     ('/web/' + name, 'gzip;q=0, identity'): (200, {'cache-control': ci_smoke.IMMUTABLE}, js),
+                     ('/web/' + name, 'gzip, identity;q=0'): (200, {'cache-control': ci_smoke.IMMUTABLE,
+                         'vary': 'Accept-Encoding', 'content-encoding': 'gzip'}, gzip.compress(js))}
+
+        def get(path, expected, encoding='identity'):
+            status, fields, body = responses[path, encoding]
+            self.assertEqual(status, expected)
+            return fields, body
+
+        ci_smoke.check_ui(get, True, manifest)
+        with self.assertRaises(AssertionError):
+            ci_smoke.check_ui(get, False, '')
+        for _, fields, _ in responses.values():
+            for key in list(fields):
+                saved = fields.pop(key)
+                with self.assertRaises(ValueError):
+                    ci_smoke.check_ui(get, True, manifest)
+                fields[key] = saved
+        for bad in ['', manifest.replace('app-', '../app-'), manifest.replace('  index.html', '  invalid')]:
+            with self.assertRaises(ValueError):
+                ci_smoke.check_ui(get, True, bad)
+        for path in ['/ui', '/ui/']:
+            responses[path, 'identity'] = (404, {}, b'')
+        ci_smoke.check_ui(get, False, '')
+
 
 class WebhookTemplates(unittest.TestCase):
     def test_disabled_channels_and_optional_references(self):

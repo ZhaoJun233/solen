@@ -1,4 +1,4 @@
-FROM rust:1.95.0-slim-bookworm AS builder
+FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
@@ -17,13 +17,49 @@ RUN for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs" "$
     cargo fetch --locked --target x86_64-unknown-linux-gnu && rm -r crates/*/src
 COPY crates/ crates/
 ARG SOLEN_CARGO_FLAGS=""
-RUN cargo build --release --locked --bin solend --bin solen ${SOLEN_CARGO_FLAGS} && \
+RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac && \
     install -d -o 65532 -g 65532 -m 0700 /rootfs/data && \
     install -d -o 65532 -g 65532 -m 0755 /rootfs/etc/solen
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
-COPY --from=builder --chown=65532:65532 /rootfs/ /
-COPY --from=builder /build/target/release/solend /build/target/release/solen /usr/local/bin/
+FROM sources AS headless-builder
+RUN --network=none cargo build --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS
+
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS frontend-builder
+WORKDIR /build/frontend
+COPY frontend/package*.json ./
+RUN npm ci --no-audit --replace-registry-host=always --registry=https://registry.npmjs.org
+COPY frontend/ ./
+COPY assets/brand/ ../assets/brand/
+RUN --network=none npm run build && cd dist && sha256sum -c assets-manifest.sha256
+
+FROM scratch AS manifest
+COPY --from=frontend-builder /build/frontend/dist/assets-manifest.sha256 /
+
+FROM sources AS web-builder
+COPY --from=frontend-builder /build/frontend/dist frontend/dist
+# Scope static CRT to target binaries. Host build scripts and proc macros remain dynamic.
+RUN --network=none RUSTFLAGS='-C target-feature=+crt-static' cargo build --target x86_64-unknown-linux-gnu \
+    --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS --features solen_server/web-ui && \
+    cd target/x86_64-unknown-linux-gnu/release && \
+    for bin in solend solen; do readelf -l "$bin" > /tmp/headers && ! grep -q INTERP /tmp/headers || exit 1; done && \
+    wc -c build/solen_control-*/out/web_assets.rs build/solen_control-*/out/web-ui/*
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS web
+COPY --from=web-builder /rootfs/ /
+COPY --from=web-builder /build/target/x86_64-unknown-linux-gnu/release/solend /build/target/x86_64-unknown-linux-gnu/release/solen /usr/local/bin/
+ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
+    SOLEN_PORT=18245 TZ=Asia/Shanghai
+USER 65532:65532
+WORKDIR /data
+EXPOSE 18245
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/solen", "status", "--probe", "healthz"]
+ENTRYPOINT ["/usr/local/bin/solend"]
+
+# Keep unqualified builds headless, including Compose.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS headless
+COPY --from=headless-builder /rootfs/ /
+COPY --from=headless-builder /build/target/release/solend /build/target/release/solen /usr/local/bin/
 ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
     SOLEN_PORT=18245 TZ=Asia/Shanghai
 USER 65532:65532
