@@ -257,6 +257,19 @@
   width: 56px;
 }
 
+/* Breakpoint layout runs in CSS so a resize never waits on JS event handlers. */
+@media (width < 960px) {
+  .solen-sidebar {
+    display: none;
+  }
+}
+
+@media (width < 640px) {
+  .solen-hide-below-sm {
+    display: none;
+  }
+}
+
 .solen-nav-item {
   color: var(--solen-text-primary);
 }
@@ -398,6 +411,9 @@
 }
 
 @media (min-width: 960px) {
+  .solen-mobile-only {
+    display: none;
+  }
   .solen-split {
     grid-template-columns: clamp(290px, 30%, 340px) minmax(0, 1fr);
     min-height: calc(100dvh - 162px);

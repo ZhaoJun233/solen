@@ -59,7 +59,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
 });
 
-const isMobile = computed(() => viewportWidth.value < 960);
 const isSidebarCollapsed = computed(() => {
   if (userCollapsedOverride.value !== null) {
     return userCollapsedOverride.value;
@@ -109,9 +108,8 @@ function iconForRoute(id: RouteId) {
   <div class="solen-chrome flex min-h-screen w-full">
     <!-- Desktop / Tablet Sidebar -->
     <aside
-      v-if="!isMobile"
       aria-label="主导航"
-      class="flex shrink-0 flex-col justify-between px-3 py-3 select-none"
+      class="solen-sidebar flex shrink-0 flex-col justify-between px-3 py-3 select-none"
       :class="isSidebarCollapsed ? 'solen-sidebar-collapsed' : 'solen-sidebar-expanded'"
     >
       <div class="min-w-0">
@@ -204,16 +202,15 @@ function iconForRoute(id: RouteId) {
       >
         <div class="flex min-w-0 items-center gap-2">
           <button
-            v-if="isMobile"
             type="button"
-            class="solen-btn solen-btn-ghost h-8 w-8 p-0"
+            class="solen-btn solen-btn-ghost solen-mobile-only h-8 w-8 p-0"
             aria-label="打开导航菜单"
             data-testid="mobile-menu-btn"
             @click="mobileMenuOpen = true"
           >
             <Menu :size="18" />
           </button>
-          <SolenMark v-if="isMobile" size="sm" />
+          <SolenMark size="sm" class="solen-mobile-only" />
           <div class="flex min-w-0 items-center gap-1.5 text-xs">
             <span class="solen-text-muted font-medium">Solen</span>
             <span class="solen-text-muted" aria-hidden="true">/</span>
@@ -223,7 +220,7 @@ function iconForRoute(id: RouteId) {
 
         <div class="flex shrink-0 items-center gap-2">
           <span
-            class="solen-pill hidden px-2.5 py-1 sm:inline-flex"
+            class="solen-pill solen-hide-below-sm px-2.5 py-1"
             :class="isReady ? 'solen-pill-ok' : 'solen-pill-warn'"
           >
             <span
