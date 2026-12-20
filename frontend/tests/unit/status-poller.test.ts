@@ -83,6 +83,41 @@ describe('single-flight status poller with visibility pause and lock teardown (S
     poller.dispose();
   });
 
+  it('resumes polling immediately and ignores the previous epoch finishing late', async () => {
+    const pending: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/v1/status') return new Promise<Response>(resolve => pending.push(resolve));
+      return makeJson(path === '/readyz' ? READY_DTO : HEALTH_DTO);
+    });
+    const poller = createStatusPoller({ baseIntervalMs: 1000 });
+    try {
+      poller.start();
+      expect(pending).toHaveLength(1);
+      lockSession();
+      expect(poller.loading.value).toBe(false);
+      setSessionToken('synthetic-next-token');
+      poller.start();
+      expect(pending).toHaveLength(2);
+      pending[0]?.(makeJson(STATUS_DTO));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poller.loading.value).toBe(true);
+      expect(poller.status.value).toBeNull();
+      await poller.refresh();
+      expect(pending).toHaveLength(2);
+      pending[1]?.(makeJson(STATUS_DTO));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poller.loading.value).toBe(false);
+      expect(poller.status.value?.ready).toBe(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(pending).toHaveLength(3);
+      pending[2]?.(makeJson(STATUS_DTO));
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      poller.dispose();
+    }
+  });
+
   it('backs off exponentially on transient failure and clears cached status on lock', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
       const url = String(input);

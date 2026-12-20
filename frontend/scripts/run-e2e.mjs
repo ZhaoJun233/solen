@@ -182,6 +182,58 @@ async function stop(child) {
   await exited;
 }
 
+async function checkSessionLifecycle(page, token) {
+  const field = page.getByTestId('token-input');
+  for (const type of ['beforeunload', 'pagehide', 'pageshow']) {
+    await field.fill('synthetic-draft');
+    const length = await field.evaluate((input, event) => {
+      window.dispatchEvent(event === 'beforeunload'
+        ? new Event(event) : new PageTransitionEvent(event, { persisted: true }));
+      return input.value.length;
+    }, type);
+    assert.equal(length, 0, type);
+  }
+
+  // Hold only the first poll's body after real headers arrive. Unlock also requests status.
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.__poll = { reads: 0, aborted: false, restore: () => { window.fetch = fetch; } };
+    window.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (new URL(response.url).pathname !== '/api/v1/status') return response;
+      const json = response.json.bind(response);
+      response.json = () => {
+        if (++window.__poll.reads !== 2) return json();
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => {
+          window.__poll.aborted = true;
+          reject(init.signal.reason);
+        }, { once: true }));
+      };
+      return response;
+    };
+  });
+  const login = async () => {
+    await field.fill(token);
+    await page.getByTestId('unlock-submit-btn').click();
+    await page.getByTestId('refresh-status-btn').waitFor();
+  };
+  try {
+    await login();
+    await page.waitForFunction(() => window.__poll.reads === 2);
+    await page.getByTestId('lock-session-btn').click();
+    await field.waitFor();
+    assert.equal(await page.evaluate(() => window.__poll.aborted), true);
+    await login();
+    await page.waitForFunction(() => window.__poll.reads >= 4 &&
+      document.querySelector('[data-testid="refresh-status-btn"]')?.disabled === false);
+    await page.waitForFunction(() => window.__poll.reads >= 5, undefined, { timeout: 15_000 });
+    await page.getByTestId('lock-session-btn').click();
+    await field.waitFor();
+  } finally {
+    await page.evaluate(() => { window.__poll.restore(); delete window.__poll; });
+  }
+}
+
 async function run() {
   let child = null;
   let tempDir = null;
@@ -331,6 +383,8 @@ supports_vision = ${i === 2}
     await page.waitForSelector('[data-testid="unlock-error"]');
     const inputAfterFail = await page.inputValue('[data-testid="token-input"]');
     assert.equal(inputAfterFail, '', 'Token input must clear immediately on submit');
+
+    if (tempDir) await checkSessionLifecycle(page, SYNTHETIC_TOKEN);
 
     // 4. Valid token unlock -> Overview
     await page.fill('[data-testid="token-input"]', SYNTHETIC_TOKEN);

@@ -146,7 +146,9 @@ jobs:
 
       - name: Build assets, manifest and enforce gzip budget
         working-directory: frontend
-        run: npm run build
+        run: |
+          npm run build
+          sha256sum dist/assets-manifest.sha256
 
       - name: Verify zero OpenAPI schema drift
         working-directory: frontend
@@ -160,6 +162,7 @@ jobs:
           rm -rf -- dist
           npm ci --offline --no-audit --replace-registry-host=always
           npm run build
+          sha256sum dist/assets-manifest.sha256
           sha256sum -c "$RUNNER_TEMP/manifest.sha256"
           (cd dist && sha256sum -c assets-manifest.sha256)
       - name: Exercise CSP and axe against a synthetic solend

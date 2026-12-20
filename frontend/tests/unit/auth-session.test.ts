@@ -9,7 +9,9 @@ import {
   registerInFlight,
   setSessionToken,
 } from '../../src/api/auth-session';
-import { fetchReadyz, fetchStatus, unlockWithToken } from '../../src/api/client';
+import { mount } from '@vue/test-utils';
+import UnlockView from '../../src/views/UnlockView.vue';
+import { fetchProtectedJson, fetchReadyz, fetchStatus, unlockWithToken } from '../../src/api/client';
 import { SolenApiError } from '../../src/api/types';
 import { THEME_STORAGE_KEY, setThemePreference } from '../../src/state/theme';
 
@@ -163,6 +165,55 @@ describe('authEpoch, non-persistence, and 401/503 session boundaries (M5)', () =
       code: 'control_auth_unconfigured',
     });
     expect(hasActiveToken()).toBe(false);
+  });
+
+  it.each(['lock', 'external', 'timeout'])('cancels a pending JSON body on %s', async cause => {
+    vi.useFakeTimers();
+    try {
+      setSessionToken(SYNTHETIC_TOKEN);
+      const external = new AbortController();
+      const response = jsonResponse({}, cause === 'external' ? 503 : 200);
+      const read = vi.spyOn(response, 'json');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_, init) => {
+        read.mockImplementationOnce(() => new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));
+        }));
+        return response;
+      });
+      const request = fetchProtectedJson('/api/v1/status', { method: 'GET', signal: external.signal });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(read).toHaveBeenCalledOnce();
+      const signal = fetchSpy.mock.calls[0]?.[1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      if (cause === 'lock') lockSession();
+      else if (cause === 'external') external.abort();
+      else vi.advanceTimersByTime(12_000);
+      expect(signal?.aborted).toBe(true);
+      await expect(request).rejects.toMatchObject({ code: 'request_aborted' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears unsubmitted credentials synchronously on navigation and repeated locks', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({
+      status: 'ok', service: 'solend', version: 'test', timestamp_unix: 1,
+    }));
+    const wrapper = mount(UnlockView, { props: { lockNotice: null } });
+    try {
+      const field = wrapper.get<HTMLInputElement>('input');
+      for (const event of ['beforeunload', 'pagehide', 'pageshow', 'lock', 'lock']) {
+        await field.setValue('synthetic-draft');
+        if (event === 'lock') lockSession();
+        else window.dispatchEvent(new Event(event));
+        expect(field.element.value, event).toBe('');
+        await wrapper.get('form').trigger('submit');
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('clears credentials on pagehide event', () => {

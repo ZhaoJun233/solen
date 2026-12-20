@@ -28,7 +28,7 @@ export function createStatusPoller(options?: {
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
-  let inFlight = false;
+  let inFlightEpoch: number | null = null;
   let consecutiveFailures = 0;
 
   function clearTimer(): void {
@@ -52,11 +52,11 @@ export function createStatusPoller(options?: {
   }
 
   async function refresh(): Promise<void> {
-    if (inFlight || !hasActiveToken()) {
+    const epoch = getAuthEpoch();
+    if (inFlightEpoch === epoch || !hasActiveToken()) {
       return;
     }
-    const epoch = getAuthEpoch();
-    inFlight = true;
+    inFlightEpoch = epoch;
     loading.value = true;
     clearTimer();
 
@@ -93,10 +93,10 @@ export function createStatusPoller(options?: {
       consecutiveFailures += 1;
       backoffMs.value = Math.min(baseInterval * 2 ** consecutiveFailures, maxBackoff);
     } finally {
-      inFlight = false;
-      loading.value = false;
-      if (running && hasActiveToken() && isEpochCurrent(epoch)) {
-        scheduleNext();
+      if (inFlightEpoch === epoch) {
+        inFlightEpoch = null;
+        loading.value = false;
+        if (isEpochCurrent(epoch)) scheduleNext();
       }
     }
   }
@@ -136,6 +136,9 @@ export function createStatusPoller(options?: {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     }
     if (clearCache) {
+      inFlightEpoch = null;
+      loading.value = false;
+      health.value = null;
       status.value = null;
       ready.value = null;
       error.value = null;

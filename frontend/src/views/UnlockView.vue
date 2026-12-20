@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { Moon, Sun } from 'lucide-vue-next';
+import { onSessionLock } from '../api/auth-session';
 import { fetchHealthz, unlockWithToken } from '../api/client';
 import {
   SolenApiError,
@@ -20,13 +21,19 @@ const emit = defineEmits<{
 
 const { resolvedTheme, toggleLightDark } = useTheme();
 
-const tokenInput = ref('');
+const tokenInput = ref<HTMLInputElement>();
 const submitting = ref(false);
 const errorMessage = ref<string | null>(null);
 const health = ref<HealthResponse | null>(null);
 const healthFailed = ref(false);
 
+function clearDraft(): void {
+  if (tokenInput.value) tokenInput.value.value = '';
+}
+
+const unsubscribe = onSessionLock(clearDraft);
 onMounted(async () => {
+  window.addEventListener('pageshow', clearDraft);
   try {
     health.value = await fetchHealthz();
     healthFailed.value = false;
@@ -36,15 +43,17 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  tokenInput.value = '';
+  window.removeEventListener('pageshow', clearDraft);
+  unsubscribe();
+  clearDraft();
 });
 
 async function handleSubmit(): Promise<void> {
   if (submitting.value) {
     return;
   }
-  const candidate = tokenInput.value;
-  tokenInput.value = '';
+  const candidate = tokenInput.value?.value ?? '';
+  clearDraft();
   errorMessage.value = null;
 
   if (!candidate.trim()) {
@@ -138,7 +147,7 @@ async function handleSubmit(): Promise<void> {
           </label>
           <input
             id="solen-control-token"
-            v-model="tokenInput"
+            ref="tokenInput"
             type="password"
             name="control-token"
             autocomplete="new-password"

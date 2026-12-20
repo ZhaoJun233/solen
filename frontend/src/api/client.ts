@@ -202,32 +202,25 @@ function friendlyErrorMessage(status: number, code: string): string {
   return `请求失败（HTTP ${status}）。`;
 }
 
-async function parseErrorResponse(response: Response): Promise<SolenApiError> {
+function parseErrorResponse(response: Response, payload: unknown): SolenApiError {
   const retryAfterSecs = parseRetryAfter(response);
-  if (isJsonContentType(response)) {
-    try {
-      const payload: unknown = await response.json();
-      if (
-        typeof payload === 'object' &&
-        payload !== null &&
-        'error' in payload &&
-        typeof (payload as { error: unknown }).error === 'object' &&
-        (payload as { error: unknown }).error !== null
-      ) {
-        const errObj = (payload as { error: Record<string, unknown> }).error;
-        const code = typeof errObj.code === 'string' ? errObj.code : `http_${response.status}`;
-        const kind = typeof errObj.kind === 'string' ? errObj.kind : 'internal';
-        return new SolenApiError({
-          status: response.status,
-          code,
-          kind,
-          message: friendlyErrorMessage(response.status, code),
-          retryAfterSecs,
-        });
-      }
-    } catch {
-      // Fall through to non-JSON / malformed error handling.
-    }
+  if (
+    typeof payload === 'object' &&
+    payload !== null &&
+    'error' in payload &&
+    typeof (payload as { error: unknown }).error === 'object' &&
+    (payload as { error: unknown }).error !== null
+  ) {
+    const errObj = (payload as { error: Record<string, unknown> }).error;
+    const code = typeof errObj.code === 'string' ? errObj.code : `http_${response.status}`;
+    const kind = typeof errObj.kind === 'string' ? errObj.kind : 'internal';
+    return new SolenApiError({
+      status: response.status,
+      code,
+      kind,
+      message: friendlyErrorMessage(response.status, code),
+      retryAfterSecs,
+    });
   }
   return new SolenApiError({
     status: response.status,
@@ -238,44 +231,50 @@ async function parseErrorResponse(response: Response): Promise<SolenApiError> {
   });
 }
 
-async function fetchWithTimeout(
+async function fetchJsonWithTimeout(
   url: URL,
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   externalSignal?: AbortSignal,
-): Promise<Response> {
+): Promise<{ response: Response; data: unknown }> {
   const controller = new AbortController();
   const unregister = registerInFlight(controller);
 
   const onExternalAbort = () => {
     controller.abort();
   };
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      unregister();
-      throw new SolenApiError({
-        status: 0,
-        code: 'request_aborted',
-        kind: 'cancelled',
-        message: '请求已中止或超时。',
-      });
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
   const timer = setTimeout(() => {
     controller.abort();
   }, timeoutMs);
 
   try {
-    return await fetch(url.toString(), {
+    if (externalSignal?.aborted) controller.abort();
+    controller.signal.throwIfAborted();
+    const response = await fetch(url.toString(), {
       ...init,
       credentials: 'omit',
       redirect: 'error',
       signal: controller.signal,
     });
+    // Headers can arrive long before the body. Keep the same cancellation scope for both.
+    if (!isJsonContentType(response)) {
+      controller.abort();
+      return { response, data: undefined };
+    }
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch (err) {
+      if (response.ok || !(err instanceof SyntaxError)) throw err;
+      // Preserve HTTP error handling for malformed error envelopes.
+    }
+    controller.signal.throwIfAborted();
+    return { response, data };
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    if (err instanceof SyntaxError) throw err;
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       throw new SolenApiError({
         status: 0,
         code: 'request_aborted',
@@ -303,12 +302,12 @@ async function fetchWithTimeout(
  */
 export async function fetchHealthz(): Promise<HealthResponse> {
   const url = normalizeSameOriginUrl('/healthz');
-  const response = await fetchWithTimeout(url, {
+  const { response, data } = await fetchJsonWithTimeout(url, {
     method: 'GET',
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) {
-    throw await parseErrorResponse(response);
+    throw parseErrorResponse(response, data);
   }
   if (!isJsonContentType(response)) {
     throw new SolenApiError({
@@ -318,7 +317,7 @@ export async function fetchHealthz(): Promise<HealthResponse> {
       message: '存活探针未返回 application/json。',
     });
   }
-  return validateHealthResponse(await response.json());
+  return validateHealthResponse(data);
 }
 
 /**
@@ -327,15 +326,14 @@ export async function fetchHealthz(): Promise<HealthResponse> {
  */
 export async function fetchReadyz(): Promise<ReadyResponse> {
   const url = normalizeSameOriginUrl('/readyz');
-  const response = await fetchWithTimeout(url, {
+  const { response, data } = await fetchJsonWithTimeout(url, {
     method: 'GET',
     headers: { Accept: 'application/json' },
   });
   if ((response.status === 200 || response.status === 503) && isJsonContentType(response)) {
-    const raw: unknown = await response.json();
-    return validateReadyResponse(raw);
+    return validateReadyResponse(data);
   }
-  throw await parseErrorResponse(response);
+  throw parseErrorResponse(response, data);
 }
 
 export async function fetchProtectedJson(
@@ -367,7 +365,7 @@ export async function fetchProtectedJson(
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetchWithTimeout(
+  const { response, data } = await fetchJsonWithTimeout(
     url,
     {
       method: options.method,
@@ -379,7 +377,7 @@ export async function fetchProtectedJson(
   );
 
   if (!response.ok) {
-    const apiErr = await parseErrorResponse(response);
+    const apiErr = parseErrorResponse(response, data);
     // Only kick the active session if this request used the session token (not a probe unlock attempt)
     // and belongs to the current authEpoch.
     if (!options.tokenOverride) {
@@ -401,7 +399,6 @@ export async function fetchProtectedJson(
     });
   }
 
-  const data: unknown = await response.json();
   if (!options.tokenOverride && !isEpochCurrent(epoch)) {
     throw new SolenApiError({
       status: 0,
