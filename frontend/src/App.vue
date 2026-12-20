@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount } from 'vue';
+import { defineAsyncComponent, onBeforeUnmount } from 'vue';
 import { useAuthSession } from './api/auth-session';
 import type { StatusResponse } from './api/types';
 import { createStatusPoller } from './composables/useStatusPoller';
@@ -8,8 +8,11 @@ import AppShell from './components/AppShell.vue';
 import ConversationsView from './views/ConversationsView.vue';
 import TopologyView from './views/TopologyView.vue';
 import OverviewView from './views/OverviewView.vue';
-import PlaceholderView from './views/PlaceholderView.vue';
 import UnlockView from './views/UnlockView.vue';
+
+const AccessRulesView = defineAsyncComponent(() => import('./views/AccessRulesView.vue'));
+const ToolsView = defineAsyncComponent(() => import('./views/ToolsView.vue'));
+const VaultView = defineAsyncComponent(() => import('./views/VaultView.vue'));
 
 const { unlocked, lockNotice, lockSession } = useAuthSession();
 const { currentRoute, navigateTo } = useHashRouter();
@@ -61,11 +64,8 @@ onBeforeUnmount(() => {
       @refresh="poller.refresh"
     />
     <ConversationsView v-else-if="currentRoute === 'conversations'" />
-    <PlaceholderView
-      v-else
-      :key="currentRoute"
-      :route="currentRoute"
-      @back-overview="navigateTo('overview')"
-    />
+    <AccessRulesView v-else-if="currentRoute === 'access-rules'" />
+    <ToolsView v-else-if="currentRoute === 'tools'" />
+    <VaultView v-else-if="currentRoute === 'vault'" />
   </AppShell>
 </template>

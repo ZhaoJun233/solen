@@ -29,6 +29,18 @@
 - **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选核心工具（`websearch`、`fetch_doc`、独立可选 `reminder`）+ SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
 - **精选核心数据只读迁移**：`solen migrate-from-botagent` 严格只读导入历史 `botagent.db` 核心 Bot 数据与 `.env`，绝不原地修改旧库。
 
+## 产品界面展示
+
+`Vue 3` · `TypeScript` · `Tailwind CSS` · `Reka UI` · `Vite`
+
+截图来自启用 `web-ui` 的 `solend` 实例，全部使用合成数据。
+
+| 运行总览 | 运行总览 · 深色模式 |
+| --- | --- |
+| ![浅色模式下的运行总览](docs/assets/ui/overview-light.png) | ![深色模式下的运行总览](docs/assets/ui/overview-dark.png) |
+| **机器人与模型** | **对话管理** |
+| ![通道隔离与模型提供者](docs/assets/ui/topology-light.png) | ![对话列表与回复设置](docs/assets/ui/conversations-light.png) |
+
 ## 快速开始（Phase 0.5 基线）
 
 ```bash

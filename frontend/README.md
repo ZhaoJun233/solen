@@ -14,6 +14,10 @@
 - **三通道互相隔离**：OneBot、飞书与 QQ 官方按通道独立展示与筛选，不出现「私域」标识；`official:` 强防护策略零退化。
 - **保留的安全边界**：同源调用、令牌仅驻留内存、严格 CSP、无在线聊天/消息回放、无插件市场、无在线改写静态配置、无浏览器端自运维/自重启；`solen_control` 永久保留 `/web/assets/*` 缺失即 `404` + `Cache-Control: no-store` 护栏。
 
+## 产品截图
+
+在仓库根目录执行 `cargo build -p solen_server --features web-ui --locked`，使用最新的 `frontend/dist`。在 `frontend/` 下运行 `npm run test:e2e` 时，设置 `SOLEN_PREVIEW_DIR=../docs/assets/ui` 可更新四张 1440 × 900 截图。截图只在测试自行启动的合成实例上生成，使用真实 API，先于故障注入。设置 `SOLEN_HEADED=1` 可显示浏览器窗口。
+
 ## 构建纪律
 
 - 统一使用 `npm` 与精确版本锁（`package.json` / `package-lock.json`），支持 `npm ci`、`npm run typecheck`、`npm run test:unit`、`npm run build`（自动生成 `assets-manifest.sha256` 并校验首屏 `<= 120 KiB` / 总资源 `<= 180 KiB` gzip 预算）、`npm run check:openapi` 与真实 CSP `npm run test:e2e`。

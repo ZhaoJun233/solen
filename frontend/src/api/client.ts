@@ -161,14 +161,20 @@ function parseRetryAfter(response: Response): number | undefined {
   if (!raw) {
     return undefined;
   }
-  const parsed = Number.parseInt(raw.trim(), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  const parsed = /^\d+$/.test(raw.trim()) ? Number(raw) : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function friendlyErrorMessage(status: number, code: string): string {
   if (status === 401 || code === 'unauthorized') {
     return '访问令牌无效或已失效，请重新输入控制令牌解锁。';
   }
+  if (status === 403 && code === 'protected_control_secret') return '当前控制令牌受保护，无法删除。';
+  if (status === 403 && code === 'official_reminder_forbidden') return 'QQ 官方通道禁止读取或取消提醒。';
+  if (status === 501 && code === 'feature_disabled') return '定时提醒未编译或未启用。';
+  if (status === 409 && code === 'reload_in_progress') return '已有重载正在进行，请稍后重试。';
+  if (status === 409 && code === 'duplicate_tool_name') return '工具名称重复，请修正配置后再加载。';
+  if (status === 400 && code === 'config_file_not_configured') return '未指定配置文件，无法重载 MCP。';
   if (status === 403 && code === 'official_domain_forbidden') {
     return 'QQ 官方通道受隔离策略保护，不允许此操作（如开启主动插话）。';
   }
@@ -332,7 +338,7 @@ export async function fetchReadyz(): Promise<ReadyResponse> {
   throw await parseErrorResponse(response);
 }
 
-async function fetchProtectedJson(
+export async function fetchProtectedJson(
   path: string,
   options: {
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
@@ -412,7 +418,7 @@ async function fetchProtectedJson(
  * Verifies a candidate Bearer token against `GET /api/v1/status` and promotes it into
  * the in-memory closure only after verification succeeds.
  */
-export async function unlockWithToken(candidateToken: string): Promise<StatusResponse> {
+export async function unlockWithToken(candidateToken: string, onVerified?: (status: StatusResponse) => void): Promise<StatusResponse> {
   const trimmed = candidateToken.trim();
   if (!trimmed || /[\r\n]/.test(trimmed)) {
     throw new SolenApiError({
@@ -422,12 +428,16 @@ export async function unlockWithToken(candidateToken: string): Promise<StatusRes
       message: '请输入有效的单行控制面访问令牌。',
     });
   }
-  const { data } = await fetchProtectedJson('/api/v1/status', {
-    method: 'GET',
-    tokenOverride: trimmed,
+  const { data, epoch } = await fetchProtectedJson('/api/v1/status', {
+    method: 'GET', tokenOverride: trimmed,
   });
+  if (!isEpochCurrent(epoch)) {
+    throw new SolenApiError({ status: 0, code: 'stale_auth_epoch', kind: 'cancelled', message: '会话已切换，请重新解锁。' });
+  }
   const status = validateStatusResponse(data);
   setSessionToken(trimmed);
+  // Vue unmounts the unlock form on the next tick, before its await continuation.
+  onVerified?.(status);
   return status;
 }
 

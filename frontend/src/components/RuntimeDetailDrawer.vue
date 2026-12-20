@@ -76,7 +76,7 @@ function formatUnix(ts: number | undefined): string {
           </DialogClose>
         </div>
 
-        <div class="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <div tabindex="0" role="region" aria-label="运行详情" class="flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <section aria-labelledby="drawer-probes-heading">
             <h3 id="drawer-probes-heading" class="mb-2.5 text-sm font-semibold">
               探针与版本

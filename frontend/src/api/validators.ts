@@ -35,7 +35,7 @@ const KNOWN_PACING_KEYS = new Set<string>([
   'interjection_cooldown_secs',
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -43,7 +43,7 @@ function isFiniteInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value);
 }
 
-function failContract(detail: string): never {
+export function failContract(detail: string): never {
   throw new SolenApiError({
     status: 502,
     code: 'invalid_response_contract',

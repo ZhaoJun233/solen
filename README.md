@@ -30,6 +30,18 @@
 - **Native Rust tools + standard MCP**: focused built-in tools (`websearch`, `fetch_doc`, optional `reminder`) and SSRF-guarded Streamable HTTP / optional stdio MCP behind a single `ToolProvider` abstraction.
 - **Selective read-only legacy migration**: `solen migrate-from-botagent` reads legacy `botagent.db` (`v20`) in strict read-only mode to import core bot data without mutating source files.
 
+## Product Preview
+
+`Vue 3` · `TypeScript` · `Tailwind CSS` · `Reka UI` · `Vite`
+
+Captured from the optional `web-ui` build of `solend` using synthetic data.
+
+| Runtime overview | Runtime overview · dark |
+| --- | --- |
+| ![Runtime overview in light mode](docs/assets/ui/overview-light.png) | ![Runtime overview in dark mode](docs/assets/ui/overview-dark.png) |
+| **Channels and models** | **Conversation settings** |
+| ![Channel isolation and model providers](docs/assets/ui/topology-light.png) | ![Conversation list and reply settings](docs/assets/ui/conversations-light.png) |
+
 ## Workspace Layout
 
 | Layer | Crate | Role |

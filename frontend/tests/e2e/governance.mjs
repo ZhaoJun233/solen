@@ -11,11 +11,13 @@ export function seedConversations(tempDir) {
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.executemany('INSERT INTO conversations(conversation_key,channel_kind,title_masked,pacing_json,last_active_unix) VALUES(?,?,?,?,?)', [
-        ('group:10001','qq_private','Example A',sys.argv[2],100),
-        ('group:10002','qq_private','Example B',None,100),
-        ('feishu:10001','feishu','Example C','{"future":1}',90),
-        (sys.argv[3],'qq_official','Example D',None,80)])
-    db.execute("INSERT INTO conversation_summaries VALUES('group:10001','synthetic-summary',42,100)")
+        ('group:10001','qq_private','Example A',sys.argv[2],1797642000),
+        ('group:10002','qq_private','Example B',None,1797642000),
+        ('feishu:10001','feishu','Example C','{"future":1}',1797641700),
+        (sys.argv[3],'qq_official','Example D',None,1797641400)])
+    db.execute("INSERT INTO conversation_summaries VALUES('group:10001','synthetic-summary',42,1797642000)")
+    db.execute("INSERT INTO scheduled_jobs VALUES('sample-01','group:10001','synthetic-author','once',NULL,2051222400,'synthetic-payload',1,NULL,1700000000,1700000000)")
+    db.execute("INSERT INTO access_rules VALUES(?, '10001', 'member', 0, ?, 100)", (sys.argv[3], '["fetch_doc"]'))
 `, path.join(tempDir, 'solen.db'), JSON.stringify(pacing), official], { encoding: 'utf8' });
 }
 
@@ -32,7 +34,7 @@ export async function governance(page, baseUrl, token, audit) {
       if (columns) assert.equal(await page.locator('article').first().evaluate(el => getComputedStyle(el.parentElement).gridTemplateColumns.split(' ').length), count);
       if (name === 'detail' && width === 390) await row('Example A').click();
       if (name === 'detail') await settings.waitFor();
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, `${name} overflow ${width}`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `${name} overflow ${width}`);
       if (process.env.SOLEN_CAPTURE_DIR && [320,1440].includes(width)) {
         await page.screenshot({ path: path.join(process.env.SOLEN_CAPTURE_DIR, `${name}-${width}.png`) });
       }
@@ -53,6 +55,7 @@ export async function governance(page, baseUrl, token, audit) {
     await route.fulfill({ response, json: data });
   });
   await btn('刷新').click();
+  await page.getByText('Example 3', { exact: true }).waitFor();
   for (const text of ['正常','已暂停','恢复中','未知']) await page.getByText(`熔断器 · ${text}`).waitFor();
   await audit('Topology four-state fixture dark');
   await theme();

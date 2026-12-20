@@ -54,8 +54,7 @@ async function handleSubmit(): Promise<void> {
 
   submitting.value = true;
   try {
-    const status = await unlockWithToken(candidate);
-    emit('unlocked', status);
+    await unlockWithToken(candidate, status => emit('unlocked', status));
   } catch (err) {
     if (err instanceof SolenApiError) {
       errorMessage.value = err.message;

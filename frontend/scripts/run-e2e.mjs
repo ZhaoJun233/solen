@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
+import { once } from 'node:events';
+import { administration, matrix, preview } from '../tests/e2e/administration.mjs';
 import { governance, seedConversations } from '../tests/e2e/governance.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -83,33 +85,34 @@ function findPlaywrightFallbackExecutable() {
 }
 
 async function launchBrowser() {
+  const headless = process.env.SOLEN_HEADED !== '1';
   try {
-    return await chromium.launch({ headless: true });
+    return await chromium.launch({ headless });
   } catch (err) {
     const fallback = findPlaywrightFallbackExecutable();
     if (fallback) {
-      return await chromium.launch({ headless: true, executablePath: fallback });
+      return await chromium.launch({ headless, executablePath: fallback });
     }
     throw err;
   }
 }
 
-async function waitForHealthz(baseUrl, timeoutMs = 15000) {
+async function waitForReady(baseUrl, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${baseUrl}/healthz`, { redirect: 'manual' });
+      const res = await fetch(`${baseUrl}/readyz`, { redirect: 'manual' });
       if (res.status === 200) {
         return;
       }
-      lastError = new Error(`/healthz returned HTTP ${res.status}`);
+      lastError = new Error(`/readyz returned HTTP ${res.status}`);
     } catch (err) {
       lastError = err;
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error(`Timed out waiting for ${baseUrl}/healthz: ${String(lastError)}`);
+  throw new Error(`Timed out waiting for ${baseUrl}/readyz: ${String(lastError)}`);
 }
 
 async function assertAxeClean(page, label) {
@@ -166,6 +169,13 @@ async function assertStorageWhitelist(page, label) {
   assert.equal(state.cookie, '', `${label}: cookies must remain empty`);
 }
 
+async function stop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  child.kill('SIGTERM');
+  await exited;
+}
+
 async function run() {
   let child = null;
   let tempDir = null;
@@ -180,8 +190,11 @@ async function run() {
       baseUrl = `http://127.0.0.1:${port}`;
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solen-fe-e2e-'));
 
+      const config = path.join(tempDir, 'synthetic.toml');
       const env = {
-        ...process.env,
+        ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('SOLEN_'))),
+        SOLEN_CONFIG: config,
+        SYNTHETIC_MODEL_KEY: 'synthetic-model-key',
         SOLEN_BIND_HOST: '127.0.0.1',
         SOLEN_PORT: String(port),
         SOLEN_DATA_DIR: tempDir,
@@ -189,23 +202,36 @@ async function run() {
         SOLEN_MASTER_KEY: SYNTHETIC_MASTER_KEY,
         SOLEN_LOG_LEVEL: 'warn',
       };
-      child = spawn(binPath, [], {
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stderrBuf = '';
-      child.stderr.on('data', (chunk) => {
-        stderrBuf += chunk.toString();
-      });
-      child.on('exit', (code) => {
-        if (code !== null && code !== 0) {
-          console.error(`solend exited early (${code}): ${stderrBuf}`);
-        }
-      });
-
-      await waitForHealthz(baseUrl);
-      assert.equal((await fetch(`${baseUrl}/readyz`)).status, 200);
+      const start = async contents => {
+        fs.writeFileSync(config, contents, 'utf8');
+        child = spawn(binPath, [], { env, cwd: tempDir, stdio: ['ignore', 'ignore', 'pipe'] });
+        child.stderr.resume();
+        await waitForReady(baseUrl);
+        assert.equal((await fetch(`${baseUrl}/healthz`)).status, 200);
+      };
+      // Bootstrap a real vault-backed control key and exercise feature-disabled precedence.
+      await start('[tools.reminders]\nenabled = false\n');
+      const headers = { Authorization: `Bearer ${SYNTHETIC_TOKEN}`, 'Content-Type': 'application/json' };
+      const disabled = await fetch(`${baseUrl}/api/v1/reminders?conversation_key=OfFiCiAl%3Agroup%3A10001`, { headers });
+      assert.equal(disabled.status, 501);
+      assert.equal((await disabled.json()).error.code, 'feature_disabled');
+      const stored = await fetch(`${baseUrl}/api/v1/secrets/operator`, { method: 'PUT', headers, body: JSON.stringify({ value: SYNTHETIC_TOKEN }) });
+      assert.equal(stored.status, 200);
+      await stop(child);
+      const providers = ['primary', 'backup', 'vision'].map((id, i) => `
+[[providers]]
+id = "${id}"
+kind = "openai_compatible"
+base_url = "https://example.com/v1"
+default_model = "example-${id}"
+api_key_ref = "\${SYNTHETIC_MODEL_KEY}"
+priority = ${i + 1}
+supports_vision = ${i === 2}
+`).join('');
+      await start(`[server]\ncontrol_token_ref = "operator"\n${providers}\n[models]\ndefault = [{ provider_id = "primary" }]\n`);
       seedConversations(tempDir);
+      const spec = await fetch(`${baseUrl}/api/v1/openapi.json`, { headers });
+      assert.deepEqual(await spec.json(), JSON.parse(fs.readFileSync(path.join(FRONTEND_DIR, 'openapi/solen-openapi.json'), 'utf8')));
     }
 
     // 1. Verify real HTTP redirect & strict CSP headers from solend
@@ -226,14 +252,30 @@ async function run() {
       viewport: { width: 1440, height: 900 },
     });
     const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    const audit = async label => {
+      await assertStorageWhitelist(page, label);
+      await assertNoForbiddenCopy(page, label);
+      axeReports.push(await assertAxeClean(page, label));
+    };
 
     const consoleErrors = [];
+    const httpFailures = [];
+    page.on('response', response => {
+      if (response.status() >= 400) httpFailures.push(`${response.status()} ${new URL(response.url()).pathname}`);
+    });
     const pageErrors = [];
     const cspViolations = [];
     const forbiddenRequests = [];
 
     await page.addInitScript(() => {
       window.__solenCspViolations = [];
+      window.__badWrites = 0;
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (this !== localStorage || key !== 'solen.theme' || !['dark','light','system'].includes(value)) window.__badWrites++;
+        return set.call(this, key, value);
+      };
       window.addEventListener('securitypolicyviolation', (event) => {
         window.__solenCspViolations.push({
           directive: event.violatedDirective,
@@ -264,6 +306,7 @@ async function run() {
     await assertStorageWhitelist(page, 'Unlock (Light)');
     axeReports.push(await assertAxeClean(page, 'Unlock (Light)'));
 
+    await matrix(page, 'Unlock', audit, 'unlock-theme-toggle');
     // Toggle to Dark on Unlock
     await page.click('[data-testid="unlock-theme-toggle"]');
     await page.waitForTimeout(220);
@@ -298,6 +341,9 @@ async function run() {
 
     axeReports.push(await assertAxeClean(page, 'Overview (Light)'));
 
+    if (tempDir) assert.equal(await page.getByText('等待首次同步').count(), 0);
+    await matrix(page, 'Overview', audit);
+    if (tempDir) await preview(page, 'overview-light');
     // 5. Reka UI Drawer open + Esc close + focus return
     const triggerBtn = page.locator('[data-testid="open-detail-drawer-btn"]');
     await triggerBtn.click();
@@ -343,6 +389,11 @@ async function run() {
       );
     }
 
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (tempDir) {
+      await preview(page, 'overview-dark');
+      await administration(page, baseUrl, SYNTHETIC_TOKEN, audit);
+    }
     // 8. Hash navigation & Lock teardown
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.click('aside nav a[href="#/topology"]');
@@ -359,6 +410,7 @@ async function run() {
     await page.waitForSelector('[data-testid="token-input"]');
     await assertStorageWhitelist(page, 'After Lock');
 
+    assert.equal(await page.evaluate(() => window.__badWrites), 0);
     const recordedCsp = await page.evaluate(() => window.__solenCspViolations ?? []);
     cspViolations.push(...recordedCsp);
 
@@ -369,9 +421,14 @@ async function run() {
       `CSP violations detected: ${JSON.stringify(cspViolations)}`,
     );
     assert.equal(pageErrors.length, 0, `Page errors detected: ${pageErrors.join(' | ')}`);
-    // Filter out expected 401 network log from intentional wrong-token negative test
+    // Chromium also logs each failed resource. Check the exact HTTP failures separately.
+    const expectedFailures = ['401 /api/v1/status'];
+    if (tempDir) expectedFailures.push('403 /api/v1/reminders', '429 /api/v1/tools/reload-mcp',
+      '409 /api/v1/tools/reload-mcp', '409 /api/v1/tools/reload-mcp', '501 /api/v1/reminders',
+      '403 /api/v1/secrets/operator', ...Array(3).fill('503 /api/v1/secrets/example'));
+    assert.deepEqual(httpFailures.sort(), expectedFailures.sort());
     const unexpectedConsoleErrors = consoleErrors.filter(
-      (msg) => !msg.includes('status of 401'),
+      msg => !/^Failed to load resource: the server responded with a status of (401|403|409|429|501|503)\b/.test(msg),
     );
     assert.equal(
       unexpectedConsoleErrors.length,
@@ -385,18 +442,12 @@ async function run() {
         `  axe [${report.label}]: 0 Serious/Critical (${report.passes} rules passed, ${report.minorOrModerate} minor/moderate)`,
       );
     }
-    console.log('  CSP violations: 0 | Page errors: 0 | Forbidden O2 requests: 0');
+    console.log(`  axe scans: ${axeReports.length} | CSP violations: 0 | Page errors: 0 | Unexpected console errors: 0 | Forbidden O2 requests: 0 | Disallowed storage writes: 0`);
   } finally {
     if (browser) {
       await browser.close().catch(() => {});
     }
-    if (child && !child.killed) {
-      child.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 300));
-      if (!child.killed) {
-        child.kill('SIGKILL');
-      }
-    }
+    await stop(child);
     if (tempDir && fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
