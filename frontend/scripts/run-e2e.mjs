@@ -116,6 +116,12 @@ async function waitForReady(baseUrl, timeoutMs = 15000) {
 }
 
 async function assertAxeClean(page, label) {
+  // Reka can focus the dialog while its entrance animation still affects contrast.
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll('.solen-modal-content, .solen-drawer-content, .solen-drawer-overlay')]
+      .every(el => getComputedStyle(el).opacity === '1' &&
+        el.getAnimations().every(animation => animation.playState === 'finished')),
+  );
   const results = await new AxeBuilder({ page }).analyze();
   const severe = results.violations.filter(
     (v) => v.impact === 'serious' || v.impact === 'critical',
