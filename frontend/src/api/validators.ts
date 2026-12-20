@@ -11,6 +11,7 @@ import {
   type ConversationRecord,
   type ConversationsListResponse,
   type HealthResponse,
+  type OpenApiDocumentResponse,
   type ReadyResponse,
   type StatusResponse,
 } from './types';
@@ -642,11 +643,27 @@ export function validateConversationDetailResponse(raw: unknown): ConversationDe
 }
 
 export function validateClearContextResponse(raw: unknown): ClearContextResponse {
-  if (!isRecord(raw) || typeof raw.cleared !== 'boolean' || typeof raw.conversation_key !== 'string') {
-    failContract('clear-context 响应缺少必填字段');
+  if (!isRecord(raw) || raw.cleared !== true || typeof raw.conversation_key !== 'string') {
+    failContract('clear-context 响应未确认清除或缺少必填字段');
   }
   return {
-    cleared: raw.cleared,
+    cleared: true,
     conversation_key: raw.conversation_key,
   };
+}
+
+export function validateOpenApiDocument(raw: unknown): OpenApiDocumentResponse {
+  if (!isRecord(raw)) {
+    failContract('OpenAPI 文档必须是对象');
+  }
+  if (raw.openapi !== '3.1.0') {
+    failContract('OpenAPI 文档版本必须为 3.1.0');
+  }
+  for (const field of ['info', 'paths', 'components'] as const) {
+    const value = raw[field];
+    if (!isRecord(value) || Object.keys(value).length === 0) {
+      failContract(`OpenAPI 文档 ${field} 必须是非空对象`);
+    }
+  }
+  return raw as OpenApiDocumentResponse;
 }

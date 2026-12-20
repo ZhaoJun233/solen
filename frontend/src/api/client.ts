@@ -25,6 +25,7 @@ import {
   validateConversationRecord,
   validateConversationsListResponse,
   validateHealthResponse,
+  validateOpenApiDocument,
   validateReadyResponse,
   validateStatusResponse,
 } from './validators';
@@ -151,9 +152,68 @@ export function encodePathSegment(raw: string): string {
   return encoded;
 }
 
+const MEDIA_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function isQuotedString(value: string): boolean {
+  if (value.length < 2 || value.charCodeAt(0) !== 0x22 || value.charCodeAt(value.length - 1) !== 0x22) {
+    return false;
+  }
+  for (let i = 1; i < value.length - 1; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0x5c) {
+      i += 1;
+      if (i >= value.length - 1) return false;
+      const escaped = value.charCodeAt(i);
+      if (escaped !== 0x09 && (escaped < 0x20 || escaped > 0xff || escaped === 0x7f)) return false;
+      continue;
+    }
+    const valid = code === 0x09 || (code >= 0x20 && code <= 0xff && code !== 0x7f && code !== 0x22);
+    if (!valid) return false;
+  }
+  return true;
+}
+
+/**
+ * Accepts a single strict `application/json` media type (RFC 9110), allowing only a
+ * well-formed `charset` parameter; rejects suffixes, comma-joined values and malformed parameters.
+ */
+export function isJsonMediaType(raw: string | null): boolean {
+  if (raw === null) return false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) return false;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const parts = trimmed.split(';');
+  if ((parts[0] ?? '').trim().toLowerCase() !== 'application/json') return false;
+  const seen = new Set<string>();
+  for (let i = 1; i < parts.length; i += 1) {
+    const param = (parts[i] ?? '').trim();
+    if (!param) return false;
+    const separator = param.indexOf('=');
+    if (separator <= 0 || separator === param.length - 1) return false;
+    const name = param.slice(0, separator);
+    const value = param.slice(separator + 1);
+    if (!MEDIA_TOKEN.test(name)) return false;
+    const lowerName = name.toLowerCase();
+    if (lowerName !== 'charset' || seen.has(lowerName)) return false;
+    seen.add(lowerName);
+    let charset: string;
+    if (MEDIA_TOKEN.test(value)) {
+      charset = value;
+    } else if (isQuotedString(value)) {
+      charset = value.slice(1, -1);
+    } else {
+      return false;
+    }
+    if (!MEDIA_TOKEN.test(charset)) return false;
+  }
+  return true;
+}
+
 function isJsonContentType(response: Response): boolean {
-  const ct = response.headers.get('content-type') ?? '';
-  return ct.toLowerCase().startsWith('application/json');
+  return isJsonMediaType(response.headers.get('content-type'));
 }
 
 function parseRetryAfter(response: Response): number | undefined {
@@ -286,9 +346,8 @@ async function fetchJsonWithTimeout(
         message: friendlyErrorMessage(401, 'unauthorized'),
       });
     }
-    // Headers can arrive long before the body. Keep the same cancellation scope for both.
+    // Headers can arrive long before the body. Callers reject invalid media types without reading the body.
     if (!isJsonContentType(response)) {
-      controller.abort();
       return { response, data: undefined };
     }
     let data: unknown;
@@ -589,7 +648,8 @@ export async function clearConversationContext(
  */
 export async function exportOpenApiSpec(): Promise<{ filename: string; bytes: number }> {
   const { data } = await fetchProtectedJson('/api/v1/openapi.json', { method: 'GET' });
-  const pretty = `${JSON.stringify(data, null, 2)}\n`;
+  const spec = validateOpenApiDocument(data);
+  const pretty = `${JSON.stringify(spec, null, 2)}\n`;
   const blob = new Blob([pretty], { type: 'application/json;charset=utf-8' });
   const objectUrl = URL.createObjectURL(blob);
   const filename = 'solen-openapi.json';

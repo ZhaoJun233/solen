@@ -28,6 +28,13 @@ export type ConversationPacingOverride = NonNullable<ConversationPatchRequest['p
 export type ClearContextResponse =
   paths['/api/v1/conversations/{key}/clear-context']['post']['responses']['200']['content']['application/json'];
 
+export type OpenApiDocumentResponse = Record<string, unknown> & {
+  openapi: '3.1.0';
+  info: Record<string, unknown>;
+  paths: Record<string, unknown>;
+  components: Record<string, unknown>;
+};
+
 export type ControlErrorEnvelope =
   components['responses']['ControlError']['content']['application/json'];
 

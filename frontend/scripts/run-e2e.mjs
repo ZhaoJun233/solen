@@ -11,6 +11,7 @@ import { once } from 'node:events';
 import { administration, matrix, preview } from '../tests/e2e/administration.mjs';
 import { governance, seedConversations } from '../tests/e2e/governance.mjs';
 import { unauthorizedHeadersLifecycle } from '../tests/e2e/lifecycle.mjs';
+import { openApiContractExport } from '../tests/e2e/contract.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -387,6 +388,7 @@ supports_vision = ${i === 2}
 
     if (tempDir) await checkSessionLifecycle(page, SYNTHETIC_TOKEN);
     await unauthorizedHeadersLifecycle(browser);
+    await openApiContractExport(browser);
 
     // 4. Valid token unlock -> Overview
     await page.fill('[data-testid="token-input"]', SYNTHETIC_TOKEN);

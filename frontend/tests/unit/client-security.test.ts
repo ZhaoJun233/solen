@@ -3,7 +3,9 @@ import { lockSession, setSessionToken } from '../../src/api/auth-session';
 import {
   encodePathSegment,
   fetchHealthz,
+  fetchReadyz,
   fetchStatus,
+  isJsonMediaType,
   normalizeSameOriginUrl,
 } from '../../src/api/client';
 
@@ -81,5 +83,98 @@ describe('same-origin URL normalization, dot-segment rejection, and fetch isolat
     await expect(fetchStatus()).rejects.toMatchObject({
       code: 'unexpected_content_type',
     });
+  });
+
+  it('parses only strict single application/json media types (B-04b)', () => {
+    for (const valid of [
+      'application/json',
+      'APPLICATION/JSON',
+      ' application/json ',
+      'application/json; charset=utf-8',
+      'application/json;charset=UTF-8',
+      'application/json; charset="utf-8"',
+      'Application/JSON; Charset="UTF-8"',
+      'application/json; charset=us-ascii',
+    ]) {
+      expect(isJsonMediaType(valid), valid).toBe(true);
+    }
+    for (const invalid of [
+      null,
+      '',
+      '   ',
+      'application/json-seq',
+      'application/problem+json',
+      'text/json',
+      'application/json, text/plain',
+      'application/json, application/json',
+      'application/json;',
+      'application/json;;charset=utf-8',
+      'application/json; charset',
+      'application/json; charset=',
+      'application/json; charset=""',
+      'application/json; charset="utf-8',
+      'application/json; charset=utf-8;',
+      'application/json; charset=utf-8; charset=utf-8',
+      'application/json; charset=utf-8; foo=bar',
+      'application/json; charset = utf-8',
+      'application/json; charset="utf-8" extra',
+      'application/json; charset=utf-8, text/plain',
+      'application/json\n',
+      'application/json; charset=utf-8\r\nX-Injected: 1',
+      'application/json/extra',
+    ]) {
+      expect(isJsonMediaType(invalid), String(invalid)).toBe(false);
+    }
+  });
+
+  it('rejects suffix, comma-joined and missing media types on public and protected JSON endpoints', async () => {
+    const statusBody = {
+      service: 'solend',
+      version: '0.1.0',
+      timestamp_unix: 1,
+      ready: true,
+      components: { storage: true },
+      channels: [],
+      providers: [],
+      runtime: {
+        active_actors: 1,
+        channel_count: 0,
+        provider_count: 0,
+        tool_count: 0,
+        reminders_compiled: true,
+        reminders_enabled: true,
+        backpressure: { dropped_turns: 0, mailbox_full: 0 },
+      },
+    };
+    const encoded = (body: unknown, contentType: string | null, status = 200): Response => {
+      const headers = new Headers();
+      if (contentType !== null) headers.set('content-type', contentType);
+      return new Response(new TextEncoder().encode(JSON.stringify(body)), { status, headers });
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    setSessionToken('synthetic-token-10001');
+    for (const contentType of ['application/json-seq', 'application/json, text/plain', null]) {
+      fetchSpy.mockResolvedValueOnce(encoded(statusBody, contentType));
+      await expect(fetchStatus(), String(contentType)).rejects.toMatchObject({
+        code: 'unexpected_content_type',
+      });
+      fetchSpy.mockResolvedValueOnce(
+        encoded({ status: 'ok', service: 'solend', version: '0.1.0', timestamp_unix: 1 }, contentType),
+      );
+      await expect(fetchHealthz(), String(contentType)).rejects.toMatchObject({
+        code: 'unexpected_content_type',
+      });
+      fetchSpy.mockResolvedValueOnce(
+        encoded(
+          { status: 'ready', service: 'solend', version: '0.1.0', timestamp_unix: 1, components: {} },
+          contentType,
+        ),
+      );
+      await expect(fetchReadyz(), String(contentType)).rejects.toMatchObject({
+        code: 'unexpected_non_json_error',
+      });
+    }
+    fetchSpy.mockResolvedValueOnce(encoded(statusBody, 'application/json; charset=utf-8'));
+    await expect(fetchStatus()).resolves.toMatchObject({ service: 'solend' });
   });
 });
