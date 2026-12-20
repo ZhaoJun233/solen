@@ -231,11 +231,29 @@ function parseErrorResponse(response: Response, payload: unknown): SolenApiError
   });
 }
 
+function discardResponseBody(response: Response, controller: AbortController): void {
+  // Cancel the unread stream and abort the request so the connection closes without waiting for a stalled body.
+  try {
+    const body = response.body;
+    if (body && !body.locked) {
+      void body.cancel().catch(() => {});
+    }
+  } catch {
+    // Synthetic or already-closed streams may not support cancellation.
+  }
+  try {
+    controller.abort();
+  } catch {
+    // Already aborted by a concurrent session lock.
+  }
+}
+
 async function fetchJsonWithTimeout(
   url: URL,
   init: RequestInit,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   externalSignal?: AbortSignal,
+  stopOnUnauthorized = false,
 ): Promise<{ response: Response; data: unknown }> {
   const controller = new AbortController();
   const unregister = registerInFlight(controller);
@@ -258,6 +276,16 @@ async function fetchJsonWithTimeout(
       redirect: 'error',
       signal: controller.signal,
     });
+    // A known 401 is terminal for protected requests; waiting for a stalled error body would delay lockout.
+    if (stopOnUnauthorized && response.status === 401) {
+      discardResponseBody(response, controller);
+      throw new SolenApiError({
+        status: 401,
+        code: 'unauthorized',
+        kind: 'policy_denied',
+        message: friendlyErrorMessage(401, 'unauthorized'),
+      });
+    }
     // Headers can arrive long before the body. Keep the same cancellation scope for both.
     if (!isJsonContentType(response)) {
       controller.abort();
@@ -273,6 +301,7 @@ async function fetchJsonWithTimeout(
     controller.signal.throwIfAborted();
     return { response, data };
   } catch (err) {
+    if (err instanceof SolenApiError) throw err;
     if (err instanceof SyntaxError) throw err;
     if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       throw new SolenApiError({
@@ -365,27 +394,39 @@ export async function fetchProtectedJson(
     headers['Content-Type'] = 'application/json';
   }
 
-  const { response, data } = await fetchJsonWithTimeout(
-    url,
-    {
-      method: options.method,
-      headers,
-      body: options.body,
-    },
-    DEFAULT_TIMEOUT_MS,
-    options.signal,
-  );
+  let response: Response;
+  let data: unknown;
+  try {
+    ({ response, data } = await fetchJsonWithTimeout(
+      url,
+      {
+        method: options.method,
+        headers,
+        body: options.body,
+      },
+      DEFAULT_TIMEOUT_MS,
+      options.signal,
+      true,
+    ));
+  } catch (err) {
+    if (err instanceof SolenApiError && err.status === 401 && !options.tokenOverride) {
+      // Only the active session is evicted; a stale 401 must not disturb a newer unlock.
+      if (!lockSessionIfEpochMatches(epoch, err.message)) {
+        throw new SolenApiError({
+          status: 0,
+          code: 'stale_auth_epoch',
+          kind: 'cancelled',
+          message: '认证会话已切换，已丢弃过期响应。',
+        });
+      }
+    }
+    throw err;
+  }
 
   if (!response.ok) {
     const apiErr = parseErrorResponse(response, data);
-    // Only kick the active session if this request used the session token (not a probe unlock attempt)
-    // and belongs to the current authEpoch.
-    if (!options.tokenOverride) {
-      if (apiErr.status === 401) {
-        lockSessionIfEpochMatches(epoch, apiErr.message);
-      } else if (apiErr.status === 503 && apiErr.code === 'control_auth_unconfigured') {
-        lockSessionIfEpochMatches(epoch, apiErr.message);
-      }
+    if (!options.tokenOverride && apiErr.status === 503 && apiErr.code === 'control_auth_unconfigured') {
+      lockSessionIfEpochMatches(epoch, apiErr.message);
     }
     throw apiErr;
   }

@@ -51,6 +51,19 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function hangingUnauthorizedResponse() {
+  const cancel = vi.fn().mockResolvedValue(undefined);
+  const json = vi.fn(() => new Promise<never>(() => {}));
+  const response = {
+    status: 401,
+    ok: false,
+    headers: new Headers({ 'content-type': 'application/json; charset=utf-8' }),
+    body: { locked: false, cancel },
+    json,
+  } as unknown as Response;
+  return { response, cancel, json };
+}
+
 describe('authEpoch, non-persistence, and 401/503 session boundaries (M5)', () => {
   beforeEach(() => {
     lockSession();
@@ -118,6 +131,80 @@ describe('authEpoch, non-persistence, and 401/503 session boundaries (M5)', () =
 
     await expect(fetchStatus()).rejects.toBeInstanceOf(SolenApiError);
     expect(hasActiveToken()).toBe(false);
+  });
+
+  it('locks immediately on a current-epoch 401 header without reading the response body', async () => {
+    const epochBefore = setSessionToken(SYNTHETIC_TOKEN);
+    const { response, cancel, json } = hangingUnauthorizedResponse();
+    let signal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_input, init) => {
+      signal = init?.signal ?? undefined;
+      return response;
+    });
+
+    await expect(fetchStatus()).rejects.toMatchObject({
+      status: 401,
+      code: 'unauthorized',
+      message: '访问令牌无效或已失效，请重新输入控制令牌解锁。',
+    });
+    expect(hasActiveToken()).toBe(false);
+    expect(getAuthEpoch()).toBeGreaterThan(epochBefore);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(json).not.toHaveBeenCalled();
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('discards a stale-epoch 401 header without locking or disturbing the newer session', async () => {
+    setSessionToken('synthetic-old-token');
+    let resolveFetch!: (response: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveFetch = resolve; }),
+    );
+    const oldRequest = fetchProtectedJson('/api/v1/status', { method: 'GET' });
+    const oldSignal = fetchSpy.mock.calls[0]?.[1]?.signal;
+    const newEpoch = setSessionToken(SYNTHETIC_TOKEN);
+    const listener = vi.fn();
+    const unsub = onSessionLock(listener);
+    const { response, cancel, json } = hangingUnauthorizedResponse();
+    try {
+      resolveFetch(response);
+      await expect(oldRequest).rejects.toMatchObject({
+        status: 0,
+        code: 'stale_auth_epoch',
+        kind: 'cancelled',
+      });
+      expect(getAuthEpoch()).toBe(newEpoch);
+      expect(hasActiveToken()).toBe(true);
+      expect(getBearerTokenForEpoch(newEpoch)).toBe(SYNTHETIC_TOKEN);
+      expect(listener).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(json).not.toHaveBeenCalled();
+      expect(oldSignal?.aborted).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('rejects an unlock probe 401 immediately without locking or reading the body', async () => {
+    lockSession();
+    const epochBefore = getAuthEpoch();
+    const { response, cancel, json } = hangingUnauthorizedResponse();
+    let signal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_input, init) => {
+      signal = init?.signal ?? undefined;
+      return response;
+    });
+
+    await expect(unlockWithToken(SYNTHETIC_TOKEN)).rejects.toMatchObject({
+      status: 401,
+      code: 'unauthorized',
+      message: '访问令牌无效或已失效，请重新输入控制令牌解锁。',
+    });
+    expect(hasActiveToken()).toBe(false);
+    expect(getAuthEpoch()).toBe(epochBefore);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(json).not.toHaveBeenCalled();
+    expect(signal?.aborted).toBe(true);
   });
 
   it('distinguishes all three 503 classes without false session eviction', async () => {

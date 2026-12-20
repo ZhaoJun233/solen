@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { lockSession, setSessionToken } from '../../src/api/auth-session';
+import { hasActiveToken, lockSession, setSessionToken } from '../../src/api/auth-session';
 import { createStatusPoller } from '../../src/composables/useStatusPoller';
 
 const HEALTH_DTO = {
@@ -41,6 +41,19 @@ function makeJson(body: unknown, status = 200): Response {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8' },
   });
+}
+
+function hangingUnauthorizedResponse() {
+  const cancel = vi.fn().mockResolvedValue(undefined);
+  const json = vi.fn(() => new Promise<never>(() => {}));
+  const response = {
+    status: 401,
+    ok: false,
+    headers: new Headers({ 'content-type': 'application/json; charset=utf-8' }),
+    body: { locked: false, cancel },
+    json,
+  } as unknown as Response;
+  return { response, cancel, json };
 }
 
 describe('single-flight status poller with visibility pause and lock teardown (S3)', () => {
@@ -105,6 +118,73 @@ describe('single-flight status poller with visibility pause and lock teardown (S
       expect(poller.status.value).toBeNull();
       await poller.refresh();
       expect(pending).toHaveLength(2);
+      pending[1]?.(makeJson(STATUS_DTO));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poller.loading.value).toBe(false);
+      expect(poller.status.value?.ready).toBe(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(pending).toHaveLength(3);
+      pending[2]?.(makeJson(STATUS_DTO));
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      poller.dispose();
+    }
+  });
+
+  it('locks on 401 response headers and schedules no further poll', async () => {
+    let statusCalls = 0;
+    let resolveStatus!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/v1/status') {
+        statusCalls += 1;
+        return new Promise<Response>((resolve) => { resolveStatus = resolve; });
+      }
+      return Promise.resolve(makeJson(path === '/readyz' ? READY_DTO : HEALTH_DTO));
+    });
+    const poller = createStatusPoller({ baseIntervalMs: 1000 });
+    try {
+      poller.start();
+      expect(statusCalls).toBe(1);
+      const { response, cancel, json } = hangingUnauthorizedResponse();
+      resolveStatus(response);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hasActiveToken()).toBe(false);
+      expect(poller.loading.value).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(json).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(statusCalls).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      poller.dispose();
+    }
+  });
+
+  it('ignores a stale-epoch 401 while a newer session is polling', async () => {
+    const pending: Array<(response: Response) => void> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/v1/status') {
+        return new Promise<Response>((resolve) => { pending.push(resolve); });
+      }
+      return Promise.resolve(makeJson(path === '/readyz' ? READY_DTO : HEALTH_DTO));
+    });
+    const poller = createStatusPoller({ baseIntervalMs: 1000 });
+    try {
+      poller.start();
+      expect(pending).toHaveLength(1);
+      lockSession();
+      setSessionToken('synthetic-next-token');
+      poller.start();
+      expect(pending).toHaveLength(2);
+      const { response, cancel, json } = hangingUnauthorizedResponse();
+      pending[0]?.(response);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hasActiveToken()).toBe(true);
+      expect(poller.loading.value).toBe(true);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(json).not.toHaveBeenCalled();
       pending[1]?.(makeJson(STATUS_DTO));
       await vi.advanceTimersByTimeAsync(0);
       expect(poller.loading.value).toBe(false);
