@@ -11,10 +11,10 @@
 
 本 RFC 冻结 Solen `v0.1.0` 的两项跨模块契约；后续实现、测试与文档均不得偏离：
 
-1. **物理隔离优先于协议鉴权**：在线本地对话不挂载于 HTTP 控制面，也不复用任何浏览器/HTTP 凭证；Linux 首版通过私有目录与 Unix Domain Socket 文件权限实现物理隔离。非 Linux（含 Windows）不提供在线 UDS 路径，仅保留显式离线的 `--standalone` 单进程模式。
+1. **物理隔离优先于协议鉴权**：在线本地对话不挂载于 HTTP 控制面，也不复用任何浏览器/HTTP 凭证；Linux 首版通过私有目录与 Unix Domain Socket 文件权限实现物理隔离。非 Linux（含 Windows）不提供在线 UDS 路径，仅保留显式离线的 `--standalone` 完全无工具单进程模式（不注册、不下发、不执行任何工具）。
 2. **硬限额预算默认关闭且 Fail-Closed**：`daily_token_budget` 缺省为 `None`；一旦启用，任何未证明上界的上游请求在发出前被拒绝，任何已发出但结果未知的尝试都不得静默退还额度。
 3. **零交叉红线**：D1-A 与 D2-A 均不得放宽 [RFC 0003](0003-solen-optional-web-ui.md) 与 [RFC 0002](0002-solen-pure-bot-architecture.md) 的既有安全边界，包括浏览器零在线对话与零消息回放、`official:` 信任域隔离，以及 `/api/v1/*` 单操作者管理面与聊天消息面三级 RBAC 的分层授权。
-4. **存储版本单调性**：本 RFC 将 `CURRENT_SCHEMA_VERSION` 从 `3` 升至 `4`；迁移仅向前，旧版二进制打开 v4 数据库必须 Fail-Closed 拒绝（`SchemaTooNew`），降级须恢复迁移前热备份。
+4. **存储版本单调性**：本 RFC 将 `CURRENT_SCHEMA_VERSION` 从 `3` 升至 `4`；迁移仅向前，旧版二进制打开 v4 数据库必须 Fail-Closed 拒绝（`StorageError::SchemaVersionTooNew`），降级须恢复迁移前热备份。
 
 ---
 
@@ -30,13 +30,13 @@
 | 对端凭证 | 每次 accept 后读取 `SO_PEERCRED`（`peer_cred()`）；对端 UID 必须等于 daemon 当前 UID 或为 `0`（root）；缺少或不可识别的对端信息一律断开，Fail-Closed |
 | 与控制面隔离 | UDS 不注册到 Axum 路由表；`/api/v1/*` 的共享 Bearer 令牌不能认证 UDS，UDS 也无任何 HTTP 或浏览器入口；RFC 0003 Web UI 不增加本地对话或 UDS 代理端点 |
 | 容器执行 | 容器内以同一 UID（默认 `65532:65532`）直接运行 CLI，经工作卷内的 `solen.sock` 连接；不为本地对话额外发布网络端口 |
-| 非 Linux 边界 | 非 Linux 平台（含 Windows）不提供在线 UDS 监听；`solen chat` 只能以显式 `--standalone` 离线单进程模式运行（见 §2.6） |
+| 非 Linux 边界 | 非 Linux 平台（含 Windows）不提供在线 UDS 监听；`solen chat` 只能以显式 `--standalone` 完全无工具离线单进程模式运行（见 §2.6） |
 
 ### 2.2 本地对话协议与主体授权
 
 1. **服务端固定主体**：在线本地对话的主体由 `solend` 服务端固定解析；客户端报文不得传入或覆盖 `role`、`sender`、`allowed_tools`、通道 key 或其他会话前缀字段，出现这类字段按非法请求拒绝，绝不静默忽略。
 2. **会话与模型别名校验**：仅接受 `local:<session>` 形式的会话键，校验前缀、长度、字符集并拒绝路径分隔符与控制字符；仅接受配置中已定义的逻辑模型别名，未知别名拒绝。
-3. **显式规则与零隐式通配**：在线本地会话必须具备显式访问规则；未知会话默认拒绝（Fail-Closed），不得继承全局通配或 `Local` 通道的默认放行。工具调用仍经既有三级 RBAC 门控；非只读工具（如 `memory_write`）不得因本地通道而自动放行。
+3. **显式规则与零隐式通配**：在线本地会话必须具备显式访问规则；未知会话默认拒绝（Fail-Closed），不得继承全局通配或 `Local` 通道的默认放行。工具调用仍经既有三级 RBAC 门控；非只读工具（如 `memory_write`）不得因本地通道而自动放行。该工具门控仅适用于在线 UDS 路径；非 Linux `--standalone` 按 §2.6 完全禁用一切工具。
 4. **禁用全局历史克隆捕获**：生产 `LocalChannel` 的历史克隆捕获路径不得用于 UDS 在线对话；每次请求由服务端显式组装当前会话上下文与作用域。
 5. **单请求回执**：v0.1.0 不提供流式增量，仅返回单请求最终 JSON 回执，至少包含下列机器码之一：`replied`、`suppressed`、`duplicate`、`backpressure`、`cancelled`、`timeout`、`policy_denied`、`safe_error_delivery_failed`。回执不得回显密钥、令牌、消息完整正文或原始外部 ID。
 6. **资源上限与取消传播**：
@@ -64,10 +64,10 @@
 - 运行目录属主或权限错误、socket 类型异常、`peer_cred` 不满足、未知会话、请求超限、校验失败、陈旧 socket 清理失败：全部返回显式错误并拒绝服务，不降级为宽松模式。
 - 单个 UDS 连接或指令失败不得杀死 `solend` 主进程或影响既有 HTTP 通道，只关闭该连接。
 
-### 2.6 非 Linux（含 Windows）`--standalone` 离线单进程边界
+### 2.6 非 Linux（含 Windows）`--standalone` 完全无工具离线单进程边界
 
 1. 非 Linux 平台不创建 UDS 监听，也不提供在线本地对话守护进程入口；`solen chat` 在这些平台须显式指定 `--standalone`。
-2. `--standalone` 明示为**离线单进程模式**：由 CLI 进程内直接装配最小运行时完成单轮或交互对话，不启动 `solend`、不开放 HTTP 控制面、不接入任何 IM 通道，并明示无在线工具能力边界（外网/进程类工具禁用）。帮助文案与错误信息必须明确标注该边界。
+2. `--standalone` 明示为**离线单进程模式**：由 CLI 进程内直接装配最小运行时完成单轮或交互对话，不启动 `solend`、不开放 HTTP 控制面、不接入任何 IM 通道，并实行**完全无工具离线边界**：不注册、不下发、不执行任何工具（显式涵盖本地 `memory_write`、可选 `reminder` 以及全部 MCP 工具）；工具目录为空，模型请求不携带工具定义，任何工具调用请求一律拒绝且不产生工具副作用。帮助文案与错误信息必须明确标注该边界。
 3. 防呆：若检测到 `solen.lock` 被运行中的守护进程持有，或已配置端口被占用，`--standalone` 必须显式报错并给出停止守护进程或改用在线连接的指引，不得静默并发写入同一数据库或抢占端口。
 4. 未显式给出 `--standalone` 时，非 Linux 平台的在线模式必须显式失败并说明平台不支持，绝不自动降级为离线模式。
 
@@ -98,7 +98,7 @@
    - `status`：`reserved`（已预占/在途）、`settled`（已按实际用量结算）、`released`（未发出、已释放）、`unresolved`（已发出但结果未知或缺失 usage）；
    - `reserved_tokens`：预占额度；`actual_tokens`：结算后的实际用量（可空）；
    - 上下文引用：`provider_id`、`model`、`trace_id`（可空）、`created_unix`、`updated_unix`。
-4. 计入窗口已用的状态为 `reserved`、`settled` 与 `unresolved`；`released` 不计入。旧版二进制打开 v4 数据库必须 Fail-Closed 拒绝（`SchemaTooNew`）。
+4. 计入窗口已用的状态为 `reserved`、`settled` 与 `unresolved`；`released` 不计入。旧版二进制打开 v4 数据库必须 Fail-Closed 拒绝（`StorageError::SchemaVersionTooNew`）。
 
 ### 3.3 预留、对账与窗口归属
 
@@ -139,15 +139,17 @@
 - 未知 `local:<session>` 无显式规则时拒绝；同会话串行、跨会话并发不串话；
 - 断连与超时触发引擎取消；请求体、并发、排队、整轮上限返回对应机器码；
 - UDS 运维 `backup` 产物通过 `PRAGMA integrity_check(1)`，校验失败删除坏副本；离线备份持独占锁；
-- 非 Linux `--standalone` 显式生效，且与运行中 `solen.lock` 或端口冲突时报错，不静默降级。
+- 非 Linux `--standalone` 显式生效，且与运行中 `solen.lock` 或端口冲突时报错，不静默降级；
+- `--standalone` 完全无工具：工具目录为空、模型请求不携带工具定义，任何工具调用请求（含 `memory_write`、`reminder` 与全部 MCP 工具）均被拒绝且不产生副作用。
 
 ### 4.2 D2-A 必需回归
 
-- v3→v4 迁移、全新库初始化、`reminders` 开启/关闭两条历史路径、v4 备份还原与旧版二进制拒绝（`SchemaTooNew`）；
+- v3→v4 迁移、全新库初始化、`reminders` 开启/关闭两条历史路径、v4 备份还原与旧版二进制拒绝（`StorageError::SchemaVersionTooNew`）；
 - 并发请求争抢最后额度时预占原子性（总预占不超限）；
 - 预算拒绝后上游请求计数增量为 `0`、熔断故障计数不增、不切换备用、半开许可立即释放；
 - 跨午夜完成的尝试记入开始日 UTC 窗口；
 - 未发出释放、出网未知/断流/无 usage 保留未决额度不退款；
+- 崩溃重启后处于 `reserved` 态的未决记录继续计入当日窗口占用（不自动释放、不退还额度），新尝试仍受硬限额约束；
 - 保留期清理删除过期已结清明细且保留所有未决记录；
 - 多模态无可靠上界在预算启用时显式拒绝。
 

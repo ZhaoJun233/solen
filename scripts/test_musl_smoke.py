@@ -1,10 +1,15 @@
 """Offline contract tests for release-dryrun.yml and deploy/scripts/musl-smoke.sh."""
+import ast
+import base64
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,16 +156,28 @@ class ReleaseDryRunWorkflow(unittest.TestCase):
         self.assertIn("for crate in libsqlite3-sys aws-lc-sys rustls; do", self.raw)
         self.assertIn("if grep -F web-ui features.txt; then", self.raw)
         self.assertIn('libsqlite3-sys feature "bundled"', self.raw)
-        self.assertIn('cargo build --locked --release --target "$TARGET" --bin solend --bin solen',
-                      self.raw)
+        probe = "Probe target-isolated musl C static linking"
+        build = "cargo build --locked --release --target \"$TARGET\" --bin solend --bin solen"
+        self.assertIn(probe, self.raw)
+        self.assertIn(build, self.raw)
+        self.assertLess(self.raw.index(probe), self.raw.index(build))
+        self.assertIn('cc_var="CC_${target_env}"', self.raw)
+        self.assertIn('cc="${!cc_var:-}"', self.raw)
+        self.assertIn('"$cc" -static -O2', self.raw)
+        self.assertIn("C_STATIC_PROBE_OK", self.raw)
         self.assertIn("readelf --version", self.raw)
         self.assertIn("bash deploy/scripts/musl-smoke.sh", self.raw)
         self.assertIn("--solend \"target/$TARGET/release/solend\"", self.raw)
         self.assertIn("--solen \"target/$TARGET/release/solen\"", self.raw)
         self.assertIn("smoke-summary.txt", self.raw)
         self.assertIn("sha256sum solend solen > SHA256SUMS", self.raw)
+        self.assertIn("chmod 0755", self.raw)
+        self.assertIn("tar --sort=name", self.raw)
+        self.assertIn('"dist/solen-musl-dryrun-${TARGET}.tar.gz"', self.raw)
         self.assertIn("name: solen-musl-dryrun-${{ matrix.target }}", self.raw)
-        self.assertIn("path: dist/solen-musl-dryrun-${{ matrix.target }}/", self.raw)
+        self.assertIn("dist/solen-musl-dryrun-${{ matrix.target }}/", self.raw)
+        self.assertIn("dist/solen-musl-dryrun-${{ matrix.target }}.tar.gz", self.raw)
+        self.assertIn("dist/solen-musl-dryrun-${{ matrix.target }}.tar.gz.sha256", self.raw)
 
     def test_no_release_or_registry_write_steps(self):
         forbidden = [
@@ -177,6 +194,105 @@ class ReleaseDryRunWorkflow(unittest.TestCase):
         ]
         for pattern in forbidden:
             self.assertNotRegex(self.raw, pattern)
+
+
+class WssPongFrameContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        script = (SCRIPTS / "musl-smoke.sh").read_text(encoding="utf-8")
+        marker = 'cat > "$tmp/wss_server.py" <<\'PY\'\n'
+        start = script.index(marker) + len(marker)
+        end = script.index("\nPY\n", start)
+        tree = ast.parse(script[start:end])
+        wanted = {"recv_exact", "recv_headers", "handle"}
+        body = [node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name in wanted]
+        assert {node.name for node in body} == wanted
+        cls.namespace = {
+            "base64": base64,
+            "hashlib": hashlib,
+            "socket": socket,
+            "time": time,
+            "expected_token": "synthetic",
+        }
+        exec(compile(ast.Module(body=body, type_ignores=[]), "<wss_server>", "exec"),
+             cls.namespace)
+
+    def run_handle(self, frames):
+        parts = [
+            b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: placeholder\r\n"
+            b"Authorization: Bearer synthetic\r\n\r\n",
+            *frames,
+        ]
+        markers = []
+
+        class FakeSocket:
+            def __init__(self):
+                self.parts = iter(parts)
+
+            def wrap_socket(self, raw, server_side):
+                return self
+
+            def recv(self, _count):
+                return next(self.parts, b"")
+
+            def sendall(self, _data):
+                pass
+
+            def settimeout(self, _timeout):
+                pass
+
+            def close(self):
+                pass
+
+        namespace = self.namespace
+        namespace["ctx"] = FakeSocket()
+        namespace["write_marker"] = markers.append
+        namespace["handle"](None)
+        self.assertTrue(markers, "handle did not write a marker")
+        return markers[-1]
+
+    def test_valid_masked_empty_pong_is_accepted(self):
+        marker = self.run_handle([b"\x8a\x80", b"\x00\x00\x00\x00"])
+        self.assertIn("pong=ok", marker)
+        self.assertNotIn("pong_error", marker)
+
+    def test_valid_pong_with_split_mask_bytes_is_accepted(self):
+        marker = self.run_handle([b"\x8a\x80", b"\x00\x00", b"\x12\x34"])
+        self.assertIn("pong=ok", marker)
+        self.assertNotIn("pong_error", marker)
+
+    def test_truncated_masked_pong_is_rejected(self):
+        marker = self.run_handle([b"\x8a\x80"])
+        self.assertIn("pong=missing", marker)
+        self.assertNotIn("pong=ok", marker)
+        self.assertIn("truncated_mask", marker)
+
+    def test_unmasked_pong_is_rejected(self):
+        marker = self.run_handle([b"\x8a\x00"])
+        self.assertIn("pong=missing", marker)
+        self.assertNotIn("pong=ok", marker)
+        self.assertIn("invalid_second_byte=0x00", marker)
+
+    def test_nonzero_rsv_pong_is_rejected(self):
+        for first in (b"\x9a\x80", b"\xca\x80", b"\xaa\x80"):
+            with self.subTest(first=first.hex()):
+                marker = self.run_handle([first, b"\x00\x00\x00\x00"])
+                self.assertIn("pong=missing", marker)
+                self.assertNotIn("pong=ok", marker)
+                self.assertIn(f"invalid_first_byte=0x{first[0]:02x}", marker)
+
+    def test_nonzero_payload_length_pong_is_rejected(self):
+        marker = self.run_handle([b"\x8a\x81", b"\x00\x00\x00\x00", b"\x00"])
+        self.assertIn("pong=missing", marker)
+        self.assertNotIn("pong=ok", marker)
+        self.assertIn("invalid_second_byte=0x81", marker)
+
+    def test_missing_pong_header_is_rejected(self):
+        marker = self.run_handle([])
+        self.assertIn("pong=missing", marker)
+        self.assertNotIn("pong=ok", marker)
+        self.assertIn("truncated_header", marker)
 
 
 class MuslSmokeScript(unittest.TestCase):

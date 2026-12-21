@@ -131,32 +131,62 @@ done
 tmp=$(mktemp -d)
 pids=()
 
+remove_pid() {
+    local target=$1 pid kept=()
+    for pid in "${pids[@]}"; do
+        [[ $pid == "$target" ]] || kept+=("$pid")
+    done
+    pids=("${kept[@]}")
+}
+
 stop_pid() {
+    # Untrack before signalling so EXIT cleanup never double-stops a reaped PID.
     local pid=$1 i
-    kill -0 "$pid" 2>/dev/null || return 0
-    kill -TERM "$pid" 2>/dev/null || true
+    remove_pid "$pid"
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        return 0
+    fi
+    if ! kill -TERM "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+        echo "musl-smoke: failed to send SIGTERM to pid $pid" >&2
+        return 1
+    fi
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" 2>/dev/null || true
-            return 0
-        fi
+        kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null || true; return 0; }
         sleep 0.2
     done
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    if ! kill -KILL "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+        echo "musl-smoke: failed to send SIGKILL to pid $pid" >&2
+        return 1
+    fi
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null || true; return 0; }
+        sleep 0.1
+    done
+    echo "musl-smoke: pid $pid still running after SIGKILL" >&2
+    return 1
 }
 
 cleanup() {
-    local pid
+    # Report every cleanup failure on stderr and fail the script instead of swallowing it.
+    local pid rc=0
     if (( ${#pids[@]} > 0 )); then
-        for pid in "${pids[@]}"; do
-            if [[ -n $pid ]]; then
-                stop_pid "$pid" || true
-            fi
+        local pending=("${pids[@]}")
+        for pid in "${pending[@]}"; do
+            [[ -n $pid ]] && { stop_pid "$pid" || { echo "musl-smoke: cleanup could not stop pid $pid" >&2; rc=1; }; }
         done
     fi
-    rm -rf -- "$tmp" || true
+    pids=()
+    if ! rm -rf -- "$tmp"; then
+        echo "musl-smoke: failed to remove temporary directory $tmp" >&2
+        rc=1
+    fi
+    if (( rc != 0 )); then
+        echo "musl-smoke: cleanup reported errors" >&2
+        exit 1
+    fi
 }
+# EXIT trap reaps any remaining child and removes the temporary root.
 trap cleanup EXIT
 
 free_port() {
@@ -299,36 +329,6 @@ done
 stop_pid "$pid1"
 echo "SQLITE_WAL_OK healthz=200 readyz=200 wal_sidecar=solen.db-wal"
 
-tls_dir="$tmp/tls"
-mkdir -p "$tls_dir"
-if ! openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem" -days 2 \
-    -subj "/CN=solen-musl-smoke-ca" \
-    -addext "basicConstraints=critical,CA:TRUE" \
-    -addext "keyUsage=critical,keyCertSign,cRLSign" >"$tmp/openssl-ca.log" 2>&1; then
-    cat "$tmp/openssl-ca.log" >&2 || true
-    die 'failed to generate synthetic CA'
-fi
-if ! openssl req -newkey rsa:2048 -nodes \
-    -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr" \
-    -subj "/CN=127.0.0.1" >"$tmp/openssl-csr.log" 2>&1; then
-    cat "$tmp/openssl-csr.log" >&2 || true
-    die 'failed to generate synthetic server CSR'
-fi
-cat > "$tls_dir/server.ext" <<'EXT'
-subjectAltName=IP:127.0.0.1
-extendedKeyUsage=serverAuth
-basicConstraints=CA:FALSE
-keyUsage=digitalSignature,keyEncipherment
-EXT
-if ! openssl x509 -req -in "$tls_dir/server.csr" \
-    -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" -CAcreateserial \
-    -out "$tls_dir/server.pem" -days 2 -sha256 -extfile "$tls_dir/server.ext" \
-    >"$tmp/openssl-sign.log" 2>&1; then
-    cat "$tmp/openssl-sign.log" >&2 || true
-    die 'failed to sign synthetic server certificate'
-fi
-
 cat > "$tmp/wss_server.py" <<'PY'
 import base64
 import hashlib
@@ -411,35 +411,35 @@ def handle(raw):
             conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             write_marker(f"path={request[1]} tls=ok upgrade=ok auth=bad\n")
             return
-        accept = base64.b64encode(
-            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-        ).decode()
-        conn.sendall(
-            (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            ).encode()
-        )
+        accept = base64.b64encode(hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        conn.sendall((
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode())
         conn.sendall(b"\x89\x00")
-        pong = False
+        pong_error = None
         try:
             conn.settimeout(5)
-            first = recv_exact(conn, 2)
-            if first and (first[0] & 0x0F) == 0xA:
-                masked = bool(first[1] & 0x80)
-                length = first[1] & 0x7F
-                if masked:
-                    recv_exact(conn, 4)
-                if length:
-                    recv_exact(conn, length)
-                pong = True
-        except Exception:
-            pass
-        write_marker(
-            f"path={request[1]} tls=ok upgrade=ok auth=ok pong={'ok' if pong else 'missing'}\n"
-        )
+            header = recv_exact(conn, 2)
+            if header is None:
+                pong_error = "truncated_header"
+            elif header[0] != 0x8A:
+                pong_error = f"invalid_first_byte=0x{header[0]:02x}"
+            elif header[1] != 0x80:
+                pong_error = f"invalid_second_byte=0x{header[1]:02x}"
+            elif recv_exact(conn, 4) is None:
+                pong_error = "truncated_mask"
+        except TimeoutError:
+            pong_error = "timeout"
+        except Exception as exc:
+            pong_error = f"read_error={type(exc).__name__}"
+        pong_ok = pong_error is None
+        marker = f"path={request[1]} tls=ok upgrade=ok auth=ok pong={'ok' if pong_ok else 'missing'}"
+        if pong_error:
+            marker += f" pong_error={pong_error}"
+        write_marker(marker + "\n")
         deadline = time.time() + 30
         while time.time() < deadline:
             try:
@@ -473,6 +473,36 @@ while True:
         break
     threading.Thread(target=handle, args=(raw_conn,), daemon=True).start()
 PY
+
+tls_dir="$tmp/tls"
+mkdir -p "$tls_dir"
+if ! openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem" -days 2 \
+    -subj "/CN=solen-musl-smoke-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" >"$tmp/openssl-ca.log" 2>&1; then
+    cat "$tmp/openssl-ca.log" >&2 || true
+    die 'failed to generate synthetic CA'
+fi
+if ! openssl req -newkey rsa:2048 -nodes \
+    -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr" \
+    -subj "/CN=127.0.0.1" >"$tmp/openssl-csr.log" 2>&1; then
+    cat "$tmp/openssl-csr.log" >&2 || true
+    die 'failed to generate synthetic server CSR'
+fi
+cat > "$tls_dir/server.ext" <<'EXT'
+subjectAltName=IP:127.0.0.1
+extendedKeyUsage=serverAuth
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+EXT
+if ! openssl x509 -req -in "$tls_dir/server.csr" \
+    -CA "$tls_dir/ca.pem" -CAkey "$tls_dir/ca.key" -CAcreateserial \
+    -out "$tls_dir/server.pem" -days 2 -sha256 -extfile "$tls_dir/server.ext" \
+    >"$tmp/openssl-sign.log" 2>&1; then
+    cat "$tmp/openssl-sign.log" >&2 || true
+    die 'failed to sign synthetic server certificate'
+fi
 
 python3 "$tmp/wss_server.py" "$tls_dir/server.pem" "$tls_dir/server.key" \
     "$tmp/wss.port" "$tmp/wss.marker" "$onebot_token" >"$tmp/wss-server.log" 2>&1 &

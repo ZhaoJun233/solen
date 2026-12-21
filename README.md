@@ -29,7 +29,6 @@
 - **Headless by default**: default and `minimal` builds ship zero frontend bundle, no Node/Vite build, and no embedded assets. The control plane serves `/healthz`, `/readyz`, `/metrics`, platform webhook / reverse WebSocket mounts, and an 18-operation / 13-path JSON route manifest (including `/api/v1/*` with OpenAPI 3.1), preserving the `/web/assets/*` `404 no-store` guardrail. An explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) adds a lightweight same-origin console — see [docs/web-ui.md](docs/web-ui.md) and [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md).
 - **Four implemented channels, isolated**: `Local`, `OneBot v11`, `Feishu`, and `QQ Official`. `QQ Official` is disabled by default (`enabled = false`) and keeps the hardened `official:` trust domain.
 - **Native Rust tools + standard MCP**: built-in tools `websearch`, `fetch_doc`, `memory_write` (non-read-only, locked to the current conversation scope), and optional `reminder`; a single `ToolProvider` abstraction fronts SSRF-guarded Streamable HTTP / optional stdio MCP.
-- **Selective read-only legacy migration**: `solen migrate-from-botagent` reads legacy `botagent.db` (`v14..=v20`) in strict read-only mode to import core bot data without mutating source files. Command details and the receipt contract live in [docs/migration.md](docs/migration.md).
 
 ## Security Model
 
@@ -66,7 +65,9 @@ cargo test --workspace --locked --offline
 
 # Run the headless daemon (defaults to 127.0.0.1:18245)
 cp config.example.toml config.toml
-cargo run -p solen_server --bin solend
+# config.example.toml references ${SOLEN_CONTROL_TOKEN}; /api/v1/* requires this token.
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+cargo run -p solen_server --bin solend -- --config config.toml
 
 # Inspect CLI commands
 cargo run -p solen_cli --bin solen -- --help

@@ -99,6 +99,42 @@ jobs:
           grep -F 'aws-lc-sys v' tree-aws-lc-sys.txt
           grep -F 'rustls v' tree-rustls.txt
 
+      - name: Probe target-isolated musl C static linking
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          target_env="${TARGET//-/_}"
+          cc_var="CC_${target_env}"
+          cc="${!cc_var:-}"
+          [[ -n $cc ]] || { echo "missing $cc_var for musl C probe" >&2; exit 1; }
+          probe_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          cat > "$probe_dir/probe.c" <<'C'
+          #include <stdio.h>
+          int main(void) {
+              puts("musl-static-ok");
+              return 0;
+          }
+          C
+          "$cc" -static -O2 -o "$probe_dir/probe" "$probe_dir/probe.c"
+          readelf -h "$probe_dir/probe" | grep -F 'Machine:'
+          interp=$(readelf -l "$probe_dir/probe" | awk '$1 == "INTERP" { n++ } END { print n + 0 }')
+          [[ $interp == 0 ]] || { echo "C probe has INTERP segments: $interp" >&2; exit 1; }
+          dyn_rc=0
+          dyn=$(readelf -d "$probe_dir/probe" 2>&1) || dyn_rc=$?
+          if (( dyn_rc != 0 )) && ! printf '%s\n' "$dyn" | grep -q 'There is no dynamic section'; then
+            echo "readelf -d failed on C probe (exit $dyn_rc)" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
+            echo 'C probe has NEEDED entries' >&2
+            exit 1
+          fi
+          output="$("$probe_dir/probe")"
+          [[ $output == "musl-static-ok" ]] || { echo "C probe unexpected output: $output" >&2; exit 1; }
+          echo "C_STATIC_PROBE_OK target=$TARGET compiler=$cc output=$output"
+
       - name: Build locked headless static binaries
         env:
           TARGET: ${{ matrix.target }}
@@ -126,12 +162,20 @@ jobs:
           mkdir -p "$dest"
           cp "target/${TARGET}/release/solend" "target/${TARGET}/release/solen" "$dest/"
           cp smoke-summary.txt "$dest/smoke-summary.txt"
+          chmod 0755 "$dest/solend" "$dest/solen"
           (cd "$dest" && sha256sum solend solen > SHA256SUMS && sha256sum -c SHA256SUMS)
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
+            -czf "dist/solen-musl-dryrun-${TARGET}.tar.gz" -C dist "solen-musl-dryrun-${TARGET}"
+          (cd dist && sha256sum "solen-musl-dryrun-${TARGET}.tar.gz" > "solen-musl-dryrun-${TARGET}.tar.gz.sha256" \
+            && sha256sum -c "solen-musl-dryrun-${TARGET}.tar.gz.sha256")
 
       - name: Upload dry-run artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: solen-musl-dryrun-${{ matrix.target }}
-          path: dist/solen-musl-dryrun-${{ matrix.target }}/
+          path: |
+            dist/solen-musl-dryrun-${{ matrix.target }}/
+            dist/solen-musl-dryrun-${{ matrix.target }}.tar.gz
+            dist/solen-musl-dryrun-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7

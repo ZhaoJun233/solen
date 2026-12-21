@@ -28,7 +28,6 @@
 - **默认完全无头**：默认与 `minimal` 构建不编译前端、不嵌入静态资产、不引入 Node/Vite 构建依赖；控制面提供 `/healthz`、`/readyz`、`/metrics`、平台 webhook / 反向 WebSocket 挂载，以及 `18 操作 / 13 路径` 的 JSON 路由清单（含 `/api/v1/*` 与 OpenAPI 3.1），并保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。另提供显式 opt-in 的 `web-ui` 特性变体（`web` / `web-minimal`），以 `/ui/` 挂载轻量同源控制台，详见 [docs/web-ui.md](docs/web-ui.md) 与 [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md)。
 - **四通道均已落地且互相隔离**：`Local`、`OneBot v11`、`Feishu` 与 `QQ Official`；`QQ Official` 默认关闭（`enabled = false`），并维持强防护的 `official:` 信任域隔离。
 - **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选工具 `websearch`、`fetch_doc`、`memory_write`（非只读，锁定当前会话作用域）与独立可选 `reminder`；通过统一 `ToolProvider` 接入 SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
-- **精选核心数据只读迁移**：`solen migrate-from-botagent` 严格只读导入历史 `botagent.db`（支持 `v14..=v20`）核心 Bot 数据与 `.env`，绝不原地修改旧库。命令参数与回执契约见 [docs/migration.md](docs/migration.md)。
 
 ## 安全模型
 
@@ -65,7 +64,9 @@ cargo test --workspace --locked --offline
 
 # 启动无头守护进程（默认监听 127.0.0.1:18245，提供 /healthz /readyz /metrics）
 cp config.example.toml config.toml
-cargo run -p solen_server --bin solend
+# config.example.toml 引用 ${SOLEN_CONTROL_TOKEN}；/api/v1/* 管理面必须携带该控制令牌
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+cargo run -p solen_server --bin solend -- --config config.toml
 
 # 运行命令行工具
 cargo run -p solen_cli --bin solen -- --help
