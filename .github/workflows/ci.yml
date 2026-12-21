@@ -55,10 +55,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Enforce Solen crate layer boundaries
+      - name: Enforce Solen crate layer and file length guards
         run: |
-          python3 scripts/check-crate-layers.py
-          python3 scripts/test_check_crate_layers.py
+          python3 -B scripts/check-crate-layers.py
+          python3 -B scripts/check-file-length.py
+          python3 -B -m unittest discover -v -s scripts -p 'test_*.py'
 
       - name: Validate brand SVG and JSON config files
         run: |

@@ -1,0 +1,137 @@
+name: Release Dry-Run (musl static)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  musl-static:
+    name: Static musl dry-run (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            expected_machine: Advanced Micro Devices X86-64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            expected_machine: AArch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV (1.95.0) with ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: ${{ matrix.runner }}-musl-1.95.0-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install musl toolchain, CMake and ELF inspection tools
+        run: |
+          set -euo pipefail
+          # aws-lc-sys builds bundled C sources through CMake, so keep cmake explicit.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev cmake binutils openssl
+          musl-gcc --version
+          cmake --version
+          readelf --version
+          openssl version
+          python3 --version
+
+      # Only target-specific variables are exported so host build scripts and
+      # proc macros keep compiling with the runner's native glibc toolchain.
+      - name: Export target-isolated musl C compiler, archiver and linker
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          target_env="${TARGET//-/_}"
+          target_env_upper="${target_env^^}"
+          {
+            echo "CC_${target_env}=musl-gcc"
+            echo "AR_${target_env}=ar"
+            echo "CFLAGS_${target_env}=-O2"
+            echo "CARGO_TARGET_${target_env_upper}_LINKER=musl-gcc"
+            echo "CARGO_TARGET_${target_env_upper}_RUSTFLAGS=-C target-feature=+crt-static"
+          } >> "$GITHUB_ENV"
+
+      - name: Preflight dependency features for bundled SQLite, aws-lc and headless-only graph
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo tree --workspace --locked --offline --target "$TARGET" -e features -f '{p} {f}' > features.txt
+          if grep -F web-ui features.txt; then
+            echo 'unexpected web-ui feature in headless musl dry-run' >&2
+            exit 1
+          fi
+          for crate in libsqlite3-sys aws-lc-sys rustls; do
+            cargo tree --workspace --locked --offline --target "$TARGET" -e features -i "$crate" > "tree-${crate}.txt"
+            test -s "tree-${crate}.txt"
+            cat "tree-${crate}.txt"
+          done
+          grep -F 'libsqlite3-sys feature "bundled"' tree-libsqlite3-sys.txt
+          grep -F 'aws-lc-sys v' tree-aws-lc-sys.txt
+          grep -F 'rustls v' tree-rustls.txt
+
+      - name: Build locked headless static binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" --bin solend --bin solen
+
+      - name: Verify static ELF contract and loopback runtime smoke
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash deploy/scripts/musl-smoke.sh \
+            --target "$TARGET" \
+            --solend "target/$TARGET/release/solend" \
+            --solen "target/$TARGET/release/solen" \
+            | tee smoke-summary.txt
+
+      - name: Package dry-run artifacts with checksums
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dest="dist/solen-musl-dryrun-${TARGET}"
+          mkdir -p "$dest"
+          cp "target/${TARGET}/release/solend" "target/${TARGET}/release/solen" "$dest/"
+          cp smoke-summary.txt "$dest/smoke-summary.txt"
+          (cd "$dest" && sha256sum solend solen > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload dry-run artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: solen-musl-dryrun-${{ matrix.target }}
+          path: dist/solen-musl-dryrun-${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 7
