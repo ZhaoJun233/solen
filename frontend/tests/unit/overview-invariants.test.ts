@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { NAV_GROUPS, parseHashRoute } from '../../src/router/hash-router';
 import { channelDisplayLabel, type StatusResponse } from '../../src/api/types';
 import AppShell from '../../src/components/AppShell.vue';
@@ -115,6 +115,48 @@ describe('O2, O4, and S3 invariants across navigation and overview', () => {
     expect(wrapper.text()).toContain('飞书');
     expect(wrapper.text()).toContain('QQ 官方');
     expect(wrapper.text()).toContain('仅元数据投影');
+  });
+
+  it('advances the last-updated label past the 15s threshold and cleans its clock timer', async () => {
+    vi.useFakeTimers();
+    const base = new Date('2026-12-20T12:00:00Z').getTime();
+    vi.setSystemTime(base);
+    const wrapper = mount(OverviewView, {
+      props: {
+        status: SAMPLE_STATUS,
+        ready: {
+          status: 'ready',
+          service: 'solend',
+          version: '0.1.0-alpha.1',
+          timestamp_unix: 1_766_140_000,
+          components: { storage: true, engine: true },
+        },
+        health: {
+          status: 'ok',
+          service: 'solend',
+          version: '0.1.0-alpha.1',
+          timestamp_unix: 1_766_140_000,
+        },
+        loading: false,
+        error: null,
+        lastSuccessAt: base,
+      },
+    });
+    try {
+      expect(wrapper.text()).toContain('刚刚更新');
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(wrapper.text()).toMatch(/上次更新/);
+      expect(wrapper.text()).not.toContain('刚刚更新');
+
+      vi.setSystemTime(base + 40_000);
+      window.dispatchEvent(new Event('visibilitychange'));
+      await flushPromises();
+      expect(wrapper.text()).toMatch(/上次更新/);
+      wrapper.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('renders AppShell and UnlockView with zero 私域 or 长期记忆 copy', () => {

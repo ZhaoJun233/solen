@@ -323,8 +323,12 @@ async function fetchJsonWithTimeout(
   };
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
+  let timedOut = false;
   const timer = setTimeout(() => {
-    controller.abort();
+    if (!controller.signal.aborted) {
+      timedOut = true;
+      controller.abort();
+    }
   }, timeoutMs);
 
   try {
@@ -362,6 +366,14 @@ async function fetchJsonWithTimeout(
   } catch (err) {
     if (err instanceof SolenApiError) throw err;
     if (err instanceof SyntaxError) throw err;
+    if (timedOut && !externalSignal?.aborted) {
+      throw new SolenApiError({
+        status: 0,
+        code: 'request_timeout',
+        kind: 'transient',
+        message: '请求超时，未能及时收到控制面响应，请稍后重试。',
+      });
+    }
     if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       throw new SolenApiError({
         status: 0,
@@ -388,12 +400,17 @@ async function fetchJsonWithTimeout(
 /**
  * Unauthenticated liveness probe (`GET /healthz`).
  */
-export async function fetchHealthz(): Promise<HealthResponse> {
+export async function fetchHealthz(signal?: AbortSignal): Promise<HealthResponse> {
   const url = normalizeSameOriginUrl('/healthz');
-  const { response, data } = await fetchJsonWithTimeout(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const { response, data } = await fetchJsonWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    DEFAULT_TIMEOUT_MS,
+    signal,
+  );
   if (!response.ok) {
     throw parseErrorResponse(response, data);
   }
@@ -412,12 +429,17 @@ export async function fetchHealthz(): Promise<HealthResponse> {
  * Unauthenticated readiness probe (`GET /readyz`).
  * Both 200 `ready` and 503 `not_ready` are valid readiness DTOs and NEVER lock the session.
  */
-export async function fetchReadyz(): Promise<ReadyResponse> {
+export async function fetchReadyz(signal?: AbortSignal): Promise<ReadyResponse> {
   const url = normalizeSameOriginUrl('/readyz');
-  const { response, data } = await fetchJsonWithTimeout(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const { response, data } = await fetchJsonWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    DEFAULT_TIMEOUT_MS,
+    signal,
+  );
   if ((response.status === 200 || response.status === 503) && isJsonContentType(response)) {
     return validateReadyResponse(data);
   }
@@ -468,6 +490,14 @@ export async function fetchProtectedJson(
       true,
     ));
   } catch (err) {
+    if (err instanceof SolenApiError && err.code === 'request_timeout' && !isEpochCurrent(epoch)) {
+      throw new SolenApiError({
+        status: 0,
+        code: 'stale_auth_epoch',
+        kind: 'cancelled',
+        message: '认证会话已切换，已丢弃过期响应。',
+      });
+    }
     if (err instanceof SolenApiError && err.status === 401 && !options.tokenOverride) {
       // Only the active session is evicted; a stale 401 must not disturb a newer unlock.
       if (!lockSessionIfEpochMatches(epoch, err.message)) {
@@ -538,8 +568,8 @@ export async function unlockWithToken(candidateToken: string, onVerified?: (stat
   return status;
 }
 
-export async function fetchStatus(): Promise<StatusResponse> {
-  const { data } = await fetchProtectedJson('/api/v1/status', { method: 'GET' });
+export async function fetchStatus(signal?: AbortSignal): Promise<StatusResponse> {
+  const { data } = await fetchProtectedJson('/api/v1/status', { method: 'GET', signal });
   return validateStatusResponse(data);
 }
 

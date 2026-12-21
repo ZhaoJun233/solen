@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Activity,
   Bot,
@@ -38,12 +38,42 @@ const drawerOpen = ref(false);
 const exporting = ref(false);
 const exportNotice = ref<string | null>(null);
 const exportError = ref<string | null>(null);
+const nowMs = ref(Date.now());
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+
+function syncClock(): void {
+  nowMs.value = Date.now();
+}
+
+function onClockVisibility(): void {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    syncClock();
+  }
+}
+
+onMounted(() => {
+  syncClock();
+  clockTimer = setInterval(syncClock, 1000);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onClockVisibility);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (clockTimer !== null) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onClockVisibility);
+  }
+});
 
 const lastUpdatedLabel = computed(() => {
   if (!props.lastSuccessAt) {
     return '等待首次同步';
   }
-  const deltaSec = Math.max(0, Math.floor((Date.now() - props.lastSuccessAt) / 1000));
+  const deltaSec = Math.max(0, Math.floor((nowMs.value - props.lastSuccessAt) / 1000));
   if (deltaSec < 15) {
     return '刚刚更新';
   }

@@ -29,6 +29,7 @@ export function createStatusPoller(options?: {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
   let inFlightEpoch: number | null = null;
+  let activeController: AbortController | null = null;
   let consecutiveFailures = 0;
 
   function clearTimer(): void {
@@ -56,43 +57,62 @@ export function createStatusPoller(options?: {
     if (inFlightEpoch === epoch || !hasActiveToken()) {
       return;
     }
+    const controller = new AbortController();
     inFlightEpoch = epoch;
+    activeController = controller;
     loading.value = true;
     clearTimer();
 
-    try {
-      const [statusResult, readyResult, healthResult] = await Promise.all([
-        fetchStatus(),
-        fetchReadyz(),
-        fetchHealthz(),
-      ]);
+    let firstFailure: unknown = null;
+    const track = <T>(task: Promise<T>): Promise<T> =>
+      task.catch((err: unknown) => {
+        if (firstFailure === null) {
+          firstFailure = err;
+        }
+        controller.abort();
+        throw err;
+      });
+    const tasks = [
+      track(fetchStatus(controller.signal)),
+      track(fetchReadyz(controller.signal)),
+      track(fetchHealthz(controller.signal)),
+    ] as const;
 
+    try {
+      const [statusSettled, readySettled, healthSettled] = await Promise.allSettled(tasks);
       if (!isEpochCurrent(epoch)) {
         return;
       }
+      if (
+        firstFailure !== null ||
+        statusSettled.status !== 'fulfilled' ||
+        readySettled.status !== 'fulfilled' ||
+        healthSettled.status !== 'fulfilled'
+      ) {
+        if (firstFailure instanceof SolenApiError) {
+          if (firstFailure.code === 'request_aborted' || firstFailure.code === 'stale_auth_epoch') {
+            return;
+          }
+          error.value = firstFailure.message;
+        } else {
+          error.value = '刷新运行状态失败，稍后将自动重试。';
+        }
+        consecutiveFailures += 1;
+        backoffMs.value = Math.min(baseInterval * 2 ** consecutiveFailures, maxBackoff);
+        return;
+      }
 
-      status.value = statusResult;
-      ready.value = readyResult;
-      health.value = healthResult;
+      status.value = statusSettled.value;
+      ready.value = readySettled.value;
+      health.value = healthSettled.value;
       error.value = null;
       lastSuccessAt.value = Date.now();
       consecutiveFailures = 0;
       backoffMs.value = baseInterval;
-    } catch (err) {
-      if (!isEpochCurrent(epoch)) {
-        return;
-      }
-      if (err instanceof SolenApiError) {
-        if (err.code === 'request_aborted' || err.code === 'stale_auth_epoch') {
-          return;
-        }
-        error.value = err.message;
-      } else {
-        error.value = '刷新运行状态失败，稍后将自动重试。';
-      }
-      consecutiveFailures += 1;
-      backoffMs.value = Math.min(baseInterval * 2 ** consecutiveFailures, maxBackoff);
     } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
       if (inFlightEpoch === epoch) {
         inFlightEpoch = null;
         loading.value = false;
@@ -135,6 +155,7 @@ export function createStatusPoller(options?: {
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     }
+    activeController?.abort();
     if (clearCache) {
       inFlightEpoch = null;
       loading.value = false;

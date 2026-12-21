@@ -11,7 +11,7 @@ import {
 } from '../../src/api/auth-session';
 import { mount } from '@vue/test-utils';
 import UnlockView from '../../src/views/UnlockView.vue';
-import { fetchProtectedJson, fetchReadyz, fetchStatus, unlockWithToken } from '../../src/api/client';
+import { fetchHealthz, fetchProtectedJson, fetchReadyz, fetchStatus, unlockWithToken } from '../../src/api/client';
 import { SolenApiError } from '../../src/api/types';
 import { THEME_STORAGE_KEY, setThemePreference } from '../../src/state/theme';
 
@@ -276,7 +276,96 @@ describe('authEpoch, non-persistence, and 401/503 session boundaries (M5)', () =
       else if (cause === 'external') external.abort();
       else vi.advanceTimersByTime(12_000);
       expect(signal?.aborted).toBe(true);
-      await expect(request).rejects.toMatchObject({ code: 'request_aborted' });
+      await expect(request).rejects.toMatchObject(
+        cause === 'timeout'
+          ? { code: 'request_timeout', kind: 'transient', message: expect.stringContaining('超时') }
+          : { code: 'request_aborted', kind: 'cancelled' },
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps request_aborted when an external signal cancels before the timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      setSessionToken(SYNTHETIC_TOKEN);
+      const external = new AbortController();
+      const response = jsonResponse({});
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_, init) => {
+        vi.spyOn(response, 'json').mockImplementationOnce(() => new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));
+        }));
+        return response;
+      });
+      const request = fetchProtectedJson('/api/v1/status', { method: 'GET', signal: external.signal });
+      await vi.advanceTimersByTimeAsync(11_000);
+      external.abort();
+      await expect(request).rejects.toMatchObject({ code: 'request_aborted', kind: 'cancelled' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports stale_auth_epoch when a timeout races a session lock', async () => {
+    vi.useFakeTimers();
+    try {
+      setSessionToken(SYNTHETIC_TOKEN);
+      const response = jsonResponse({});
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_, init) => {
+        vi.spyOn(response, 'json').mockImplementationOnce(() => new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            lockSession();
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }));
+        return response;
+      });
+      const request = fetchProtectedJson('/api/v1/status', { method: 'GET' });
+      const expectation = expect(request).rejects.toMatchObject({ code: 'stale_auth_epoch', kind: 'cancelled' });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await expectation;
+      expect(hasActiveToken()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns request_timeout for a natural public probe timeout and request_aborted on external cancel', async () => {
+    vi.useFakeTimers();
+    try {
+      const response = jsonResponse({
+        status: 'ok', service: 'solend', version: '0.1.0', timestamp_unix: 1,
+      });
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_, init) => {
+        vi.spyOn(response, 'json').mockImplementationOnce(() => new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        }));
+        return response;
+      });
+      const request = fetchHealthz();
+      const expectation = expect(request).rejects.toMatchObject({ code: 'request_timeout', kind: 'transient' });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await expectation;
+
+      const external = new AbortController();
+      const second = jsonResponse({
+        status: 'ok', service: 'solend', version: '0.1.0', timestamp_unix: 1,
+      });
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_, init) => {
+        vi.spyOn(second, 'json').mockImplementationOnce(() => new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        }));
+        return second;
+      });
+      const cancelled = fetchHealthz(external.signal);
+      const cancelExpectation = expect(cancelled).rejects.toMatchObject({ code: 'request_aborted', kind: 'cancelled' });
+      await vi.advanceTimersByTimeAsync(100);
+      external.abort();
+      await cancelExpectation;
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
