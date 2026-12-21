@@ -19,19 +19,17 @@
 )]
 
 mod control;
+mod provider_wiring;
 mod reload;
+mod startup_audit;
 mod webhooks;
 use control::{AuthSnapshot, ControlFacade};
 use reload::ReloadGate;
 use solen_core::ports::MetricsAuthMode;
-use std::collections::BTreeMap;
-use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
-use std::path::Path;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    collections::BTreeMap, future::Future, io, net::SocketAddr, path::Path, pin::Pin, sync::Arc,
+    time::Duration,
+};
 
 use aster_forge_logging::{
     LevelFilter, LogFormat as ForgeLogFormat, Logging, LoggingConfig, OutputConfig, Retention,
@@ -175,6 +173,7 @@ pub struct PreparedServer {
     bot_refresh: Option<webhooks::Refresh>,
     onebot_channel: Option<Arc<OneBotV11Channel>>,
     onebot_forward_task: Option<(CancellationToken, JoinHandle<()>)>,
+    budget_pruner: Option<provider_wiring::BudgetPruner>,
     channel_router: ChannelRouter,
     local_channel: LocalChannel,
     shutdown_grace: Duration,
@@ -247,16 +246,12 @@ impl PreparedServer {
         let shutdown_started = tokio::time::Instant::now();
         self.shutdown_token.cancel();
         control_state.mark_ready(ReadinessState::NotReady);
-        // Release webhook adapters stuck in first-permission reads before waiting for their
-        // leases; already committed turns remain supervised until engine shutdown below.
+        // Release webhook adapters stuck in first-permission reads before draining leases.
         self.engine.cancel_admission();
         control_state.drain_channel_ingress().await;
         self.reload.drain().await;
 
-        // Shutdown order:
-        // 1) HTTP/Reverse WS (runtime.run) -> 2) OneBot Forward WS -> 3) ReminderDispatcher
-        // -> 4) Engine actors/reaper/dedup-pruner/summary pool -> 5) MCP/ToolRegistry
-        // -> 6) SQLite WAL checkpoint -> 7) Metrics.
+        // Shutdown order: HTTP -> OneBot forward -> reminders/pruner -> engine -> tools -> WAL -> metrics.
         if let Some(handle) = refresh {
             drop(handle.await);
         }
@@ -270,12 +265,13 @@ impl PreparedServer {
             rem_cancel.cancel();
             drop(rem_handle.await);
         }
+        if let Some(pruner) = self.budget_pruner {
+            pruner.stop().await;
+        }
 
         self.engine.shutdown(self.shutdown_grace).await;
         self.tool_registry.shutdown().await;
-        // Engage the irreversible storage gate before awaiting shutdown so surviving clones
-        // reject new reads and writes even if an external lease outlives the grace window. The
-        // remaining grace only bounds how long the daemon waits for pool closure.
+        // Engage the irreversible storage gate before waiting so surviving leases cannot use storage.
         self.storage.close_gate();
         let remaining_grace = self
             .shutdown_grace
@@ -474,10 +470,9 @@ async fn prepare(
             .await?;
     let storage_arc = Arc::new(storage.clone());
 
-    let providers = Arc::new(ProviderRouter::from_config(
-        &config.providers,
-        &config.models,
-        Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
+    let providers = Arc::new(provider_wiring::build_provider_router(
+        config,
+        &storage_arc,
         Arc::clone(&time_source),
     )?);
     let Adapters {
@@ -528,8 +523,6 @@ async fn prepare(
     {
         Ok(parts) => parts,
         Err(err) => {
-            // Guarantee stdio MCP child process trees and engine background tasks are torn
-            // down cleanly if HTTP metrics or TCP bind fails during startup.
             tool_registry.shutdown().await;
             engine.shutdown(Duration::from_secs(1)).await;
             return Err(err);
@@ -545,6 +538,7 @@ async fn prepare(
         None
     };
     let onebot_forward_task = spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref());
+    let pruner = provider_wiring::start_pruner(config, &storage_arc, &time_source, &shutdown_token);
 
     #[cfg(feature = "reminders")]
     let reminders = spawn_optional_reminders(config, &storage_arc, outbound_map, time_source);
@@ -566,6 +560,7 @@ async fn prepare(
         bot_refresh,
         onebot_channel,
         onebot_forward_task,
+        budget_pruner: pruner,
         channel_router,
         local_channel,
         shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
@@ -819,6 +814,7 @@ async fn setup_http_plane(
         probes.push(binding.clone());
     }
     let auth = AuthSnapshot::resolve(&config.server, facade.storage.as_ref()).await;
+    startup_audit::emit_startup_warnings(config, &auth);
     let mode = if config.server.metrics_require_auth {
         MetricsAuthMode::RequireBearer
     } else {

@@ -1,0 +1,420 @@
+use aster_forge_db::retry::RetryConfig;
+use aster_forge_db::transaction::{
+    Attempt, with_transaction_effects_retrying, with_transaction_retrying,
+};
+use aster_forge_db::{DatabaseErrorKind, DbError};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::error::SolenError;
+use solen_core::ports::{
+    BoxFuture, ConversationListQuery, ConversationPage, ConversationPatch, ConversationRecord,
+    ConversationRepo, StoredMessage,
+};
+
+use super::admin::{self, decode_conversation};
+use super::revisions::{
+    PolicyCommitChange, PolicyCommitEffects, PolicyMutationError, PolicyRevisionState,
+    PolicyRevisionTarget,
+};
+use super::{SolenStorage, driver_db_err, map_db_err, map_sea_err, opt_str_value};
+
+impl ConversationRepo for SolenStorage {
+    fn list_conversations<'a>(
+        &'a self,
+        query: &'a ConversationListQuery,
+    ) -> BoxFuture<'a, Result<ConversationPage, SolenError>> {
+        Box::pin(admin::page(self, query))
+    }
+    fn patch_conversation<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        patch: &'a ConversationPatch,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+        Box::pin(admin::patch(self, key, patch))
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT conversation_key, channel_kind, title_masked, persona_id, \
+                     model_override, pacing_json, muted, last_active_unix \
+                     FROM conversations WHERE conversation_key = ?",
+                    vec![key.as_str().into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            self.reconcile_conversation_read(key.as_str());
+            row.as_ref().map(decode_conversation).transpose()
+        })
+    }
+
+    fn upsert<'a>(
+        &'a self,
+        record: &'a ConversationRecord,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            if !record
+                .conversation_key
+                .matches_channel_trust_domain(record.channel_kind)
+            {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "conversation_key_trust_domain_mismatch",
+                });
+            }
+            let record = record.clone();
+            let target_key = record.conversation_key.as_str().to_owned();
+            let effects_storage = self.clone();
+            with_transaction_effects_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let record = record.clone();
+                    Box::pin(async move {
+                        let muted_int: i64 = i64::from(record.muted);
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO conversations \
+                             (conversation_key, channel_kind, title_masked, persona_id, model_override, pacing_json, muted, last_active_unix) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                             ON CONFLICT(conversation_key) DO UPDATE SET \
+                                channel_kind = excluded.channel_kind, \
+                                title_masked = excluded.title_masked, \
+                                persona_id = excluded.persona_id, \
+                                model_override = excluded.model_override, \
+                                pacing_json = excluded.pacing_json, \
+                                muted = excluded.muted, \
+                                last_active_unix = excluded.last_active_unix",
+                            vec![
+                                record.conversation_key.as_str().into(),
+                                record.channel_kind.as_str().into(),
+                                record.title_masked.into(),
+                                opt_str_value(record.persona_id),
+                                opt_str_value(record.model_override),
+                                opt_str_value(record.pacing_json),
+                                muted_int.into(),
+                                record.last_active_unix.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
+        })
+    }
+
+    fn set_muted<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        state: solen_core::ports::MuteState,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            let target_key = key.as_str().to_owned();
+            let effects_storage = self.clone();
+            let muted_int = i64::from(state == solen_core::ports::MuteState::Muted);
+            let query_key = key.as_str().to_owned();
+            with_transaction_effects_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let query_key = query_key.clone();
+                    Box::pin(async move {
+                        let rows = txn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "UPDATE conversations SET muted = ? WHERE conversation_key = ?",
+                                vec![muted_int.into(), query_key.into()],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        if rows.rows_affected() == 0 {
+                            return Err(PolicyMutationError::Solen(SolenError::Permanent {
+                                component: "storage",
+                                detail: "conversation not found".to_owned(),
+                            }));
+                        }
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
+        })
+    }
+
+    fn touch<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        channel: ChannelKind,
+        title: String,
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            if !key.matches_channel_trust_domain(channel) {
+                return Err(SolenError::PolicyDenied {
+                    component: "storage",
+                    reason: "conversation_key_trust_domain_mismatch",
+                });
+            }
+            let target_key = key.as_str().to_owned();
+            let query_key = key.as_str().to_owned();
+            let effects_storage = self.clone();
+            let query_title = title.clone();
+            with_transaction_effects_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                move || {
+                    PolicyCommitEffects::new(
+                        effects_storage.clone(),
+                        PolicyRevisionTarget::Conversation(target_key.clone()),
+                    )
+                },
+                move |Attempt { txn, effects, .. }| {
+                    let query_key = query_key.clone();
+                    let query_title = query_title.clone();
+                    Box::pin(async move {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Sqlite,
+                            "INSERT INTO conversations (conversation_key, channel_kind, title_masked, muted, last_active_unix) VALUES (?, ?, ?, 0, ?) \
+                             ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
+                            vec![
+                                query_key.into(),
+                                channel.as_str().into(),
+                                query_title.into(),
+                                now.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(driver_db_err)?;
+                        effects.complete_attempt(PolicyCommitChange::Changed);
+                        Ok::<(), PolicyMutationError>(())
+                    })
+                },
+                |error: &PolicyMutationError| error.is_retryable(),
+            )
+            .await
+            .map_err(PolicyMutationError::into_solen)
+        })
+    }
+
+    fn has_platform_message<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        platform_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            self.handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT 1 FROM messages WHERE conversation_key = ? AND platform_msg_id = ?",
+                    vec![key.as_str().into(), platform_id.into()],
+                ))
+                .await
+                .map(|row| row.is_some())
+                .map_err(map_sea_err)
+        })
+    }
+
+    fn append_message<'a>(
+        &'a self,
+        message: &'a StoredMessage,
+    ) -> BoxFuture<'a, Result<i64, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            let message = message.clone();
+            with_transaction_retrying(
+                self.handles.writer(),
+                &RetryConfig::deadlock(),
+                |Attempt { txn, .. }| {
+                    let message = message.clone();
+                    Box::pin(async move {
+                        let is_self_int: i64 = i64::from(message.is_self);
+                        let row = txn
+                            .query_one_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "INSERT INTO messages \
+                                 (conversation_key, platform_msg_id, sender_id, sender_name, role, content, is_self, created_unix) \
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                                 RETURNING id",
+                                vec![
+                                    message.conversation_key.as_str().into(),
+                                    opt_str_value(message.platform_msg_id),
+                                    message.sender_id.into(),
+                                    message.sender_name.into(),
+                                    message.role.into(),
+                                    message.content.into(),
+                                    is_self_int.into(),
+                                    message.created_unix.into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(driver_db_err)?;
+                        let Some(row) = row else {
+                            return Err(DbError::Inferred {
+                                kind: DatabaseErrorKind::IntegrityConstraint,
+                                what: "insert message returned no id",
+                            });
+                        };
+                        let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
+                        Ok::<i64, DbError>(id)
+                    })
+                },
+                DbError::is_retryable,
+            )
+            .await
+            .map_err(|err| map_db_err(&err))
+        })
+    }
+
+    fn recent_messages<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, conversation_key, platform_msg_id, sender_id, sender_name, \
+                     role, content, is_self, created_unix \
+                     FROM messages WHERE conversation_key = ? \
+                     ORDER BY id DESC LIMIT ?",
+                    vec![key.as_str().into(), limit_i64.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut result = Vec::with_capacity(rows.len());
+            for row in rows.into_iter().rev() {
+                result.push(decode_message_row(&row)?);
+            }
+            Ok(result)
+        })
+    }
+
+    fn messages_after<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        after_id: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = self
+                .handles
+                .reader()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT id, conversation_key, platform_msg_id, sender_id, sender_name, \
+                     role, content, is_self, created_unix \
+                     FROM messages WHERE conversation_key = ? AND id > ? \
+                     ORDER BY id ASC LIMIT ?",
+                    vec![key.as_str().into(), after_id.into(), limit_i64.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            let mut result = Vec::with_capacity(rows.len());
+            for row in rows {
+                result.push(decode_message_row(&row)?);
+            }
+            Ok(result)
+        })
+    }
+    fn conversation_revision(
+        &self,
+        key: &ConversationKey,
+    ) -> BoxFuture<'_, Result<Option<u64>, SolenError>> {
+        let open = self.ensure_open();
+        let revision = self
+            .conversation_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key.as_str())
+            .map_or(0, |state| state.epoch);
+        Box::pin(async move {
+            open?;
+            Ok(Some(revision))
+        })
+    }
+    fn sync_conversation_revision(&self, key: &ConversationKey) -> Option<u64> {
+        self.ensure_open().ok()?;
+        let mut revisions = self
+            .conversation_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(
+            revisions
+                .get_mut(key.as_str())
+                .map_or(0, PolicyRevisionState::sync_token),
+        )
+    }
+}
+
+fn decode_message_row(row: &sea_orm::QueryResult) -> Result<StoredMessage, SolenError> {
+    let id: i64 = row.try_get_by_index(0).map_err(map_sea_err)?;
+    let raw_key: String = row.try_get_by_index(1).map_err(map_sea_err)?;
+    let platform_msg_id: Option<String> = row.try_get_by_index(2).map_err(map_sea_err)?;
+    let sender_id: String = row.try_get_by_index(3).map_err(map_sea_err)?;
+    let sender_name: String = row.try_get_by_index(4).map_err(map_sea_err)?;
+    let role: String = row.try_get_by_index(5).map_err(map_sea_err)?;
+    let content: String = row.try_get_by_index(6).map_err(map_sea_err)?;
+    let is_self_int: i64 = row.try_get_by_index(7).map_err(map_sea_err)?;
+    let created_unix: i64 = row.try_get_by_index(8).map_err(map_sea_err)?;
+    let conversation_key = ConversationKey::parse(raw_key).map_err(|err| SolenError::Internal {
+        component: "storage",
+        detail: format!("corrupt message conversation_key: {err}"),
+    })?;
+    Ok(StoredMessage {
+        id,
+        conversation_key,
+        platform_msg_id,
+        sender_id,
+        sender_name,
+        role,
+        content,
+        is_self: is_self_int != 0,
+        created_unix,
+    })
+}

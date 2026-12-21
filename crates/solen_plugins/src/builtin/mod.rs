@@ -3,6 +3,21 @@
 //! - `fetch_doc` (`read_only = true`, feature `builtin-fetch-doc`)
 //! - `memory_write` (`read_only = false`, feature `builtin-memory-write`, locked to `ctx.conversation_key`)
 //! - `reminder` (`read_only = false`, feature `reminders`, locked to `ctx.conversation_key`)
+#![cfg_attr(
+    not(any(
+        feature = "builtin-websearch",
+        feature = "builtin-fetch-doc",
+        feature = "builtin-memory-write",
+        feature = "reminders"
+    )),
+    expect(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        unused_mut,
+        reason = "feature-gated builtins leave shared fixtures unused when all builtin features are disabled"
+    )
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +68,6 @@ pub struct BuiltinToolsProvider {
     deps: BuiltinToolDeps,
     specs: Vec<ToolSpec>,
 }
-
 impl std::fmt::Debug for BuiltinToolsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BuiltinToolsProvider")
@@ -61,7 +75,6 @@ impl std::fmt::Debug for BuiltinToolsProvider {
             .finish_non_exhaustive()
     }
 }
-
 impl BuiltinToolsProvider {
     /// Builds [`BuiltinToolsProvider`] registering every tool enabled by both Cargo feature flags,
     /// [`ToolsConfig`], and injected Layer 0 ports.
@@ -94,7 +107,6 @@ impl BuiltinToolsProvider {
                     .unwrap_or(default_timeout),
             });
         }
-
         #[cfg(feature = "builtin-fetch-doc")]
         if config.builtin.fetch_doc.enabled
             && let Ok(name) = ToolName::parse("fetch_doc")
@@ -118,7 +130,6 @@ impl BuiltinToolsProvider {
                     .unwrap_or(default_timeout),
             });
         }
-
         #[cfg(feature = "builtin-memory-write")]
         if config.builtin.memory_write.enabled
             && deps.memory_repo.is_some()
@@ -141,7 +152,6 @@ impl BuiltinToolsProvider {
                 timeout_ms: default_timeout.min(DEFAULT_TOOL_TIMEOUT_MS),
             });
         }
-
         #[cfg(feature = "reminders")]
         if config.reminders.enabled
             && deps.reminder_store.is_some()
@@ -173,7 +183,6 @@ impl BuiltinToolsProvider {
             specs,
         }
     }
-
     #[cfg(feature = "builtin-websearch")]
     async fn run_websearch(
         &self,
@@ -273,7 +282,6 @@ impl BuiltinToolsProvider {
         let formatted = format_search_response(&resp.body, requested_max);
         Ok(ToolOutput::ok_bounded(&formatted, ctx.max_output_bytes))
     }
-
     #[cfg(feature = "builtin-fetch-doc")]
     async fn run_fetch_doc(
         &self,
@@ -331,7 +339,6 @@ impl BuiltinToolsProvider {
         };
         Ok(ToolOutput::ok_bounded(&cleaned, ctx.max_output_bytes))
     }
-
     #[cfg(feature = "builtin-memory-write")]
     async fn run_memory_write(
         &self,
@@ -410,7 +417,6 @@ impl BuiltinToolsProvider {
         let summary = format!("Saved memory fact #{fact_id} in current conversation scope.");
         Ok(ToolOutput::ok_bounded(&summary, ctx.max_output_bytes))
     }
-
     #[cfg(feature = "reminders")]
     async fn run_reminder(
         &self,
@@ -495,7 +501,6 @@ impl BuiltinToolsProvider {
             }),
         }
     }
-
     #[cfg(feature = "reminders")]
     async fn reminder_create(
         &self,
@@ -560,16 +565,13 @@ impl BuiltinToolsProvider {
         ))
     }
 }
-
 impl ToolProvider for BuiltinToolsProvider {
     fn provider_id(&self) -> &'static str {
         "builtin"
     }
-
     fn list_tools(&self) -> &[ToolSpec] {
         &self.specs
     }
-
     fn call<'a>(
         &'a self,
         ctx: &'a ToolCallContext,
@@ -594,7 +596,6 @@ impl ToolProvider for BuiltinToolsProvider {
         })
     }
 }
-
 #[cfg(feature = "reminders")]
 fn parse_reminder_schedule(
     arguments: &Value,
@@ -654,7 +655,6 @@ fn parse_reminder_schedule(
         }),
     }
 }
-
 #[cfg(feature = "builtin-websearch")]
 fn format_search_response(body: &[u8], max_results: usize) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
@@ -684,7 +684,6 @@ fn format_search_response(body: &[u8], max_results: usize) -> String {
         lines.join("\n")
     }
 }
-
 #[expect(
     clippy::disallowed_methods,
     reason = "solen_plugins has no aster_forge_db dependency; reads injected TimeSource directly"
@@ -692,7 +691,6 @@ fn format_search_response(body: &[u8], max_results: usize) -> String {
 fn read_now_unix(source: &dyn TimeSource) -> i64 {
     source.now().timestamp()
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -715,7 +713,6 @@ mod tests {
             DateTime::<Utc>::from_timestamp(self.0, 0).expect("ts")
         }
     }
-
     #[tokio::test]
     async fn builtin_tools_provider_rejects_unknown_tool_under_any_feature_set() {
         let provider = BuiltinToolsProvider::new(
@@ -742,7 +739,6 @@ mod tests {
             .expect_err("unknown tool must be denied");
         assert_eq!(err.kind(), ErrorKind::PolicyDenied);
     }
-
     #[cfg(all(
         feature = "builtin-websearch",
         feature = "builtin-fetch-doc",

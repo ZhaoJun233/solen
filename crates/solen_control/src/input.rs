@@ -6,8 +6,12 @@ use axum::{
 use serde::{Deserialize, de::DeserializeOwned};
 use solen_core::{
     channel::{ChannelKind, ConversationKey},
-    policy::PrincipalRole,
-    ports::{AccessRule, ConversationCursor, ConversationDomain, ConversationListQuery, ToolName},
+    error::ErrorKind,
+    policy::{
+        DirectAllowlist, RuleValidationError, validate_access_rule_fields,
+        validate_rule_key as validate_policy_rule_key,
+    },
+    ports::{AccessRule, ConversationCursor, ConversationDomain, ConversationListQuery},
 };
 
 pub(crate) fn query<T: DeserializeOwned>(uri: &Uri) -> Result<T, ApiError> {
@@ -102,55 +106,47 @@ pub(crate) struct DeleteRule {
 pub(crate) struct Rule {
     scope_key: String,
     principal_id: String,
-    role: PrincipalRole,
+    role: solen_core::policy::PrincipalRole,
     direct_allowlisted: bool,
-    allowed_tools: Vec<ToolName>,
+    allowed_tools: Vec<String>,
 }
 
 pub(crate) fn validate_rule_key(scope: &str, principal: &str) -> Result<(), ApiError> {
-    if scope.len() > 256
-        || ConversationKey::parse(scope).is_err()
-        || !(1..=128).contains(&principal.chars().count())
-        || principal
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(ApiError::invalid());
-    }
-    Ok(())
+    validate_policy_rule_key(scope, principal).map_err(rule_validation_error)
 }
+
 impl Rule {
     pub(crate) fn validated(self, now: i64) -> Result<AccessRule, ApiError> {
-        validate_rule_key(&self.scope_key, &self.principal_id)?;
-        if self.allowed_tools.len() > 64 {
-            return Err(ApiError::invalid());
-        }
-        let official = ConversationKey::parse(&self.scope_key).is_ok_and(|key| key.is_official());
-        if (official && (self.role.is_elevated() || self.direct_allowlisted))
-            || (self.scope_key == "*" && self.direct_allowlisted)
-        {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                if official {
-                    "official_domain_forbidden"
-                } else {
-                    "global_allowlist_forbidden"
-                },
-                solen_core::error::ErrorKind::PolicyDenied,
-            ));
-        }
+        let direct_allowlist = if self.direct_allowlisted {
+            DirectAllowlist::Allowlisted
+        } else {
+            DirectAllowlist::NotAllowlisted
+        };
+        validate_access_rule_fields(
+            &self.scope_key,
+            &self.principal_id,
+            self.role,
+            direct_allowlist,
+            &self.allowed_tools,
+        )
+        .map_err(rule_validation_error)?;
         Ok(AccessRule {
             scope_key: self.scope_key,
             principal_id: self.principal_id,
             role: self.role,
             direct_allowlisted: self.direct_allowlisted,
-            allowed_tools: self
-                .allowed_tools
-                .into_iter()
-                .map(|t| t.as_str().to_owned())
-                .collect(),
+            allowed_tools: self.allowed_tools,
             updated_unix: now,
         })
+    }
+}
+
+fn rule_validation_error(error: RuleValidationError) -> ApiError {
+    let code = error.code();
+    if code == "invalid_request" {
+        ApiError::permanent(StatusCode::BAD_REQUEST, code)
+    } else {
+        ApiError::new(StatusCode::FORBIDDEN, code, ErrorKind::PolicyDenied)
     }
 }
 #[derive(Deserialize)]

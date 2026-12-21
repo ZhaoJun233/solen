@@ -117,7 +117,7 @@ impl ConversationSupervisor {
                 result => return result,
             }
         }
-        let slot = self.new_actor(now);
+        let slot = self.new_actor(key, now);
         let reservation = slot.mailbox.reserve_non_evicting()?;
         actors.insert(key.clone(), slot);
         Ok(reservation)

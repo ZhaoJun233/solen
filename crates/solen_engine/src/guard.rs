@@ -374,18 +374,29 @@ impl IngressGuard {
             tokens: burst,
             last_refill_unix: now_unix,
         });
-        let elapsed = now_unix.saturating_sub(entry.last_refill_unix);
-        if elapsed > 0 {
-            let elapsed_u32 = u32::try_from(elapsed).unwrap_or(u32::MAX);
-            let added = elapsed_u32.saturating_mul(self.config.rate_limit_refill_per_sec);
-            entry.tokens = entry.tokens.saturating_add(added).min(burst);
-            entry.last_refill_unix = now_unix;
-        }
+        refill_bucket(
+            entry,
+            now_unix,
+            burst,
+            self.config.rate_limit_refill_per_sec,
+        );
         if entry.tokens == 0 {
             return false;
         }
         entry.tokens = entry.tokens.saturating_sub(1);
         true
+    }
+}
+
+// Saturate clock rollback deltas to zero so a backwards injected clock never underflows,
+// drains tokens, or panics; the previous `last_refill_unix` stays the monotonic high-water mark.
+fn refill_bucket(bucket: &mut TokenBucket, now_unix: i64, burst: u32, refill_per_sec: u32) {
+    let elapsed = now_unix.saturating_sub(bucket.last_refill_unix).max(0);
+    if elapsed > 0 {
+        let elapsed_u32 = u32::try_from(elapsed).unwrap_or(u32::MAX);
+        let added = elapsed_u32.saturating_mul(refill_per_sec);
+        bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
+        bucket.last_refill_unix = now_unix;
     }
 }
 
@@ -438,5 +449,37 @@ fn resolve_effective_access(
             component: "engine",
             reason: "unauthorized_scope",
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TokenBucket, refill_bucket};
+
+    #[test]
+    fn refill_saturates_clock_rollback_without_draining_or_panicking() {
+        let mut bucket = TokenBucket {
+            tokens: 3,
+            last_refill_unix: 1_000,
+        };
+        refill_bucket(&mut bucket, 900, 10, 2);
+        assert_eq!(bucket.tokens, 3);
+        assert_eq!(bucket.last_refill_unix, 1_000);
+        refill_bucket(&mut bucket, 1_000, 10, 2);
+        assert_eq!(bucket.tokens, 3);
+        refill_bucket(&mut bucket, 1_001, 10, 2);
+        assert_eq!(bucket.tokens, 5);
+        assert_eq!(bucket.last_refill_unix, 1_001);
+        refill_bucket(&mut bucket, 1_021, 10, 2);
+        assert_eq!(bucket.tokens, 10);
+        assert_eq!(bucket.last_refill_unix, 1_021);
+
+        let mut empty = TokenBucket {
+            tokens: 0,
+            last_refill_unix: i64::MAX,
+        };
+        refill_bucket(&mut empty, i64::MIN, 10, 2);
+        assert_eq!(empty.tokens, 0);
+        assert_eq!(empty.last_refill_unix, i64::MAX);
     }
 }

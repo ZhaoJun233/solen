@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use solen_core::{
     channel::ConversationKey,
     config::{ServerConfig, valid_control_token},
-    policy::ToolMutability,
+    policy::{RuleValidationError, validate_access_rule, validate_official_tools},
     ports::{
         AccessRule, AccessRuleRepo, BackpressureStatus, BotControlPort, ChannelStatus,
         ControlAdminPort, ControlAuthPort, ControlFuture, ControlPortError as Error,
@@ -64,6 +64,15 @@ fn invalid(code: &'static str) -> Error {
     Error::InvalidRequest {
         code,
         message: "Invalid credential input".into(),
+    }
+}
+fn rule_error(error: RuleValidationError) -> Error {
+    let message = error.to_string();
+    let code = error.code();
+    if code == "invalid_request" {
+        Error::InvalidRequest { code, message }
+    } else {
+        Error::Forbidden { code, message }
     }
 }
 impl ControlAdminPort for ControlFacade {
@@ -182,14 +191,12 @@ impl ControlAdminPort for ControlFacade {
     }
     fn put_rule(&self, rule: AccessRule) -> ControlFuture<'_, ()> {
         Box::pin(async move {
-            if ConversationKey::parse(&rule.scope_key).is_ok_and(|k| k.is_official())
-                && (rule.role.is_elevated()
-                    || rule.direct_allowlisted
-                    || rule.allowed_tools.iter().any(|name| {
-                        self.tools.lookup_tool_mutability(name) != Some(ToolMutability::ReadOnly)
-                    }))
-            {
-                return Err(Error::Forbidden{code:"official_domain_forbidden",message:"Official scopes require member or blocked roles and registered read-only tools".into()});
+            validate_access_rule(&rule).map_err(rule_error)?;
+            if ConversationKey::parse(&rule.scope_key).is_ok_and(|key| key.is_official()) {
+                validate_official_tools(&rule.allowed_tools, |name| {
+                    self.tools.lookup_tool_mutability(name)
+                })
+                .map_err(rule_error)?;
             }
             Ok(self.storage.upsert_rule(&rule).await?)
         })

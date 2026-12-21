@@ -94,7 +94,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_engine/src/supervisor.rs"
+            rel = "crates/solen_engine/src/lib.rs"
             baseline = MOD.LEGACY_WHITELIST[rel]
             write_lines(root / rel, baseline + 1)
             result = run_guard(root)
@@ -106,7 +106,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_engine/src/supervisor.rs"
+            rel = "crates/solen_engine/src/lib.rs"
             write_lines(root / rel, MOD.MAX_LINES)
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)
@@ -117,7 +117,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_engine/src/supervisor.rs"
+            rel = "crates/solen_engine/src/lib.rs"
             write_lines(root / rel, MOD.MAX_LINES - 1)
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)
@@ -128,7 +128,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_engine/src/supervisor.rs"
+            rel = "crates/solen_engine/src/lib.rs"
             baseline = MOD.LEGACY_WHITELIST[rel]
             write_lines(root / rel, baseline - 1)
             result = run_guard(root)
@@ -140,7 +140,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_engine/src/supervisor.rs"
+            rel = "crates/solen_engine/src/lib.rs"
             (root / rel).unlink()
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)

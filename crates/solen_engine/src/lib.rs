@@ -386,12 +386,12 @@ mod tests {
         TurnOutcome,
     };
 
-    struct VirtualClock(AtomicI64);
+    pub(crate) struct VirtualClock(pub(crate) AtomicI64);
     impl VirtualClock {
-        fn new(unix: i64) -> Self {
+        pub(crate) fn new(unix: i64) -> Self {
             Self(AtomicI64::new(unix))
         }
-        fn advance(&self, delta: i64) {
+        pub(crate) fn advance(&self, delta: i64) {
             self.0.fetch_add(delta, Ordering::AcqRel);
         }
     }
@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct InMemoryRepos {
+    pub(crate) struct InMemoryRepos {
         convs: Mutex<BTreeMap<String, ConversationRecord>>,
         messages: Mutex<Vec<StoredMessage>>,
         summaries: Mutex<BTreeMap<String, ConversationSummary>>,
@@ -777,7 +777,7 @@ mod tests {
         }
     }
 
-    enum MockLlmMode {
+    pub(crate) enum MockLlmMode {
         Echo,
         Delayed {
             delay_ms: u64,
@@ -792,9 +792,9 @@ mod tests {
         FailWithSecret,
     }
 
-    struct MockLlm {
-        mode: MockLlmMode,
-        calls: AtomicUsize,
+    pub(crate) struct MockLlm {
+        pub(crate) mode: MockLlmMode,
+        pub(crate) calls: AtomicUsize,
     }
 
     impl LlmProviderPort for MockLlm {
@@ -890,7 +890,7 @@ mod tests {
         }
     }
 
-    fn build_engine(
+    pub(crate) fn build_engine(
         settings: EngineSettings,
         repos: &Arc<InMemoryRepos>,
         llm: Arc<dyn LlmProviderPort>,
@@ -938,7 +938,7 @@ mod tests {
         EngineRuntime::with_ports_and_decider(settings, pacing, guard, ports, decider)
     }
 
-    fn local_msg(
+    pub(crate) fn local_msg(
         conv: &str,
         event_id: &str,
         text: &str,
@@ -1517,9 +1517,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockToolRegistry {
-        callers: Mutex<Vec<String>>,
-        invoked_tools: Mutex<Vec<String>>,
+    pub(crate) struct MockToolRegistry {
+        pub(crate) callers: Mutex<Vec<String>>,
+        pub(crate) invoked_tools: Mutex<Vec<String>>,
     }
 
     impl ToolRegistryPort for MockToolRegistry {
@@ -1648,7 +1648,7 @@ mod tests {
         }
     }
 
-    fn build_tool_test_engine(
+    pub(crate) fn build_tool_test_engine(
         repos: &Arc<InMemoryRepos>,
         registry: &Arc<MockToolRegistry>,
         tool_to_call: &str,
@@ -1686,7 +1686,7 @@ mod tests {
         )
     }
 
-    fn scoped_tool_msg(
+    pub(crate) fn scoped_tool_msg(
         channel: ChannelKind,
         scope: &str,
         event_id: &str,

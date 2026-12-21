@@ -39,9 +39,18 @@ pub enum SecretEnvelopeError {
         /// Safe diagnostic detail without revealing values.
         detail: String,
     },
-    /// AEAD sealing or authentication failed.
+    /// AEAD sealing failed.
     #[error("secret envelope cryptographic failure: {0}")]
     Crypto(#[from] CryptoError),
+    /// Envelope authentication/decryption failed; the hint names the key sources to verify.
+    #[error(
+        "failed to decrypt secret envelope ({source}); check that SOLEN_MASTER_KEY or master.key belongs to this data directory"
+    )]
+    EnvelopeDecrypt {
+        /// Underlying cryptographic failure (never contains key material).
+        #[source]
+        source: CryptoError,
+    },
     /// Decrypted secret bytes were not valid UTF-8.
     #[error("decrypted secret payload is not valid UTF-8")]
     InvalidUtf8,
@@ -187,7 +196,10 @@ impl SecretCipher {
     pub fn open(&self, name: &str, envelope: &str) -> Result<SecretValue, SecretEnvelopeError> {
         let valid_name = Self::validate_secret_name(name)?;
         let aad = format!("solen:secret:{valid_name}");
-        let opened = self.sealer.open(aad.as_bytes(), envelope)?;
+        let opened = self
+            .sealer
+            .open(aad.as_bytes(), envelope)
+            .map_err(|source| SecretEnvelopeError::EnvelopeDecrypt { source })?;
         let text = String::from_utf8(opened.plaintext().to_vec())
             .map_err(|_utf8_err| SecretEnvelopeError::InvalidUtf8)?;
         Ok(SecretValue::new(text))
@@ -228,6 +240,12 @@ fn resolve_or_create_master_key(
         source,
     })?;
     let generated = MasterKey::generate();
+    // Only a brand-new key file reaches this branch; log it without key material so operators
+    // notice the new key belongs exclusively to this data directory.
+    aster_forge_logging::warn!(
+        key_path = %key_path.display(),
+        "generated a new master.key; back it up and keep it paired with this data directory"
+    );
     // Write exclusively (`create_new`) so concurrent processes cannot silently clobber a master key.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -278,4 +296,133 @@ pub fn resolve_env_secret_ref(
     Ok(env_lookup(var_name)
         .filter(|value| !value.is_empty())
         .map(SecretValue::new))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use aster_forge_crypto::MasterKey;
+    use solen_core::ports::SecretValue;
+    use tempfile::TempDir;
+
+    use super::{
+        ENV_MASTER_KEY, EnvLookupFn, MASTER_KEY_FILENAME, MasterKeySource, SecretCipher,
+        SecretEnvelopeError,
+    };
+
+    fn empty_env() -> EnvLookupFn {
+        SecretCipher::map_env_lookup(BTreeMap::new())
+    }
+
+    #[test]
+    fn first_initialize_generates_master_key_file_and_reuses_it() {
+        let root = TempDir::new().expect("tempdir");
+        let data_dir = root.path().join("fresh-data");
+        let first =
+            SecretCipher::initialize(&data_dir, &MasterKeySource::EnvOrKeyFile, Some(empty_env()))
+                .expect("first init");
+        let key_path = data_dir.join(MASTER_KEY_FILENAME);
+        assert!(key_path.is_file(), "master.key must be generated");
+        let key_material = std::fs::read_to_string(&key_path).expect("read generated key");
+        assert!(!key_material.trim().is_empty());
+        assert_eq!(std::fs::read_dir(&data_dir).expect("entries").count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let sealed = first
+            .seal("api_key", &SecretValue::new("synthetic-secret-10001"))
+            .expect("seal");
+        let second =
+            SecretCipher::initialize(&data_dir, &MasterKeySource::EnvOrKeyFile, Some(empty_env()))
+                .expect("second init");
+        assert_eq!(
+            second.open("api_key", &sealed).expect("reopen").expose(),
+            "synthetic-secret-10001"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key_path).expect("reread key"),
+            key_material
+        );
+    }
+
+    #[test]
+    fn env_master_key_takes_precedence_without_creating_key_file() {
+        let root = TempDir::new().expect("tempdir");
+        let data_dir = root.path().join("env-data");
+        let mut env = BTreeMap::new();
+        env.insert(
+            ENV_MASTER_KEY.to_owned(),
+            "solen-synthetic-master-key-10001-abcdef0123456789".to_owned(),
+        );
+        let cipher = SecretCipher::initialize(
+            &data_dir,
+            &MasterKeySource::EnvOrKeyFile,
+            Some(SecretCipher::map_env_lookup(env)),
+        )
+        .expect("env init");
+        let sealed = cipher
+            .seal("api_key", &SecretValue::new("synthetic-secret-10001"))
+            .expect("seal");
+        assert_eq!(
+            cipher.open("api_key", &sealed).expect("open").expose(),
+            "synthetic-secret-10001"
+        );
+        assert!(!data_dir.join(MASTER_KEY_FILENAME).exists());
+        assert!(!data_dir.exists());
+    }
+
+    #[test]
+    fn decrypt_failure_hints_key_sources_without_leaking_material() {
+        let root = TempDir::new().expect("tempdir");
+        let data_dir = root.path().join("data");
+        let primary_key_text = "solen-synthetic-master-key-10001-aaaaaaaaaaaaaaaa";
+        let secondary_key_text = "solen-synthetic-master-key-10001-bbbbbbbbbbbbbbbb";
+        let key_a = MasterKey::new(primary_key_text).expect("key a");
+        let key_b = MasterKey::new(secondary_key_text).expect("key b");
+        let cipher_a = SecretCipher::initialize(
+            &data_dir,
+            &MasterKeySource::Explicit(key_a),
+            Some(empty_env()),
+        )
+        .expect("cipher a");
+        let envelope = cipher_a
+            .seal("api_key", &SecretValue::new("synthetic-secret-10001"))
+            .expect("seal");
+        let cipher_b = SecretCipher::initialize(
+            &data_dir,
+            &MasterKeySource::Explicit(key_b),
+            Some(empty_env()),
+        )
+        .expect("cipher b");
+
+        let error = cipher_b
+            .open("api_key", &envelope)
+            .expect_err("wrong key must fail");
+        assert!(matches!(error, SecretEnvelopeError::EnvelopeDecrypt { .. }));
+        let message = error.to_string();
+        assert!(message.contains("SOLEN_MASTER_KEY"), "message: {message}");
+        assert!(message.contains("master.key"), "message: {message}");
+        assert!(!message.contains(primary_key_text));
+        assert!(!message.contains(secondary_key_text));
+        assert!(!message.contains("aaaaaaaaaaaaaaaa"));
+        assert!(!message.contains("bbbbbbbbbbbbbbbb"));
+        assert!(!format!("{error:?}").contains(secondary_key_text));
+
+        let wrong_name_error = cipher_a
+            .open("other_key", &envelope)
+            .expect_err("wrong AAD must fail");
+        let wrong_name_message = wrong_name_error.to_string();
+        assert!(wrong_name_message.contains("SOLEN_MASTER_KEY"));
+        assert!(wrong_name_message.contains("master.key"));
+        assert!(!wrong_name_message.contains(primary_key_text));
+    }
 }

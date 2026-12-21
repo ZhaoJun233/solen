@@ -25,6 +25,8 @@ pub mod mcp_http;
 #[cfg(feature = "mcp-stdio")]
 pub mod mcp_stdio;
 pub mod registry;
+#[cfg(test)]
+mod registry_audit_tests;
 pub mod ssrf;
 
 use std::sync::Arc;

@@ -1218,8 +1218,8 @@ while True:
                 None,
             )
             .await
-            .expect_err("clamped registry timeout must cancel");
-        assert_eq!(err.kind(), ErrorKind::Cancelled);
+            .expect_err("clamped registry timeout must time out");
+        assert_eq!(err.kind(), ErrorKind::Timeout);
         let (child_pid, gc_pid) = wait_for_pid_pair(&pid_file).await;
         // Verify BOTH child and grandchild are dead BEFORE calling shutdown().
         assert_pid_dead(child_pid, "clamped child").await;

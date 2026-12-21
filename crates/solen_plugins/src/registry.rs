@@ -11,7 +11,8 @@ use solen_core::channel::ConversationKey;
 use solen_core::config::ToolsConfig;
 use solen_core::error::SolenError;
 use solen_core::policy::{
-    PrincipalRole, ToolAccessDecision, ToolAccessRequest, ToolMutability, evaluate_tool_access,
+    PrincipalRole, RbacAuditRecord, RbacAuditStage, ToolAccessDecision, ToolAccessRequest,
+    ToolMutability, evaluate_tool_access,
 };
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES,
@@ -68,7 +69,7 @@ pub enum ToolRegistryError {
 }
 
 #[derive(Clone)]
-struct ToolEntry {
+pub(crate) struct ToolEntry {
     provider: Arc<dyn ToolProvider>,
     spec: ToolSpec,
 }
@@ -243,29 +244,27 @@ impl ToolRegistry {
         )
     }
 
-    fn authorized_entry(
+    pub(crate) fn check_authorization(
         &self,
         ctx: &ToolCallContext,
         tool_name: &str,
-    ) -> Result<ToolEntry, SolenError> {
-        let denied = |reason| SolenError::PolicyDenied {
-            component: "plugins",
-            reason,
+    ) -> Result<ToolEntry, AuthorizationDenial> {
+        let Some(auth) = ctx.authorization.as_ref() else {
+            return Err(execution_denial(ctx, "missing_tool_authorization", None));
         };
-        let auth = ctx
-            .authorization
-            .as_ref()
-            .ok_or_else(|| denied("missing_tool_authorization"))?;
         let snapshot = self.current_snapshot();
         if snapshot.version != auth.snapshot_version {
-            return Err(denied("tool_snapshot_stale"));
+            return Err(execution_denial(ctx, "tool_snapshot_stale", None));
         }
-        let entry = snapshot
-            .by_name
-            .get(tool_name)
-            .ok_or_else(|| denied("unknown_tool"))?;
+        let Some(entry) = snapshot.by_name.get(tool_name) else {
+            return Err(execution_denial(ctx, "unknown_tool", None));
+        };
         if entry.spec.mutability != auth.expected_mutability {
-            return Err(denied("tool_mutability_changed"));
+            return Err(execution_denial(
+                ctx,
+                "tool_mutability_changed",
+                Some((entry.spec.name.as_str(), entry.spec.mutability)),
+            ));
         }
         if evaluate_tool_access(&ToolAccessRequest {
             conversation_key: &ctx.conversation_key,
@@ -276,10 +275,33 @@ impl ToolRegistry {
             tool_grant: auth.tool_grant,
         }) != ToolAccessDecision::Allow
         {
-            return Err(denied("tool_access_denied"));
+            return Err(execution_denial(
+                ctx,
+                "tool_access_denied",
+                Some((entry.spec.name.as_str(), entry.spec.mutability)),
+            ));
         }
         // Pin this provider, never resolve the name again after authorization.
         Ok(entry.clone())
+    }
+
+    fn authorized_entry(
+        &self,
+        ctx: &ToolCallContext,
+        tool_name: &str,
+    ) -> Result<ToolEntry, SolenError> {
+        self.check_authorization(ctx, tool_name).map_err(|denial| {
+            aster_forge_logging::warn!(
+                stage = denial.audit.stage.as_str(),
+                reason = denial.audit.reason,
+                verified_tool = %denial.audit.verified_tool,
+                mutability = mutability_label(denial.audit.mutability),
+                caller_role = role_label(denial.audit.caller_role),
+                redacted_scope = %denial.audit.redacted_scope,
+                "tool execution denied by rbac"
+            );
+            denial.error
+        })
     }
 
     fn effective_timeout(&self, spec_timeout_ms: u64) -> Duration {
@@ -409,7 +431,7 @@ impl ToolRegistryPort for ToolRegistry {
                             timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                             "tool execution timed out"
                         );
-                        return Err(SolenError::Cancelled { component: "plugins" });
+                        return Err(SolenError::Timeout { component: "tool_registry" });
                     }
                     res = &mut call_fut => res,
                 }
@@ -424,7 +446,7 @@ impl ToolRegistryPort for ToolRegistry {
                             timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                             "tool execution timed out"
                         );
-                        return Err(SolenError::Cancelled { component: "plugins" });
+                        return Err(SolenError::Timeout { component: "tool_registry" });
                     }
                     res = &mut call_fut => res,
                 }
@@ -437,6 +459,52 @@ impl ToolRegistryPort for ToolRegistry {
 
     fn tool_count(&self) -> usize {
         self.current_snapshot().specs.len()
+    }
+}
+
+pub(crate) struct AuthorizationDenial {
+    pub(crate) error: SolenError,
+    pub(crate) audit: RbacAuditRecord,
+}
+
+fn execution_denial(
+    ctx: &ToolCallContext,
+    reason: &'static str,
+    verified: Option<(&str, ToolMutability)>,
+) -> AuthorizationDenial {
+    let record = RbacAuditRecord::new(
+        RbacAuditStage::Execution,
+        reason,
+        ctx.caller_role,
+        &ctx.conversation_key,
+    );
+    let audit = match verified {
+        Some((tool_name, mutability)) => record.with_verified_tool(tool_name, mutability),
+        None => record,
+    };
+    AuthorizationDenial {
+        error: SolenError::PolicyDenied {
+            component: "plugins",
+            reason,
+        },
+        audit,
+    }
+}
+
+const fn mutability_label(mutability: Option<ToolMutability>) -> &'static str {
+    match mutability {
+        Some(ToolMutability::ReadOnly) => "read_only",
+        Some(ToolMutability::Mutating) => "mutating",
+        None => "unverified",
+    }
+}
+
+const fn role_label(role: PrincipalRole) -> &'static str {
+    match role {
+        PrincipalRole::Owner => "owner",
+        PrincipalRole::Admin => "admin",
+        PrincipalRole::Member => "member",
+        PrincipalRole::Blocked => "blocked",
     }
 }
 
@@ -763,7 +831,13 @@ mod tests {
             .invoke(&sample_ctx(), "slow_tool", json!({}))
             .await
             .expect_err("slow tool must time out");
-        assert_eq!(timed.kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            timed,
+            SolenError::Timeout {
+                component: "tool_registry"
+            }
+        );
+        assert_eq!(timed.kind(), ErrorKind::Timeout);
 
         // Hot-reload swaps MCP provider atomically and shuts down v1.
         let mcp_v2 = Arc::new(DummyProvider {

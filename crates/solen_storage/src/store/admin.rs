@@ -1,7 +1,10 @@
-use super::{
+use crate::secrets::SecretCipher;
+
+use super::revisions::{
     PolicyCommitChange, PolicyCommitEffects, PolicyMutationError, PolicyRevisionTarget,
-    SecretCipher, SolenStorage, driver_db_err, map_sea_err, map_secret_err, parse_channel_kind,
 };
+use super::secrets::SECRET_DELETE_SQL;
+use super::{SolenStorage, driver_db_err, map_sea_err, map_secret_err, parse_channel_kind};
 use aster_forge_db::retry::RetryConfig;
 use aster_forge_db::transaction::{Attempt, with_transaction_effects_retrying};
 use sea_orm::{ConnectionTrait, DatabaseBackend, QueryResult, Statement, Value};
@@ -211,7 +214,7 @@ impl SolenStorage {
             .map_err(map_secret_err)?
             .to_owned();
         let removed = self
-            .commit_secret_mutation(super::SECRET_DELETE_SQL, vec![name.into()], 0)
+            .commit_secret_mutation(SECRET_DELETE_SQL, vec![name.into()], 0)
             .await?;
         Ok(removed > 0)
     }

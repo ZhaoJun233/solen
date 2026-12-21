@@ -46,6 +46,7 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 aster_forge_crypto.workspace = true
+aster_forge_logging = { workspace = true, features = ["test-support"] }
 axum = { workspace = true, features = ["ws"] }
 chrono.workspace = true
 futures-util.workspace = true

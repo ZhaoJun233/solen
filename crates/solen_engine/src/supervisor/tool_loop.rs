@@ -1,0 +1,557 @@
+//! Bounded LLM + tool execution loop, concurrent read-only wave dispatch, and RBAC precheck audit.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use solen_core::channel::ConversationKey;
+use solen_core::content::ContentBlock;
+use solen_core::error::{ErrorKind, SolenError};
+use solen_core::policy::{
+    ChatVisibility, DirectAllowlist, PrincipalRole, RbacAuditRecord, RbacAuditStage,
+    ToolAccessDecision, ToolAccessRequest, ToolGrant, ToolMutability, evaluate_tool_access,
+};
+use solen_core::ports::{
+    CancelTokenPort, LlmMessage, LlmResponse, LlmStreamSink, LlmToolCall, MAX_TOOL_OUTPUT_BYTES,
+    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
+};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use super::policy::{PolicyGuard, PolicySnapshot, TurnAuth, policy_tool_execution_current};
+use super::{ActorSharedContext, EngineCancelAdapter, TurnWork};
+use crate::HARD_MAX_TOOL_ROUNDS;
+
+/// Engine-precheck classification for a single model-requested tool call.
+pub(super) enum PrecheckDecision {
+    /// Call is authorized and ready for execution-time verification.
+    Allow(ToolAuthorizationContext),
+    /// Call is denied before any plugin runs; carries the redacted audit record to emit.
+    Deny(RbacAuditRecord),
+}
+
+/// Inputs shared by every model-requested tool call in one precheck round.
+pub(super) struct PrecheckContext<'a> {
+    /// Target conversation scope key.
+    pub(super) conversation_key: &'a ConversationKey,
+    /// Caller role resolved for this turn.
+    pub(super) role: PrincipalRole,
+    /// Group vs direct chat visibility.
+    pub(super) visibility: ChatVisibility,
+    /// Direct-message allowlist status.
+    pub(super) direct_allowlist: DirectAllowlist,
+    /// Explicitly granted tool names for this turn.
+    pub(super) allowed_tools: &'a [String],
+    /// Tools visible to the model for this turn.
+    pub(super) available: &'a [ToolSpec],
+    /// Tool registry snapshot version.
+    pub(super) snapshot_version: u64,
+    /// Live registry catalog used only to verify identity/mutability of tools filtered out of
+    /// the model-visible list; it can refine denial reasons and audit fields but never grants.
+    pub(super) catalog: Option<&'a dyn ToolRegistryPort>,
+}
+
+/// Re-validates a model-requested tool call Fail-Closed against the turn's authorization.
+pub(super) fn precheck_tool_call(
+    context: &PrecheckContext<'_>,
+    call: &LlmToolCall,
+) -> PrecheckDecision {
+    let spec = context
+        .available
+        .iter()
+        .find(|candidate| candidate.name.as_str() == call.tool_name);
+    let verified: Option<(&str, ToolMutability)> = match spec {
+        Some(known) => Some((known.name.as_str(), known.mutability)),
+        None => context
+            .catalog
+            .and_then(|catalog| catalog.lookup_tool_mutability(&call.tool_name))
+            .map(|item| (call.tool_name.as_str(), item)),
+    };
+    let mutability = verified.map_or(ToolMutability::Mutating, |(_, item)| item);
+    let grant = if verified.is_some()
+        && context
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == &call.tool_name)
+    {
+        ToolGrant::ExplicitlyAllowed
+    } else {
+        ToolGrant::NotGranted
+    };
+    let decision = evaluate_tool_access(&ToolAccessRequest {
+        conversation_key: context.conversation_key,
+        role: context.role,
+        chat_visibility: context.visibility,
+        direct_allowlist: context.direct_allowlist,
+        tool_mutability: mutability,
+        tool_grant: grant,
+    });
+    match decision {
+        ToolAccessDecision::Allow => PrecheckDecision::Allow(ToolAuthorizationContext {
+            snapshot_version: context.snapshot_version,
+            chat_visibility: context.visibility,
+            direct_allowlist: context.direct_allowlist,
+            tool_grant: grant,
+            expected_mutability: mutability,
+        }),
+        ToolAccessDecision::Deny(reason) => {
+            let mut record = RbacAuditRecord::new(
+                RbacAuditStage::Precheck,
+                reason.as_str(),
+                context.role,
+                context.conversation_key,
+            );
+            if let Some((name, item_mutability)) = verified {
+                record = record.with_verified_tool(name, item_mutability);
+            }
+            PrecheckDecision::Deny(record)
+        }
+    }
+}
+
+fn role_label(role: PrincipalRole) -> &'static str {
+    match role {
+        PrincipalRole::Owner => "owner",
+        PrincipalRole::Admin => "admin",
+        PrincipalRole::Member => "member",
+        PrincipalRole::Blocked => "blocked",
+    }
+}
+
+fn mutability_label(mutability: Option<ToolMutability>) -> &'static str {
+    match mutability {
+        Some(ToolMutability::ReadOnly) => "read_only",
+        Some(ToolMutability::Mutating) => "mutating",
+        None => "unverified",
+    }
+}
+
+/// Emits the structured, redacted precheck denial audit event (no bodies, arguments, raw IDs, or tokens).
+pub(super) fn emit_precheck_audit(record: &RbacAuditRecord) {
+    aster_forge_logging::warn!(
+        stage = record.stage.as_str(),
+        reason = record.reason,
+        verified_tool = %record.verified_tool,
+        mutability = mutability_label(record.mutability),
+        caller_role = role_label(record.caller_role),
+        redacted_scope = %record.redacted_scope,
+        "tool call denied by engine RBAC precheck"
+    );
+    #[cfg(test)]
+    audit_capture::push(record);
+}
+
+enum ClassifiedToolCall {
+    Denied(usize),
+    Allowed {
+        index: usize,
+        call: LlmToolCall,
+        auth: ToolAuthorizationContext,
+    },
+}
+
+pub(super) async fn run_llm_and_tool_loop(
+    shared: &ActorSharedContext,
+    work: &TurnWork,
+    turn_auth: &TurnAuth,
+    mut request: solen_core::ports::LlmRequest,
+    snapshot_version: u64,
+    policy: &PolicySnapshot,
+    sink: Option<&dyn LlmStreamSink>,
+) -> Result<LlmResponse, SolenError> {
+    let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
+    let budget_token = work.turn_cancel.child_token();
+    let cancel_adapter = EngineCancelAdapter {
+        token: budget_token.clone(),
+    };
+    let max_rounds = usize::from(
+        shared
+            .settings
+            .max_tool_rounds
+            .clamp(1, HARD_MAX_TOOL_ROUNDS),
+    );
+    let read_concurrency = shared.settings.max_read_tool_concurrency.clamp(1, 16);
+
+    let loop_fut = async {
+        for _round in 0..max_rounds {
+            if budget_token.is_cancelled() {
+                return Err(SolenError::Cancelled {
+                    component: "engine",
+                });
+            }
+            let response = shared
+                .ports
+                .llm
+                .complete_stream(&request, sink, Some(&cancel_adapter))
+                .await?;
+            if response.tool_calls.is_empty() {
+                return Ok(response);
+            }
+            let Some(registry) = shared.ports.tools.as_ref() else {
+                return Ok(response);
+            };
+            let exec = ToolExec {
+                shared,
+                work,
+                auth: turn_auth,
+                policy,
+                cancel: &budget_token,
+            };
+            let tool_outputs = execute_tool_round(
+                registry,
+                &exec,
+                &request.tools,
+                snapshot_version,
+                &response.tool_calls,
+                read_concurrency,
+            )
+            .await?;
+
+            // Emit the assistant's tool-call turn before paired tool outputs so strict
+            // OpenAI, Anthropic, and Gemini APIs can correlate every tool_call_id.
+            request.messages.push(LlmMessage::assistant_tool_calls(
+                response.text.clone(),
+                response.tool_calls.clone(),
+            ));
+            for (call, tool_text) in response.tool_calls.iter().zip(tool_outputs) {
+                request.messages.push(LlmMessage::tool_result(
+                    call.call_id.clone(),
+                    call.tool_name.clone(),
+                    tool_text,
+                ));
+            }
+        }
+
+        // Bounded convergence: once `max_tool_rounds` is exhausted, strip all tools and request a
+        // final direct summary so a looping model can never spin indefinitely.
+        request.tools.clear();
+        request.messages.push(LlmMessage::new(
+            "system",
+            vec![ContentBlock::Text {
+                text: "Tool round limit reached. Provide your final answer directly without calling additional tools."
+                    .to_owned(),
+            }],
+        ));
+        let mut final_response = shared
+            .ports
+            .llm
+            .complete_stream(&request, sink, Some(&cancel_adapter))
+            .await?;
+        final_response.tool_calls.clear();
+        if final_response.text.trim().is_empty() {
+            "Reached the maximum tool execution rounds for this turn."
+                .clone_into(&mut final_response.text);
+        }
+        Ok(final_response)
+    };
+
+    match tokio::time::timeout(turn_budget, loop_fut).await {
+        Ok(result) => result,
+        Err(_elapsed) => {
+            budget_token.cancel();
+            let timeout_ms = shared
+                .settings
+                .turn_budget_secs
+                .max(1)
+                .saturating_mul(1_000);
+            aster_forge_logging::warn!(
+                operation = "engine_turn",
+                timeout_ms = timeout_ms,
+                "engine turn budget deadline expired"
+            );
+            Err(SolenError::Timeout {
+                component: "engine_turn",
+            })
+        }
+    }
+}
+
+const TOOL_DENIED_TEXT: &str = "Tool invocation denied by access policy.";
+
+pub(super) struct ToolExec<'a> {
+    pub(super) shared: &'a ActorSharedContext,
+    pub(super) work: &'a TurnWork,
+    pub(super) auth: &'a TurnAuth,
+    pub(super) policy: &'a PolicySnapshot,
+    pub(super) cancel: &'a CancellationToken,
+}
+
+impl ToolExec<'_> {
+    async fn policy_current(&self) -> Result<bool, SolenError> {
+        policy_tool_execution_current(
+            self.shared,
+            &self.work.inbound.conversation_key,
+            self.policy,
+            self.cancel,
+        )
+        .await
+    }
+}
+
+async fn execute_tool_round(
+    registry: &Arc<dyn ToolRegistryPort>,
+    exec: &ToolExec<'_>,
+    available: &[ToolSpec],
+    snapshot_version: u64,
+    calls: &[LlmToolCall],
+    read_concurrency: usize,
+) -> Result<Vec<String>, SolenError> {
+    let turn_auth = exec.auth;
+    let work = exec.work;
+    let direct_allowlist = if turn_auth.direct_allowlisted {
+        DirectAllowlist::Allowlisted
+    } else {
+        DirectAllowlist::NotAllowlisted
+    };
+
+    // Second line of defense: re-validate every model-requested tool call Fail-Closed.
+    let mut classified = Vec::with_capacity(calls.len());
+    for (index, call) in calls.iter().enumerate() {
+        let context = PrecheckContext {
+            conversation_key: &work.inbound.conversation_key,
+            role: turn_auth.role,
+            visibility: work.inbound.visibility,
+            direct_allowlist,
+            allowed_tools: &turn_auth.allowed_tools,
+            available,
+            snapshot_version,
+            catalog: Some(registry.as_ref()),
+        };
+        match precheck_tool_call(&context, call) {
+            PrecheckDecision::Allow(auth) => classified.push(ClassifiedToolCall::Allowed {
+                index,
+                call: call.clone(),
+                auth,
+            }),
+            PrecheckDecision::Deny(audit) => {
+                emit_precheck_audit(&audit);
+                classified.push(ClassifiedToolCall::Denied(index));
+            }
+        }
+    }
+
+    let mut ordered_results: Vec<Option<String>> = vec![None; calls.len()];
+    let mut pending_reads: Vec<(usize, LlmToolCall, ToolAuthorizationContext)> = Vec::new();
+
+    for item in classified {
+        match item {
+            ClassifiedToolCall::Denied(index) => {
+                if let Some(slot) = ordered_results.get_mut(index) {
+                    *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                }
+            }
+            ClassifiedToolCall::Allowed { index, call, auth } => {
+                // Re-verify the policy snapshot at the tool invocation boundary; a stale snapshot
+                // fails closed instead of executing with authorization from another point in time.
+                if !exec.policy_current().await? {
+                    if let Some(slot) = ordered_results.get_mut(index) {
+                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                    }
+                    continue;
+                }
+                if auth.expected_mutability == ToolMutability::ReadOnly {
+                    pending_reads.push((index, call, auth));
+                    continue;
+                }
+                // Flush preceding read-only wave before executing any mutating tool serially.
+                flush_read_wave(
+                    registry,
+                    exec,
+                    &mut pending_reads,
+                    read_concurrency,
+                    &mut ordered_results,
+                )
+                .await?;
+                // The read wave may outlive the snapshot; recheck after it drains.
+                if !exec.policy_current().await? {
+                    if let Some(slot) = ordered_results.get_mut(index) {
+                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
+                    }
+                    continue;
+                }
+                let text =
+                    invoke_single_tool(registry, work, turn_auth, &call, auth, exec.cancel).await?;
+                if let Some(slot) = ordered_results.get_mut(index) {
+                    *slot = Some(text);
+                }
+            }
+        }
+    }
+
+    flush_read_wave(
+        registry,
+        exec,
+        &mut pending_reads,
+        read_concurrency,
+        &mut ordered_results,
+    )
+    .await?;
+
+    Ok(ordered_results
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
+async fn flush_read_wave(
+    registry: &Arc<dyn ToolRegistryPort>,
+    exec: &ToolExec<'_>,
+    pending_reads: &mut Vec<(usize, LlmToolCall, ToolAuthorizationContext)>,
+    read_concurrency: usize,
+    ordered_results: &mut [Option<String>],
+) -> Result<(), SolenError> {
+    if pending_reads.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending_reads);
+    if !exec.policy_current().await? {
+        for (index, _, _) in batch {
+            if let Some(slot) = ordered_results.get_mut(index) {
+                *slot = Some(TOOL_DENIED_TEXT.to_owned());
+            }
+        }
+        return Ok(());
+    }
+    if batch.len() == 1 {
+        if let Some((index, call, auth)) = batch.into_iter().next() {
+            let text = invoke_single_tool(registry, exec.work, exec.auth, &call, auth, exec.cancel)
+                .await?;
+            if let Some(slot) = ordered_results.get_mut(index) {
+                *slot = Some(text);
+            }
+        }
+        return Ok(());
+    }
+
+    let limiter = Arc::new(Semaphore::new(read_concurrency.max(1)));
+    let policy_guard = PolicyGuard::from_exec(exec);
+    let mut join_set: JoinSet<Result<(usize, String), SolenError>> = JoinSet::new();
+    for (index, call, auth) in batch {
+        let reg = Arc::clone(registry);
+        let sem = Arc::clone(&limiter);
+        let guard = policy_guard.clone();
+        let conv_key = exec.work.inbound.conversation_key.clone();
+        let role = exec.auth.role;
+        let caller_id = exec.work.inbound.sender_id.clone();
+        let tok = exec.cancel.clone();
+        join_set.spawn(async move {
+            let permit = tokio::select! {
+                biased;
+                () = tok.cancelled() => return Err(SolenError::Cancelled { component: "engine" }),
+                acquired = sem.acquire_owned() => match acquired {
+                    Ok(p) => p,
+                    Err(_closed) => return Err(SolenError::Cancelled { component: "engine" }),
+                },
+            };
+            // Waiting for a read permit can outlive the snapshot; recheck before side effects.
+            if !guard.current().await? {
+                return Ok((index, TOOL_DENIED_TEXT.to_owned()));
+            }
+            let ctx = ToolCallContext {
+                authorization: Some(auth),
+                conversation_key: conv_key,
+                caller_role: role,
+                caller_id,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            };
+            let adapter = EngineCancelAdapter { token: tok };
+            let res = invoke_with_safe_mapping(&reg, &ctx, &call, &adapter).await;
+            drop(permit);
+            res.map(|text| (index, text))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((index, text))) => {
+                if let Some(slot) = ordered_results.get_mut(index) {
+                    *slot = Some(text);
+                }
+            }
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                return Err(err);
+            }
+            Err(_join_err) => {
+                join_set.abort_all();
+                return Err(SolenError::Internal {
+                    component: "engine",
+                    detail: "concurrent read-only tool task aborted unexpectedly".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn invoke_single_tool(
+    registry: &Arc<dyn ToolRegistryPort>,
+    work: &TurnWork,
+    turn_auth: &TurnAuth,
+    call: &LlmToolCall,
+    auth: ToolAuthorizationContext,
+    cancel_token: &CancellationToken,
+) -> Result<String, SolenError> {
+    let ctx = ToolCallContext {
+        authorization: Some(auth),
+        conversation_key: work.inbound.conversation_key.clone(),
+        caller_role: turn_auth.role,
+        caller_id: work.inbound.sender_id.clone(),
+        max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+    };
+    let adapter = EngineCancelAdapter {
+        token: cancel_token.clone(),
+    };
+    invoke_with_safe_mapping(registry, &ctx, call, &adapter).await
+}
+
+async fn invoke_with_safe_mapping(
+    registry: &Arc<dyn ToolRegistryPort>,
+    ctx: &ToolCallContext,
+    call: &LlmToolCall,
+    cancel: &dyn CancelTokenPort,
+) -> Result<String, SolenError> {
+    match registry
+        .invoke_with_cancel(ctx, &call.tool_name, call.arguments.clone(), Some(cancel))
+        .await
+    {
+        Ok(output) => {
+            let (bounded, _) = truncate_utf8_bytes(&output.content, MAX_TOOL_OUTPUT_BYTES);
+            Ok(bounded)
+        }
+        Err(err) if err.kind() == ErrorKind::Cancelled => Err(err),
+        Err(SolenError::PolicyDenied { .. }) => {
+            Ok("Tool invocation denied by access policy.".to_owned())
+        }
+        Err(err) => {
+            aster_forge_logging::warn!(
+                tool = %call.tool_name,
+                error_kind = err.kind().as_str(),
+                "tool invocation returned non-fatal error; feeding safe notice back to model"
+            );
+            Ok(format!("Tool error: {}", err.safe_user_message()))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod audit_capture {
+    use std::cell::RefCell;
+
+    use solen_core::policy::RbacAuditRecord;
+
+    thread_local! {
+        static CAPTURED: RefCell<Vec<RbacAuditRecord>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn push(record: &RbacAuditRecord) {
+        CAPTURED.with(|captured| captured.borrow_mut().push(record.clone()));
+    }
+
+    pub(crate) fn take() -> Vec<RbacAuditRecord> {
+        CAPTURED.with(|captured| {
+            let mut guard = captured.borrow_mut();
+            std::mem::take(&mut *guard)
+        })
+    }
+}
