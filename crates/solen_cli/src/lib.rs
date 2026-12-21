@@ -440,6 +440,8 @@ async fn run_chat(
     let guard = Arc::new(IngressGuard::new(
         IngressGuardConfig {
             max_inflight_turns: loaded.engine.max_inflight_turns,
+            rate_limit_burst: loaded.engine.rate_limit_burst,
+            rate_limit_refill_per_sec: loaded.engine.rate_limit_refill_per_sec,
             ..IngressGuardConfig::default()
         },
         Arc::clone(&storage_arc) as Arc<dyn AccessRuleRepo>,
@@ -527,6 +529,9 @@ async fn execute_single_chat_turn(
         }
         TurnOutcome::RepliedSafeError { safe_message, .. } => {
             writeln!(out, "{safe_message}")?;
+        }
+        TurnOutcome::SafeErrorDeliveryFailed { trace_id } => {
+            writeln!(out, "[error delivery failed] [trace: {trace_id}]")?;
         }
         TurnOutcome::Cancelled => {
             writeln!(out, "[cancelled]")?;

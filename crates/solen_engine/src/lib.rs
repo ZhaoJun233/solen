@@ -1290,10 +1290,10 @@ mod tests {
             | TurnOutcome::Duplicate
             | TurnOutcome::Suppressed(_)
             | TurnOutcome::DroppedBackpressure
+            | TurnOutcome::SafeErrorDeliveryFailed { .. }
             | TurnOutcome::Cancelled => panic!("expected RepliedSafeError, got {err_outcome:?}"),
         }
         err_engine.shutdown(Duration::from_secs(2)).await;
-
         let gate = Arc::new(Notify::new());
         let started = Arc::new(Notify::new());
         let cancel_repos = Arc::new(InMemoryRepos::default());

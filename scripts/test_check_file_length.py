@@ -94,7 +94,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_core/src/config.rs"
+            rel = "crates/solen_engine/src/supervisor.rs"
             baseline = MOD.LEGACY_WHITELIST[rel]
             write_lines(root / rel, baseline + 1)
             result = run_guard(root)
@@ -106,7 +106,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_core/src/config.rs"
+            rel = "crates/solen_engine/src/supervisor.rs"
             write_lines(root / rel, MOD.MAX_LINES)
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)
@@ -117,7 +117,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_core/src/config.rs"
+            rel = "crates/solen_engine/src/supervisor.rs"
             write_lines(root / rel, MOD.MAX_LINES - 1)
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)
@@ -128,7 +128,7 @@ class CheckFileLengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
-            rel = "crates/solen_core/src/config.rs"
+            rel = "crates/solen_engine/src/supervisor.rs"
             baseline = MOD.LEGACY_WHITELIST[rel]
             write_lines(root / rel, baseline - 1)
             result = run_guard(root)
@@ -162,6 +162,7 @@ class CheckFileLengthTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             seed_legacy_root(root)
             bad = root / "crates/solen_core/src/bad_encoding.rs"
+            bad.parent.mkdir(parents=True, exist_ok=True)
             bad.write_bytes(b"\xff\xfe\x00not utf-8\n")
             result = run_guard(root)
             self.assertEqual(result.returncode, 1)

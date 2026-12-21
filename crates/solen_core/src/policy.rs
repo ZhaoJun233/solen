@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ConversationKey;
+use crate::ports::{AccessRule, ToolName};
+use crate::redaction::redact_text_shape;
 
 /// Three-tier authorization role plus explicit blocked refusal state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,6 +152,260 @@ pub fn evaluate_tool_access(request: &ToolAccessRequest<'_>) -> ToolAccessDecisi
             }
         }
         (PrincipalRole::Blocked, _) => ToolAccessDecision::Deny(ToolDenyReason::BlockedPrincipal),
+    }
+}
+
+/// Maximum UTF-8 byte length of an access-rule scope key.
+pub const MAX_ACCESS_RULE_SCOPE_BYTES: usize = 256;
+/// Maximum Unicode scalar count of an access-rule principal identifier.
+pub const MAX_ACCESS_RULE_PRINCIPAL_CHARS: usize = 128;
+/// Maximum number of explicitly granted tools in one access rule.
+pub const MAX_ACCESS_RULE_TOOLS: usize = 64;
+/// Fixed label emitted for an unverified or unknown tool in redacted audit records.
+pub const UNKNOWN_AUDIT_TOOL: &str = "<unknown>";
+
+impl ToolDenyReason {
+    /// Returns the stable `snake_case` machine identifier used in structured audit records.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BlockedPrincipal => "blocked_principal",
+            Self::OfficialDomainMutatingForbidden => "official_domain_mutating_forbidden",
+            Self::OfficialDomainRequiresExplicitGrant => "official_domain_requires_explicit_grant",
+            Self::ToolNotGranted => "tool_not_granted",
+            Self::MutatingRequiresElevatedRole => "mutating_requires_elevated_role",
+        }
+    }
+}
+
+/// Static access-rule validation failure with a stable control-plane machine code.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuleValidationError {
+    /// Scope key was empty, oversized, or not a valid conversation key / global `*`.
+    #[error("scope_key must be a valid conversation key or '*' within 256 bytes")]
+    InvalidScopeKey,
+    /// Principal identifier was empty, oversized, or contained whitespace or control chars.
+    #[error("principal_id must be 1..=128 characters without whitespace or control characters")]
+    InvalidPrincipalId,
+    /// More than 64 tools were listed.
+    #[error("allowed_tools must contain at most 64 entries")]
+    TooManyTools,
+    /// A listed tool name violates canonical tool-name syntax.
+    #[error("allowed_tools contains an invalid tool name")]
+    InvalidToolName,
+    /// Official trust-domain scopes only permit `Member` or `Blocked` roles.
+    #[error("official scopes require member or blocked roles")]
+    OfficialDomainRoleForbidden,
+    /// Official trust-domain scopes cannot be direct-allowlisted.
+    #[error("official scopes cannot be direct-allowlisted")]
+    OfficialDomainDirectAllowlistForbidden,
+    /// The global `*` scope cannot be direct-allowlisted.
+    #[error("global '*' scope cannot be direct-allowlisted")]
+    GlobalAllowlistForbidden,
+    /// An official-scope tool is not registered or not classified read-only.
+    #[error("official scopes require registered read-only tools")]
+    OfficialDomainToolNotReadOnly,
+}
+
+impl RuleValidationError {
+    /// Returns the stable control-plane machine code matching existing API errors.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidScopeKey
+            | Self::InvalidPrincipalId
+            | Self::TooManyTools
+            | Self::InvalidToolName => "invalid_request",
+            Self::OfficialDomainRoleForbidden
+            | Self::OfficialDomainDirectAllowlistForbidden
+            | Self::OfficialDomainToolNotReadOnly => "official_domain_forbidden",
+            Self::GlobalAllowlistForbidden => "global_allowlist_forbidden",
+        }
+    }
+}
+
+/// Validates a `(scope_key, principal_id)` pair used by rule list/delete lookups.
+///
+/// Mirrors `solen_control` semantics: scope must parse as [`ConversationKey`] (`"*"` is valid) and
+/// stay within 256 bytes; principal must be 1..=128 non-whitespace non-control characters.
+///
+/// # Errors
+/// Returns [`RuleValidationError::InvalidScopeKey`] or [`RuleValidationError::InvalidPrincipalId`].
+pub fn validate_rule_key(scope_key: &str, principal_id: &str) -> Result<(), RuleValidationError> {
+    if scope_key.len() > MAX_ACCESS_RULE_SCOPE_BYTES || ConversationKey::parse(scope_key).is_err() {
+        return Err(RuleValidationError::InvalidScopeKey);
+    }
+    if !(1..=MAX_ACCESS_RULE_PRINCIPAL_CHARS).contains(&principal_id.chars().count())
+        || principal_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(RuleValidationError::InvalidPrincipalId);
+    }
+    Ok(())
+}
+
+/// Validates static RBAC rule constraints (scope, principal, role, allowlist, tool count and names).
+///
+/// Dynamic tool registration is intentionally out of scope; callers managing `official:` scopes
+/// must also run [`validate_official_tools`] (or fail closed when tools cannot be verified).
+///
+/// # Errors
+/// Returns the first [`RuleValidationError`] violation in deterministic order.
+pub fn validate_access_rule_fields(
+    scope_key: &str,
+    principal_id: &str,
+    role: PrincipalRole,
+    direct_allowlist: DirectAllowlist,
+    allowed_tools: &[String],
+) -> Result<(), RuleValidationError> {
+    let direct_allowlisted = direct_allowlist == DirectAllowlist::Allowlisted;
+    validate_rule_key(scope_key, principal_id)?;
+    if allowed_tools.len() > MAX_ACCESS_RULE_TOOLS {
+        return Err(RuleValidationError::TooManyTools);
+    }
+    if allowed_tools
+        .iter()
+        .any(|tool| ToolName::parse(tool).is_err())
+    {
+        return Err(RuleValidationError::InvalidToolName);
+    }
+    let official = ConversationKey::parse(scope_key).is_ok_and(|key| key.is_official());
+    if official {
+        if role.is_elevated() {
+            return Err(RuleValidationError::OfficialDomainRoleForbidden);
+        }
+        if direct_allowlisted {
+            return Err(RuleValidationError::OfficialDomainDirectAllowlistForbidden);
+        }
+    } else if scope_key == "*" && direct_allowlisted {
+        return Err(RuleValidationError::GlobalAllowlistForbidden);
+    }
+    Ok(())
+}
+
+/// Validates an [`AccessRule`] against static RBAC constraints.
+///
+/// # Errors
+/// Returns [`RuleValidationError`] when any invariant fails.
+pub fn validate_access_rule(rule: &AccessRule) -> Result<(), RuleValidationError> {
+    let direct_allowlist = if rule.direct_allowlisted {
+        DirectAllowlist::Allowlisted
+    } else {
+        DirectAllowlist::NotAllowlisted
+    };
+    validate_access_rule_fields(
+        &rule.scope_key,
+        &rule.principal_id,
+        rule.role,
+        direct_allowlist,
+        &rule.allowed_tools,
+    )
+}
+
+/// Validates that every tool on an `official:` access rule resolves to a registered read-only tool.
+///
+/// Callers that cannot verify dynamic registration (for example offline tooling without a tool
+/// registry) must fail closed instead of skipping this check.
+///
+/// # Errors
+/// Returns [`RuleValidationError::OfficialDomainToolNotReadOnly`] when any tool is unknown or not
+/// classified [`ToolMutability::ReadOnly`].
+pub fn validate_official_tools(
+    allowed_tools: &[String],
+    lookup_mutability: impl Fn(&str) -> Option<ToolMutability>,
+) -> Result<(), RuleValidationError> {
+    if allowed_tools
+        .iter()
+        .any(|name| lookup_mutability(name) != Some(ToolMutability::ReadOnly))
+    {
+        return Err(RuleValidationError::OfficialDomainToolNotReadOnly);
+    }
+    Ok(())
+}
+
+/// Enforcement layer for two-layer RBAC auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RbacAuditStage {
+    /// Engine precheck before dispatching a tool call.
+    Precheck,
+    /// Plugin or registry execution-time verification.
+    Execution,
+}
+
+impl RbacAuditStage {
+    /// Returns the stable `snake_case` stage label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Precheck => "precheck",
+            Self::Execution => "execution",
+        }
+    }
+}
+
+/// Structured, redacted RBAC audit record shared by engine precheck and plugin execution layers.
+///
+/// Never contains message bodies, tool arguments, raw platform identifiers, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RbacAuditRecord {
+    /// Enforcement layer that emitted this record.
+    pub stage: RbacAuditStage,
+    /// Stable machine-readable denial or enforcement reason.
+    pub reason: &'static str,
+    /// Verified canonical tool name, or [`UNKNOWN_AUDIT_TOOL`] when unknown or unverified.
+    pub verified_tool: String,
+    /// Verified mutability classification; `None` when unverified (never guessed).
+    pub mutability: Option<ToolMutability>,
+    /// Caller role resolved before policy evaluation.
+    pub caller_role: PrincipalRole,
+    /// Display-redacted conversation scope shape (never the raw key).
+    pub redacted_scope: String,
+}
+
+impl RbacAuditRecord {
+    /// Creates a redacted audit record with an unverified tool placeholder and no mutability claim.
+    #[must_use]
+    pub fn new(
+        stage: RbacAuditStage,
+        reason: &'static str,
+        caller_role: PrincipalRole,
+        conversation_key: &ConversationKey,
+    ) -> Self {
+        Self {
+            stage,
+            reason,
+            verified_tool: UNKNOWN_AUDIT_TOOL.to_owned(),
+            mutability: None,
+            caller_role,
+            redacted_scope: redact_text_shape(conversation_key.as_str()),
+        }
+    }
+
+    /// Records a verified canonical tool name and its verified mutability classification.
+    ///
+    /// Invalid or non-canonical tool names are replaced with [`UNKNOWN_AUDIT_TOOL`] and leave
+    /// `mutability` unset so audit logs never echo untrusted text or guess write capability.
+    #[must_use]
+    pub fn with_verified_tool(mut self, tool_name: &str, mutability: ToolMutability) -> Self {
+        match ToolName::parse(tool_name) {
+            Ok(valid) => {
+                valid.as_str().clone_into(&mut self.verified_tool);
+                self.mutability = Some(mutability);
+            }
+            Err(_err) => {
+                UNKNOWN_AUDIT_TOOL.clone_into(&mut self.verified_tool);
+                self.mutability = None;
+            }
+        }
+        self
+    }
+
+    /// Serializes the record to a JSON object for structured redacted logging.
+    #[must_use]
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
 }
 
@@ -297,5 +553,195 @@ mod tests {
             }),
             ToolAccessDecision::Allow
         );
+    }
+}
+
+#[cfg(test)]
+mod rule_validation_and_audit_tests {
+    use super::{
+        DirectAllowlist, MAX_ACCESS_RULE_TOOLS, PrincipalRole, RbacAuditRecord, RbacAuditStage,
+        RuleValidationError, ToolDenyReason, ToolMutability, UNKNOWN_AUDIT_TOOL,
+        validate_access_rule, validate_access_rule_fields, validate_official_tools,
+        validate_rule_key,
+    };
+    use crate::channel::ConversationKey;
+    use crate::ports::AccessRule;
+
+    const ALLOWED: DirectAllowlist = DirectAllowlist::Allowlisted;
+    const NOT_ALLOWED: DirectAllowlist = DirectAllowlist::NotAllowlisted;
+
+    #[test]
+    fn rule_key_validation_matches_control_limits() {
+        assert!(validate_rule_key("group:10001", "*").is_ok());
+        assert!(validate_rule_key("*", "10001").is_ok());
+        assert_eq!(
+            validate_rule_key("", "10001"),
+            Err(RuleValidationError::InvalidScopeKey)
+        );
+        assert_eq!(
+            validate_rule_key("x".repeat(257).as_str(), "10001"),
+            Err(RuleValidationError::InvalidScopeKey)
+        );
+        assert_eq!(
+            validate_rule_key("group:10001", "bad principal"),
+            Err(RuleValidationError::InvalidPrincipalId)
+        );
+        assert_eq!(
+            validate_rule_key("group:10001", "bad\nprincipal"),
+            Err(RuleValidationError::InvalidPrincipalId)
+        );
+        assert_eq!(
+            validate_rule_key("group:10001", &"p".repeat(129)),
+            Err(RuleValidationError::InvalidPrincipalId)
+        );
+        assert_eq!(
+            RuleValidationError::InvalidScopeKey.code(),
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn access_rule_static_constraints_match_control_semantics() {
+        assert!(
+            validate_access_rule_fields(
+                "group:10001",
+                "10001",
+                PrincipalRole::Member,
+                NOT_ALLOWED,
+                &[]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_access_rule_fields(
+                "OFFICIAL:group:10001",
+                "10001",
+                PrincipalRole::Member,
+                NOT_ALLOWED,
+                &["memory_write".to_owned()]
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_access_rule_fields(
+                "official:group:10001",
+                "10001",
+                PrincipalRole::Owner,
+                NOT_ALLOWED,
+                &[]
+            ),
+            Err(RuleValidationError::OfficialDomainRoleForbidden)
+        );
+        assert_eq!(
+            validate_access_rule_fields(
+                "official:group:10001",
+                "10001",
+                PrincipalRole::Member,
+                ALLOWED,
+                &[]
+            ),
+            Err(RuleValidationError::OfficialDomainDirectAllowlistForbidden)
+        );
+        assert_eq!(
+            validate_access_rule_fields("*", "*", PrincipalRole::Member, ALLOWED, &[]),
+            Err(RuleValidationError::GlobalAllowlistForbidden)
+        );
+        assert_eq!(
+            validate_access_rule_fields(
+                "group:10001",
+                "10001",
+                PrincipalRole::Member,
+                NOT_ALLOWED,
+                &["bad tool".to_owned()]
+            ),
+            Err(RuleValidationError::InvalidToolName)
+        );
+        let too_many = vec!["tool".to_owned(); MAX_ACCESS_RULE_TOOLS + 1];
+        assert_eq!(
+            validate_access_rule_fields(
+                "group:10001",
+                "10001",
+                PrincipalRole::Member,
+                NOT_ALLOWED,
+                &too_many
+            ),
+            Err(RuleValidationError::TooManyTools)
+        );
+        assert_eq!(
+            RuleValidationError::OfficialDomainRoleForbidden.code(),
+            "official_domain_forbidden"
+        );
+        assert_eq!(
+            RuleValidationError::GlobalAllowlistForbidden.code(),
+            "global_allowlist_forbidden"
+        );
+    }
+
+    #[test]
+    fn official_tool_registration_check_is_fail_closed() {
+        let rule = AccessRule {
+            scope_key: "official:group:10001".to_owned(),
+            principal_id: "10001".to_owned(),
+            role: PrincipalRole::Member,
+            direct_allowlisted: false,
+            allowed_tools: vec!["fetch_doc".to_owned()],
+            updated_unix: 100,
+        };
+        assert!(validate_access_rule(&rule).is_ok());
+        assert!(
+            validate_official_tools(&rule.allowed_tools, |name| {
+                (name == "fetch_doc").then_some(ToolMutability::ReadOnly)
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            validate_official_tools(&rule.allowed_tools, |_name| None),
+            Err(RuleValidationError::OfficialDomainToolNotReadOnly)
+        );
+        assert_eq!(
+            validate_official_tools(&rule.allowed_tools, |_name| Some(ToolMutability::Mutating)),
+            Err(RuleValidationError::OfficialDomainToolNotReadOnly)
+        );
+    }
+
+    #[test]
+    fn audit_record_is_structured_and_redacts_scope_and_untrusted_tools() {
+        let key = ConversationKey::parse("group:10001").expect("synthetic scope");
+        let unknown = RbacAuditRecord::new(
+            RbacAuditStage::Precheck,
+            ToolDenyReason::ToolNotGranted.as_str(),
+            PrincipalRole::Member,
+            &key,
+        );
+        assert_eq!(unknown.verified_tool, UNKNOWN_AUDIT_TOOL);
+        assert_eq!(unknown.mutability, None);
+        let value = unknown.to_json_value();
+        assert_eq!(value.get("stage"), Some(&serde_json::json!("precheck")));
+        assert_eq!(
+            value.get("reason"),
+            Some(&serde_json::json!("tool_not_granted"))
+        );
+        assert_eq!(
+            value.get("redacted_scope"),
+            Some(&serde_json::json!("<redacted chars=11 bytes=11>"))
+        );
+        assert!(!value.to_string().contains("group:10001"));
+
+        let verified = unknown
+            .clone()
+            .with_verified_tool("mcp.docs_search", ToolMutability::ReadOnly);
+        assert_eq!(verified.verified_tool, "mcp.docs_search");
+        assert_eq!(verified.mutability, Some(ToolMutability::ReadOnly));
+        assert_eq!(
+            verified.to_json_value().get("stage"),
+            Some(&serde_json::json!("precheck"))
+        );
+
+        let invalid = unknown
+            .clone()
+            .with_verified_tool("bad tool\nleak", ToolMutability::Mutating);
+        assert_eq!(invalid.verified_tool, UNKNOWN_AUDIT_TOOL);
+        assert_eq!(invalid.mutability, None);
+        assert_eq!(RbacAuditStage::Execution.as_str(), "execution");
     }
 }

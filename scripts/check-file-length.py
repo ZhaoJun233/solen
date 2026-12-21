@@ -20,8 +20,6 @@ LEGACY_WHITELIST: dict[str, int] = {
     "crates/solen_channels/src/qq_official/protocol.rs": 1062,
     "crates/solen_channels/src/qq_official/tests.rs": 2151,
     "crates/solen_channels/src/token_cache.rs": 1202,
-    "crates/solen_core/src/config.rs": 2156,
-    "crates/solen_core/src/ports.rs": 1671,
     "crates/solen_engine/src/lib.rs": 3086,
     "crates/solen_engine/src/supervisor.rs": 2648,
     "crates/solen_engine/src/tests/webhook.rs": 4011,

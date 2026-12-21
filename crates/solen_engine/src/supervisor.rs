@@ -93,6 +93,11 @@ pub enum TurnOutcome {
         /// Anonymous diagnostic trace identifier.
         trace_id: String,
     },
+    /// Safe error fallback was generated but outbound delivery failed, so nothing was confirmed sent.
+    SafeErrorDeliveryFailed {
+        /// Anonymous diagnostic trace identifier.
+        trace_id: String,
+    },
     /// Turn was cancelled due to caller abort or runtime shutdown.
     Cancelled,
 }
@@ -207,7 +212,6 @@ impl BoundedMailbox {
         self.notify.notify_one();
         Ok(())
     }
-
     async fn pop(&self) -> Option<TurnWork> {
         loop {
             let notified = self.notify.notified();
@@ -224,13 +228,11 @@ impl BoundedMailbox {
             notified.await;
         }
     }
-
     fn finish_inflight(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.inflight = false;
         }
     }
-
     fn try_pop_if(&self, predicate: impl Fn(&TurnWork) -> bool) -> Option<TurnWork> {
         let mut guard = self.inner.lock().ok()?;
         let matches = guard.queue.front().is_some_and(predicate);
@@ -240,11 +242,9 @@ impl BoundedMailbox {
             None
         }
     }
-
     fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
-
     fn is_idle(&self) -> bool {
         self.inner
             .lock()

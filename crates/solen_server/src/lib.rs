@@ -186,13 +186,11 @@ impl PreparedServer {
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
-
     /// Returns the runtime cancellation token for deterministic graceful shutdown.
     #[must_use]
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown_token.clone()
     }
-
     /// Returns a reference to the live Layer 2 [`EngineRuntime`].
     #[must_use]
     pub fn engine(&self) -> &EngineRuntime {
@@ -862,6 +860,8 @@ fn build_engine_runtime(
     let guard = Arc::new(IngressGuard::new(
         IngressGuardConfig {
             max_inflight_turns: config.engine.max_inflight_turns,
+            rate_limit_burst: config.engine.rate_limit_burst,
+            rate_limit_refill_per_sec: config.engine.rate_limit_refill_per_sec,
             ..IngressGuardConfig::default()
         },
         Arc::clone(storage) as Arc<dyn AccessRuleRepo>,

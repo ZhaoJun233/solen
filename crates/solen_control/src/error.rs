@@ -51,6 +51,9 @@ impl From<Port> for ApiError {
                     "temporarily_unavailable",
                     Kind::Transient,
                 ),
+                SolenError::Timeout { .. } => {
+                    Self::new(Status::GATEWAY_TIMEOUT, "timeout", Kind::Timeout)
+                }
                 SolenError::Cancelled { .. } => Self::new(
                     Status::SERVICE_UNAVAILABLE,
                     "service_shutting_down",
@@ -203,6 +206,7 @@ mod tests {
                 "internal_error",
                 "internal",
             ),
+            (SolenError::Timeout { component }, 504, "timeout", "timeout"),
             (
                 SolenError::Cancelled { component },
                 503,

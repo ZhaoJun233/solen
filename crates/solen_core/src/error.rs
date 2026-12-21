@@ -1,9 +1,9 @@
-//! Five-class typed error taxonomy for deterministic retry, circuit-breaking, and safe user output.
+//! Six-class typed error taxonomy for deterministic retry, circuit-breaking, and safe user output.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Canonical five-way error classification used across all Solen layers.
+/// Canonical six-way error classification used across all Solen layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -13,7 +13,12 @@ pub enum ErrorKind {
     Permanent,
     /// Fail-Closed security or authorization refusal (unauthorized scope, SSRF, tool denial).
     PolicyDenied,
-    /// Explicit cancellation (shutdown signal, turn timeout, user abort).
+    /// Explicit deadline expiry (connect, first-byte, read-idle, or turn budget timeout).
+    ///
+    /// Distinct from [`ErrorKind::Cancelled`] so timeouts can be logged, retried before any
+    /// visible delta, and mapped to their own HTTP status and safe user message.
+    Timeout,
+    /// Explicit cancellation (shutdown signal, user abort, or caller disconnect).
     Cancelled,
     /// Unexpected internal invariant violation or storage fault.
     Internal,
@@ -27,15 +32,17 @@ impl ErrorKind {
             Self::Transient => "transient",
             Self::Permanent => "permanent",
             Self::PolicyDenied => "policy_denied",
+            Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::Internal => "internal",
         }
     }
 
-    /// Returns `true` only for [`ErrorKind::Transient`], ensuring Fail-Fast on permanent or policy errors.
+    /// Returns `true` for retryable failures ([`ErrorKind::Transient`] and [`ErrorKind::Timeout`]),
+    /// ensuring Fail-Fast on permanent, policy, cancelled, or internal errors.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
-        matches!(self, Self::Transient)
+        matches!(self, Self::Transient | Self::Timeout)
     }
 
     /// Returns a safe, generic user-facing message without leaking internals, secrets, or paths.
@@ -45,7 +52,8 @@ impl ErrorKind {
             Self::Transient => "The assistant is temporarily busy. Please try again shortly.",
             Self::Permanent => "This request cannot be completed with the current configuration.",
             Self::PolicyDenied => "Action denied by access policy.",
-            Self::Cancelled => "The request was cancelled or timed out.",
+            Self::Timeout => "The assistant took too long to respond. Please try again shortly.",
+            Self::Cancelled => "The request was cancelled.",
             Self::Internal => "An internal error occurred while processing the request.",
         }
     }
@@ -78,7 +86,13 @@ pub enum SolenError {
         /// Machine-readable refusal reason.
         reason: &'static str,
     },
-    /// Operation cancelled by shutdown or deadline.
+    /// Operation deadline expired (distinct from caller or shutdown cancellation).
+    #[error("operation timed out in {component}")]
+    Timeout {
+        /// Subsystem name.
+        component: &'static str,
+    },
+    /// Operation cancelled by caller abort or runtime shutdown.
     #[error("operation cancelled in {component}")]
     Cancelled {
         /// Subsystem name.
@@ -102,6 +116,7 @@ impl SolenError {
             Self::Transient { .. } => ErrorKind::Transient,
             Self::Permanent { .. } => ErrorKind::Permanent,
             Self::PolicyDenied { .. } => ErrorKind::PolicyDenied,
+            Self::Timeout { .. } => ErrorKind::Timeout,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::Internal { .. } => ErrorKind::Internal,
         }
@@ -125,7 +140,7 @@ mod tests {
     use super::{ErrorKind, SolenError};
 
     #[test]
-    fn classifies_all_five_error_kinds_and_retryability() {
+    fn classifies_all_six_error_kinds_and_retryability() {
         let transient = SolenError::Transient {
             component: "providers",
             detail: "upstream_503".to_owned(),
@@ -152,9 +167,24 @@ mod tests {
                 .contains("mutating_tool_forbidden")
         );
 
+        let timeout = SolenError::Timeout {
+            component: "providers",
+        };
+        assert_eq!(timeout.kind(), ErrorKind::Timeout);
+        assert_eq!(ErrorKind::Timeout.as_str(), "timeout");
+        assert!(timeout.is_retryable());
+        assert!(
+            timeout
+                .safe_user_message()
+                .to_ascii_lowercase()
+                .contains("too long")
+        );
+
         let cancelled = SolenError::Cancelled {
             component: "engine",
         };
+        assert_eq!(ErrorKind::Cancelled.as_str(), "cancelled");
+        assert!(!cancelled.safe_user_message().contains("timed out"));
         assert_eq!(cancelled.kind(), ErrorKind::Cancelled);
         assert!(!cancelled.is_retryable());
 

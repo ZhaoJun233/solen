@@ -51,7 +51,10 @@ async fn solend_serves_healthz_readyz_metrics_and_shuts_down_gracefully() {
         data_dir: Some(tmp.path().to_string_lossy().into_owned()),
         ..EnvOverrides::default()
     };
-    let config = SolenConfig::default()
+    let mut config = SolenConfig::default();
+    // This scenario explicitly exercises the opt-out public scrape endpoint.
+    config.server.metrics_require_auth = false;
+    let config = config
         .finalize(&env, PortPolicy::AllowEphemeral)
         .expect("ephemeral ipv4 config");
     let server =
