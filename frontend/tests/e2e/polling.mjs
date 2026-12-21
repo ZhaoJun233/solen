@@ -207,7 +207,243 @@ async function timeoutBackoffAgeScenario(browser) {
   }
 }
 
+async function installCancelCounter(page) {
+  await page.addInitScript(() => {
+    const original = window.fetch.bind(window);
+    window.__nonJsonCancels = {};
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+      if (!contentType.startsWith('application/json') || contentType.startsWith('application/json-seq')) {
+        const body = response.body;
+        if (body && typeof body.cancel === 'function') {
+          const cancel = body.cancel.bind(body);
+          body.cancel = (...args) => {
+            window.__nonJsonCancels[contentType] = (window.__nonJsonCancels[contentType] ?? 0) + 1;
+            return cancel(...args);
+          };
+        }
+      }
+      return response;
+    };
+  });
+}
+
+async function protectedNonJsonScenario(browser, mode) {
+  const contentType = mode === '502' ? 'text/html' : 'application/json-seq';
+  const partial = mode === '502' ? '<html>synthetic' : '{"openapi":"3.1.0"';
+  let statusRequests = 0;
+  let heldClosed = false;
+  let overlap = false;
+  let heldStart = null;
+  let heldClosedAt = null;
+  const { server, base } = await startServer((req, res, url) => {
+    if (url === '/api/v1/status') {
+      statusRequests += 1;
+      if (statusRequests === 2) {
+        heldStart = performance.now();
+        heldClosed = false;
+        res.once('close', () => {
+          heldClosed = true;
+          heldClosedAt = performance.now();
+        });
+        res.writeHead(mode === '502' ? 502 : 200, { 'Content-Type': contentType });
+        res.write(partial);
+        return;
+      }
+      if (statusRequests >= 3 && !heldClosed) overlap = true;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(statusBody(statusRequests));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    if (url === '/readyz') {
+      res.end(JSON.stringify({ ...common, status: 'ready', components: { storage: true } }));
+      return;
+    }
+    res.end(JSON.stringify({ ...common, status: 'ok' }));
+  });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  try {
+    await installCancelCounter(page);
+    await login(page, base);
+    await page.getByTestId('overview-error-banner').waitFor({ timeout: 16000 });
+    await waitUntil(() => heldClosed, 2000, `${contentType} status close`);
+    assert.equal(statusRequests, 2);
+    const cancels = await page.evaluate(() => window.__nonJsonCancels);
+    assert.equal(cancels[contentType], 1, `${contentType} cancel count`);
+    assert.equal(overlap, false);
+    await page.waitForFunction(() => {
+      const target = document.querySelector('[data-testid=refresh-status-btn]');
+      return target !== null && !target.disabled;
+    });
+    const refreshed = page.waitForResponse(
+      (response) => response.url().endsWith('/api/v1/status') && response.status() === 200,
+    );
+    await page.getByTestId('refresh-status-btn').click();
+    await refreshed;
+    await page.waitForFunction(() => document.querySelector('[data-testid=overview-error-banner]') === null);
+    assert.equal(statusRequests, 3);
+    assert.equal(overlap, false);
+    const after = await page.evaluate(() => window.__nonJsonCancels);
+    assert.deepEqual(after, cancels);
+    console.log(
+      `Non-JSON transport ${mode}: close ${Math.round(heldClosedAt - heldStart)}ms, cancel ${contentType}=1, ` +
+        `refresh status 3, overlap false`,
+    );
+  } finally {
+    await context.close().catch(() => {});
+    await closeServer(server);
+  }
+}
+
+async function publicProbeNonJsonScenario(browser) {
+  let statusRequests = 0;
+  let readyRequests = 0;
+  let statusHeldClosed = false;
+  let readyHeldClosed = false;
+  const { server, base } = await startServer((req, res, url) => {
+    if (url === '/api/v1/status') {
+      statusRequests += 1;
+      res.setHeader('Content-Type', 'application/json');
+      if (statusRequests === 2) {
+        res.once('close', () => {
+          statusHeldClosed = true;
+        });
+        res.write(statusBody(2).slice(0, -1));
+        return;
+      }
+      res.end(statusBody(statusRequests));
+      return;
+    }
+    if (url === '/readyz') {
+      readyRequests += 1;
+      if (readyRequests === 1) {
+        res.writeHead(502, { 'Content-Type': 'text/html' });
+        res.once('close', () => {
+          readyHeldClosed = true;
+        });
+        res.write('<html>synthetic');
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ...common, status: 'ready', components: { storage: true } }));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ...common, status: 'ok' }));
+  });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  try {
+    await installCancelCounter(page);
+    await login(page, base);
+    await page.getByTestId('overview-error-banner').waitFor({ timeout: 16000 });
+    await waitUntil(() => readyHeldClosed && statusHeldClosed, 2000, 'public probe and sibling close');
+    assert.equal(statusRequests, 2);
+    const cancels = await page.evaluate(() => window.__nonJsonCancels);
+    assert.equal(cancels['text/html'], 1);
+    assert.equal(await page.getByTestId('overview-view').isVisible(), true);
+    assert.equal(await page.getByTestId('token-input').isVisible(), false);
+    await page.waitForFunction(() => {
+      const target = document.querySelector('[data-testid=refresh-status-btn]');
+      return target !== null && !target.disabled;
+    });
+    const refreshed = page.waitForResponse(
+      (response) => response.url().endsWith('/api/v1/status') && response.status() === 200,
+    );
+    await page.getByTestId('refresh-status-btn').click();
+    await refreshed;
+    await page.waitForFunction(() => document.querySelector('[data-testid=overview-error-banner]') === null);
+    assert.equal(statusRequests, 3);
+    assert.equal(await page.getByTestId('token-input').isVisible(), false);
+    console.log('Non-JSON transport public probe: readyz 502 closed, sibling aborted, session retained, refresh recovered');
+  } finally {
+    await context.close().catch(() => {});
+    await closeServer(server);
+  }
+}
+
+async function nonJsonLockScenario(browser) {
+  let statusRequests = 0;
+  let heldClosed = false;
+  let heldRes = null;
+  const { server, base } = await startServer((req, res, url) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (url === '/api/v1/status') {
+      statusRequests += 1;
+      if (statusRequests === 2) {
+        heldRes = res;
+        res.once('close', () => {
+          heldClosed = true;
+        });
+        res.writeHead(502, { 'Content-Type': 'text/html' });
+        res.write('<html>synthetic');
+        return;
+      }
+      res.end(statusBody(statusRequests));
+      return;
+    }
+    if (url === '/readyz') {
+      res.end(JSON.stringify({ ...common, status: 'ready', components: { storage: true } }));
+      return;
+    }
+    res.end(JSON.stringify({ ...common, status: 'ok' }));
+  });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  try {
+    await installCancelCounter(page);
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Network.enable');
+    let key = null;
+    let bytes = 0;
+    cdp.on('Network.responseReceived', (event) => {
+      if (event.response.status === 502 && event.response.url.endsWith('/api/v1/status')) {
+        key = event.requestId;
+      }
+    });
+    cdp.on('Network.dataReceived', (event) => {
+      if (event.requestId === key) bytes += event.dataLength;
+    });
+    await login(page, base);
+    await page.getByTestId('overview-error-banner').waitFor({ timeout: 16000 });
+    await waitUntil(() => heldClosed, 2000, 'non-JSON 502 close before lock');
+    assert.equal((await page.evaluate(() => window.__nonJsonCancels))['text/html'], 1);
+    await page.waitForTimeout(100);
+    const bytesAtLock = bytes;
+    await page.getByTestId('lock-session-btn').click();
+    await page.getByTestId('token-input').waitFor();
+    if (!heldClosed && heldRes) {
+      try {
+        heldRes.write('x'.repeat(2048));
+      } catch {
+        // Response already closed.
+      }
+    }
+    await page.waitForTimeout(300);
+    assert.equal(heldClosed, true);
+    assert.equal(statusRequests, 2);
+    assert.equal(bytes, bytesAtLock, 'no bytes delivered after lock');
+    assert.equal((await page.evaluate(() => window.__nonJsonCancels))['text/html'], 1);
+    console.log(
+      `Non-JSON transport lock: closed before lock, cancel text/html=1, bytes stable ${bytes}, status requests 2`,
+    );
+  } finally {
+    await context.close().catch(() => {});
+    await closeServer(server);
+  }
+}
+
 export async function statusPollingRegression(browser) {
   await singleFlightScenario(browser);
   await timeoutBackoffAgeScenario(browser);
+  await protectedNonJsonScenario(browser, '502');
+  await protectedNonJsonScenario(browser, '200');
+  await publicProbeNonJsonScenario(browser);
+  await nonJsonLockScenario(browser);
 }

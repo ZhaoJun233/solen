@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { lockSession, setSessionToken } from '../../src/api/auth-session';
+import { hasActiveToken, lockSession, setSessionToken } from '../../src/api/auth-session';
 import {
   encodePathSegment,
   fetchHealthz,
@@ -176,5 +176,114 @@ describe('same-origin URL normalization, dot-segment rejection, and fetch isolat
     }
     fetchSpy.mockResolvedValueOnce(encoded(statusBody, 'application/json; charset=utf-8'));
     await expect(fetchStatus()).resolves.toMatchObject({ service: 'solend' });
+  });
+
+  it('cancels a streaming non-JSON protected response once without reclassifying it (B-06)', async () => {
+    setSessionToken('synthetic-token-10001');
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const json = vi.fn(() => new Promise<never>(() => {}));
+    const response = {
+      status: 502,
+      ok: false,
+      url: '',
+      headers: new Headers({ 'content-type': 'text/html' }),
+      body: { locked: false, cancel },
+      json,
+    } as unknown as Response;
+    let signal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_input, init) => {
+      signal = init?.signal ?? undefined;
+      return response;
+    });
+    await expect(fetchStatus()).rejects.toMatchObject({
+      status: 502,
+      code: 'unexpected_non_json_error',
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(json).not.toHaveBeenCalled();
+    expect(signal?.aborted).toBe(true);
+    expect(hasActiveToken()).toBe(true);
+  });
+
+  it.each([
+    ['healthz 502 html', () => fetchHealthz(), 502, 'text/html', 'unexpected_non_json_error'],
+    ['readyz 503 plain', () => fetchReadyz(), 503, 'text/plain', 'unexpected_non_json_error'],
+    ['readyz 200 json-seq', () => fetchReadyz(), 200, 'application/json-seq', 'unexpected_non_json_error'],
+    ['status 200 json-seq', () => fetchStatus(), 200, 'application/json-seq', 'unexpected_content_type'],
+  ] as const)(
+    'cancels a streaming non-JSON response once on %s',
+    async (_label, request, status, contentType, expectedCode) => {
+      setSessionToken('synthetic-token-10001');
+      const cancel = vi.fn().mockResolvedValue(undefined);
+      const json = vi.fn(() => new Promise<never>(() => {}));
+      const response = {
+        status,
+        ok: status >= 200 && status < 300,
+        url: '',
+        headers: new Headers({ 'content-type': contentType }),
+        body: { locked: false, cancel },
+        json,
+      } as unknown as Response;
+      let signal: AbortSignal | undefined;
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_input, init) => {
+        signal = init?.signal ?? undefined;
+        return response;
+      });
+      await expect(request()).rejects.toMatchObject({ code: expectedCode });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(json).not.toHaveBeenCalled();
+      expect(signal?.aborted).toBe(true);
+    },
+  );
+
+  it('keeps protected 401 priority and cancels a non-JSON streaming 401 exactly once', async () => {
+    setSessionToken('synthetic-token-10001');
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const json = vi.fn(() => new Promise<never>(() => {}));
+    const response = {
+      status: 401,
+      ok: false,
+      url: '',
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      body: { locked: false, cancel },
+      json,
+    } as unknown as Response;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response);
+    await expect(fetchStatus()).rejects.toMatchObject({ status: 401, code: 'unauthorized' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(json).not.toHaveBeenCalled();
+    expect(hasActiveToken()).toBe(false);
+  });
+
+  it('cancels the body once when JSON parsing fails', async () => {
+    setSessionToken('synthetic-token-10001');
+    const okCancel = vi.fn().mockResolvedValue(undefined);
+    const okResponse = {
+      status: 200,
+      ok: true,
+      url: '',
+      headers: new Headers({ 'content-type': 'application/json' }),
+      body: { locked: false, cancel: okCancel },
+      json: vi.fn(() => Promise.reject(new SyntaxError('bad json'))),
+    } as unknown as Response;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(okResponse);
+    await expect(fetchStatus()).rejects.toBeInstanceOf(SyntaxError);
+    expect(okCancel).toHaveBeenCalledOnce();
+
+    const badCancel = vi.fn().mockResolvedValue(undefined);
+    const badResponse = {
+      status: 502,
+      ok: false,
+      url: '',
+      headers: new Headers({ 'content-type': 'application/json' }),
+      body: { locked: false, cancel: badCancel },
+      json: vi.fn(() => Promise.reject(new SyntaxError('bad json'))),
+    } as unknown as Response;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(badResponse);
+    await expect(fetchStatus()).rejects.toMatchObject({
+      status: 502,
+      code: 'unexpected_non_json_error',
+    });
+    expect(badCancel).toHaveBeenCalledOnce();
   });
 });

@@ -34,6 +34,8 @@ const ALLOWED_PREFIXES = ['/healthz', '/readyz', '/api/v1/'] as const;
 const FORBIDDEN_PATHS = ['/api/v1/memory/facts'] as const;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const MAX_PATCH_BODY_BYTES = 65_536;
+const MAX_NON_JSON_DRAIN_BYTES = 262_144;
+const NON_JSON_DRAIN_GRACE_MS = 25;
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -308,6 +310,43 @@ function discardResponseBody(response: Response, controller: AbortController): v
   }
 }
 
+async function drainCompletedNonJsonBody(response: Response): Promise<void> {
+  // Completed small bodies are drained through a tee clone before cancellation so browser tooling can
+  // still inspect the response; streaming or oversized bodies are cancelled immediately instead.
+  if (!response.url || typeof response.clone !== 'function' || !response.body || response.body.locked) {
+    return;
+  }
+  const header = response.headers.get('content-length');
+  if (header === null || !/^\d+$/.test(header.trim())) {
+    return;
+  }
+  const length = Number(header);
+  if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_NON_JSON_DRAIN_BYTES) {
+    return;
+  }
+  let clone: Response | null = null;
+  try {
+    clone = response.clone();
+  } catch {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      clone.arrayBuffer(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, NON_JSON_DRAIN_GRACE_MS);
+      }),
+    ]);
+  } catch {
+    // The caller cancels and aborts the original response immediately after this returns.
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function fetchJsonWithTimeout(
   url: URL,
   init: RequestInit,
@@ -324,6 +363,15 @@ async function fetchJsonWithTimeout(
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
   let timedOut = false;
+  let response: Response | null = null;
+  let responseHandled = false;
+  const discardOnce = (): void => {
+    if (response === null || responseHandled) {
+      return;
+    }
+    responseHandled = true;
+    discardResponseBody(response, controller);
+  };
   const timer = setTimeout(() => {
     if (!controller.signal.aborted) {
       timedOut = true;
@@ -334,7 +382,7 @@ async function fetchJsonWithTimeout(
   try {
     if (externalSignal?.aborted) controller.abort();
     controller.signal.throwIfAborted();
-    const response = await fetch(url.toString(), {
+    response = await fetch(url.toString(), {
       ...init,
       credentials: 'omit',
       redirect: 'error',
@@ -342,7 +390,7 @@ async function fetchJsonWithTimeout(
     });
     // A known 401 is terminal for protected requests; waiting for a stalled error body would delay lockout.
     if (stopOnUnauthorized && response.status === 401) {
-      discardResponseBody(response, controller);
+      discardOnce();
       throw new SolenApiError({
         status: 401,
         code: 'unauthorized',
@@ -352,14 +400,21 @@ async function fetchJsonWithTimeout(
     }
     // Headers can arrive long before the body. Callers reject invalid media types without reading the body.
     if (!isJsonContentType(response)) {
+      await drainCompletedNonJsonBody(response);
+      discardOnce();
       return { response, data: undefined };
     }
     let data: unknown;
+    let parsed = false;
     try {
       data = await response.json();
+      parsed = true;
     } catch (err) {
       if (response.ok || !(err instanceof SyntaxError)) throw err;
       // Preserve HTTP error handling for malformed error envelopes.
+    }
+    if (parsed) {
+      responseHandled = true;
     }
     controller.signal.throwIfAborted();
     return { response, data };
@@ -389,6 +444,7 @@ async function fetchJsonWithTimeout(
       message: '无法连接同源控制面，请确认服务运行正常。',
     });
   } finally {
+    discardOnce();
     clearTimeout(timer);
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);

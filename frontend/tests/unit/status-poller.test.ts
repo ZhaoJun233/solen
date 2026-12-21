@@ -290,6 +290,46 @@ describe('single-flight status poller with visibility pause and lock teardown (S
     }
   });
 
+  it('cancels a streaming non-JSON status response once and backs off without overlap', async () => {
+    let statusCalls = 0;
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/v1/status') {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return Promise.resolve({
+            status: 502,
+            ok: false,
+            url: '',
+            headers: new Headers({ 'content-type': 'text/html' }),
+            body: { locked: false, cancel },
+            json: vi.fn(),
+          } as unknown as Response);
+        }
+        return Promise.resolve(makeJson(STATUS_DTO));
+      }
+      return Promise.resolve(makeJson(path === '/readyz' ? READY_DTO : HEALTH_DTO));
+    });
+    const poller = createStatusPoller({ baseIntervalMs: 1000 });
+    try {
+      poller.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(poller.error.value).toContain('非 JSON');
+      expect(poller.backoffMs.value).toBe(2000);
+      expect(statusCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(statusCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(statusCalls).toBe(2);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poller.error.value).toBeNull();
+    } finally {
+      poller.dispose();
+    }
+  });
+
   it('backs off exponentially on transient failure and clears cached status on lock', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
       const url = String(input);
