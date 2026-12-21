@@ -8,11 +8,10 @@ use serde_json::{Value, json};
 use solen_core::config::ProviderProtocol;
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
-use solen_core::ports::{
-    LlmMessage, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall, TokenUsage,
-};
+use solen_core::ports::{LlmMessage, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall};
 
 use crate::sse::SseFrame;
+use crate::wire_usage::{TerminalTracker, UsageTracker};
 
 /// Prepared HTTP target URL, request JSON body, and protocol-specific auth header metadata.
 #[derive(Debug, Clone)]
@@ -499,7 +498,8 @@ pub struct StreamAccumulator {
     model: String,
     text: String,
     tool_calls: BTreeMap<usize, PendingToolCall>,
-    usage: TokenUsage,
+    usage: UsageTracker,
+    terminal: TerminalTracker,
     finish_reason: Option<String>,
     done_emitted: bool,
     next_gemini_tool_idx: usize,
@@ -515,10 +515,8 @@ impl StreamAccumulator {
             model,
             text: String::new(),
             tool_calls: BTreeMap::new(),
-            usage: TokenUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-            },
+            usage: UsageTracker::new(),
+            terminal: TerminalTracker::new(),
             finish_reason: None,
             done_emitted: false,
             next_gemini_tool_idx: 0,
@@ -535,6 +533,7 @@ impl StreamAccumulator {
             return Ok(Vec::new());
         }
         if trimmed == "[DONE]" {
+            self.terminal.mark_done();
             return Ok(self.emit_done_once());
         }
         let payload: Value =
@@ -552,6 +551,18 @@ impl StreamAccumulator {
     /// Ensures a terminal [`LlmStreamEvent::Done`] event is emitted once when the stream closes.
     pub fn finish_events(&mut self) -> Vec<LlmStreamEvent> {
         self.emit_done_once()
+    }
+
+    /// Returns `true` only after the protocol-specific terminal marker was observed.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        self.terminal.is_terminated(self.kind)
+    }
+
+    /// Returns the usage total only when both input and output counts were explicitly reported.
+    #[must_use]
+    pub fn complete_usage_total(&self) -> Option<u64> {
+        self.usage.complete_total()
     }
 
     /// Consumes the accumulator and returns the assembled [`LlmResponse`].
@@ -578,7 +589,7 @@ impl StreamAccumulator {
             model: self.model,
             text: self.text,
             tool_calls: calls,
-            usage: self.usage,
+            usage: self.usage.snapshot(),
         }
     }
 
@@ -603,12 +614,12 @@ impl StreamAccumulator {
             && !usage.is_null()
         {
             if let Some(prompt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.input_tokens = prompt;
+                self.usage.set_input(prompt);
             }
             if let Some(completion) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.usage.output_tokens = completion;
+                self.usage.set_output(completion);
             }
-            events.push(LlmStreamEvent::Usage(self.usage));
+            events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
         }
 
         if let Some(choice) = payload
@@ -657,6 +668,7 @@ impl StreamAccumulator {
                 }
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.terminal.mark_finish_reason(reason);
                 self.finish_reason = Some(reason.to_owned());
             }
         }
@@ -684,8 +696,8 @@ impl StreamAccumulator {
                     .and_then(|u| u.get("input_tokens"))
                     .and_then(Value::as_u64)
                 {
-                    self.usage.input_tokens = input;
-                    events.push(LlmStreamEvent::Usage(self.usage));
+                    self.usage.set_input(input);
+                    events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
                 }
             }
             "content_block_start" => {
@@ -755,11 +767,12 @@ impl StreamAccumulator {
                     .and_then(|u| u.get("output_tokens"))
                     .and_then(Value::as_u64)
                 {
-                    self.usage.output_tokens = output;
-                    events.push(LlmStreamEvent::Usage(self.usage));
+                    self.usage.set_output(output);
+                    events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
                 }
             }
             "message_stop" => {
+                self.terminal.mark_message_stop();
                 events.extend(self.emit_done_once());
             }
             _ => {}
@@ -809,17 +822,18 @@ impl StreamAccumulator {
                 }
             }
             if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                self.terminal.mark_finish_reason(reason);
                 self.finish_reason = Some(reason.to_owned());
             }
         }
         if let Some(usage) = payload.get("usageMetadata") {
             if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                self.usage.input_tokens = prompt;
+                self.usage.set_input(prompt);
             }
             if let Some(candidates) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.usage.output_tokens = candidates;
+                self.usage.set_output(candidates);
             }
-            events.push(LlmStreamEvent::Usage(self.usage));
+            events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
         }
         Ok(events)
     }
@@ -1052,113 +1066,6 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("websearch")
         );
-    }
-
-    #[test]
-    fn parallel_tool_results_coalesce_into_single_user_turn_for_anthropic_and_gemini() {
-        let req = LlmRequest {
-            model_alias: "default".to_owned(),
-            messages: vec![
-                LlmMessage::new(
-                    "user",
-                    vec![ContentBlock::Text {
-                        text: "run two tools".to_owned(),
-                    }],
-                ),
-                LlmMessage::assistant_tool_calls(
-                    String::new(),
-                    vec![
-                        LlmToolCall {
-                            call_id: "c1".to_owned(),
-                            tool_name: "websearch".to_owned(),
-                            arguments: json!([1, 2]),
-                        },
-                        LlmToolCall {
-                            call_id: "c2".to_owned(),
-                            tool_name: "fetch_doc".to_owned(),
-                            arguments: json!(42),
-                        },
-                    ],
-                ),
-                LlmMessage::tool_result("c1".to_owned(), "websearch".to_owned(), "res1".to_owned()),
-                LlmMessage::tool_result("c2".to_owned(), "fetch_doc".to_owned(), "res2".to_owned()),
-            ],
-            tools: Vec::new(),
-            max_output_tokens: Some(256),
-            turn_budget: None,
-        };
-
-        // Anthropic: strictly ["user", "assistant", "user"] with 2 tool_result blocks + object inputs.
-        let anth = encode_request(
-            ProviderProtocol::Anthropic,
-            "https://example.com/v1",
-            "claude-test",
-            &req,
-        )
-        .expect("encode anthropic");
-        let a_msgs = anth
-            .body
-            .get("messages")
-            .and_then(serde_json::Value::as_array)
-            .expect("anthropic messages");
-        assert_eq!(a_msgs.len(), 3);
-        let a_roles: Vec<_> = a_msgs
-            .iter()
-            .filter_map(|m| m.get("role").and_then(serde_json::Value::as_str))
-            .collect();
-        assert_eq!(a_roles, vec!["user", "assistant", "user"]);
-        let a_asst_blocks = a_msgs
-            .get(1)
-            .and_then(|m| m.get("content"))
-            .and_then(serde_json::Value::as_array)
-            .expect("assistant blocks");
-        assert_eq!(a_asst_blocks.len(), 2);
-        assert!(
-            a_asst_blocks
-                .iter()
-                .all(|b| b.get("input").is_some_and(serde_json::Value::is_object))
-        );
-        let a_res_blocks = a_msgs
-            .get(2)
-            .and_then(|m| m.get("content"))
-            .and_then(serde_json::Value::as_array)
-            .expect("coalesced tool_result blocks");
-        assert_eq!(a_res_blocks.len(), 2);
-        // Gemini: strictly ["user", "model", "user"] with 2 functionResponse parts + object args.
-        let gem = encode_request(
-            ProviderProtocol::Gemini,
-            "https://example.com/v1beta",
-            "gemini-test",
-            &req,
-        )
-        .expect("encode gemini");
-        let g_contents = gem
-            .body
-            .get("contents")
-            .and_then(serde_json::Value::as_array)
-            .expect("gemini contents");
-        assert_eq!(g_contents.len(), 3);
-        let g_roles: Vec<_> = g_contents
-            .iter()
-            .filter_map(|m| m.get("role").and_then(serde_json::Value::as_str))
-            .collect();
-        assert_eq!(g_roles, vec!["user", "model", "user"]);
-        let g_model_parts = g_contents
-            .get(1)
-            .and_then(|m| m.get("parts"))
-            .and_then(serde_json::Value::as_array)
-            .expect("model parts");
-        assert!(g_model_parts.iter().all(|p| {
-            p.get("functionCall")
-                .and_then(|fc| fc.get("args"))
-                .is_some_and(serde_json::Value::is_object)
-        }));
-        let g_res_parts = g_contents
-            .get(2)
-            .and_then(|m| m.get("parts"))
-            .and_then(serde_json::Value::as_array)
-            .expect("coalesced functionResponse parts");
-        assert_eq!(g_res_parts.len(), 2);
     }
 
     #[test]

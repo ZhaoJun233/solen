@@ -16,6 +16,15 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// Kind of permit granted by [`CircuitBreaker::try_acquire_permit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbePermit {
+    /// Ordinary request permit in the `Closed` state.
+    Closed,
+    /// Exclusive recovery probe permit in the `HalfOpen` state.
+    HalfOpen,
+}
+
 /// Deterministic per-provider circuit breaker driven by caller-supplied timestamps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CircuitBreaker {
@@ -67,17 +76,22 @@ impl CircuitBreaker {
 
     /// Attempts to claim a permit for a request at `now_unix` (allows only one in-flight probe in `HalfOpen`).
     pub fn try_acquire(&mut self, now_unix: i64) -> bool {
+        self.try_acquire_permit(now_unix).is_some()
+    }
+
+    /// Attempts to claim a permit and reports whether it is an exclusive `HalfOpen` probe.
+    pub(crate) fn try_acquire_permit(&mut self, now_unix: i64) -> Option<ProbePermit> {
         match self.evaluate(now_unix) {
-            CircuitState::Closed => true,
+            CircuitState::Closed => Some(ProbePermit::Closed),
             CircuitState::HalfOpen => {
                 if self.half_open_probe_in_flight {
-                    false
+                    None
                 } else {
                     self.half_open_probe_in_flight = true;
-                    true
+                    Some(ProbePermit::HalfOpen)
                 }
             }
-            CircuitState::Open { .. } => false,
+            CircuitState::Open { .. } => None,
         }
     }
 

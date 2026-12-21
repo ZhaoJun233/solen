@@ -154,7 +154,7 @@ pub enum ConfigCommand {
     /// Parse and validate `config.toml` together with `SOLEN_*` overrides.
     Check {
         /// Optional path to a TOML configuration file.
-        #[arg(long)]
+        #[arg(long, env = "SOLEN_CONFIG")]
         config: Option<PathBuf>,
     },
 }
@@ -236,6 +236,24 @@ pub enum CliError {
     /// Offline doctor completed with failed checks.
     #[error("doctor found {0} failed check(s)")]
     DoctorFailed(usize),
+    /// Existing database has no original master key; refuse to generate a replacement.
+    #[error(
+        "refusing to initialize existing database '{database}': master key '{key_file}' is missing and SOLEN_MASTER_KEY is not set; restore the original master.key or provide SOLEN_MASTER_KEY"
+    )]
+    MissingMasterKey {
+        /// Existing database that requires its original key.
+        database: PathBuf,
+        /// Expected local key file path.
+        key_file: PathBuf,
+    },
+    /// `solen init` failed and cleanup of its staged config file also failed.
+    #[error("init failed: {primary}; additionally failed to remove staged config: {rollback}")]
+    InitRollback {
+        /// Original initialization error.
+        primary: Box<CliError>,
+        /// Rollback cleanup failure.
+        rollback: Box<CliError>,
+    },
     /// Input/output stream failure.
     #[error("CLI IO failure: {0}")]
     Io(#[from] io::Error),
@@ -511,7 +529,8 @@ async fn run_chat(
         ReplyPacingDefaults::default(),
         guard,
         ports,
-    );
+    )
+    .with_per_turn_max_tokens(loaded.budget.per_turn_max_tokens);
 
     let turn_res = if let Some(msg) = single_message {
         execute_single_chat_turn(&engine, &local_channel, session, &msg, model_alias, out).await

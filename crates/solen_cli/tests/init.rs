@@ -110,6 +110,35 @@ fn assert_no_temp_files(dir: &Path) {
     }
 }
 
+fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry"))
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("relative")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.push((format!("{rel}/"), Vec::new()));
+                walk(root, &path, out);
+            } else {
+                out.push((rel, std::fs::read(&path).expect("read file")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
 #[tokio::test]
 async fn init_writes_non_default_config_storage_provider_and_owner_rule() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -188,6 +217,7 @@ async fn init_writes_non_default_config_storage_provider_and_owner_rule() {
                 & 0o777
         };
         assert_eq!(mode(&cfg), 0o600);
+        assert_eq!(mode(cfg.parent().expect("config parent")), 0o700);
         assert_eq!(mode(&data), 0o700);
         assert_eq!(mode(&data.join("master.key")), 0o600);
         assert_eq!(mode(&data.join("solen.db")), 0o600);
@@ -572,4 +602,152 @@ async fn init_interactive_and_control_token_stdin_flows() {
         .checkpoint_and_close()
         .await
         .expect("close storage");
+}
+
+#[tokio::test]
+async fn init_refuses_missing_local_master_key_on_existing_database_without_mutation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = tmp.path().join("config.toml");
+    let data = tmp.path().join("data");
+    let first = run_with_stdin(
+        {
+            let mut cmd = solen(tmp.path());
+            cmd.args(init_args(&cfg, &data, "19456", "owner-10001"));
+            cmd.arg("--control-token-stdin");
+            cmd
+        },
+        b"synthetic-control-token-10001\n",
+    );
+    assert!(
+        first.status.success(),
+        "initial init failed: {}",
+        stderr_text(&first)
+    );
+    let key_before = std::fs::read(data.join("master.key")).expect("read master.key");
+    let held = tmp.path().join("held.key");
+    std::fs::rename(data.join("master.key"), &held).expect("move master.key aside");
+    let config_before = std::fs::read(&cfg).expect("read config");
+    let data_before = tree_snapshot(&data);
+
+    let mut forced = solen(tmp.path());
+    forced.args(init_args(&cfg, &data, "19111", "owner-10002"));
+    forced.args(["--control-token-ref", "control_token", "--force"]);
+    let refused = forced.output().expect("run forced init without local key");
+    assert!(
+        !refused.status.success(),
+        "init must fail closed when local master.key is missing"
+    );
+    let stderr = stderr_text(&refused);
+    assert!(
+        stderr.contains("master.key") && stderr.contains("SOLEN_MASTER_KEY"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !data.join("master.key").exists(),
+        "refused init created a new master.key"
+    );
+    assert_eq!(
+        std::fs::read(&cfg).expect("read config"),
+        config_before,
+        "refused init changed config"
+    );
+    assert_eq!(
+        tree_snapshot(&data),
+        data_before,
+        "refused init changed the data directory"
+    );
+    assert_no_temp_files(tmp.path());
+
+    let mut repeat = solen(tmp.path());
+    repeat.args(init_args(&cfg, &data, "19456", "owner-10001"));
+    repeat.args(["--control-token-ref", "control_token"]);
+    let repeated = repeat.output().expect("run repeat init without local key");
+    assert!(
+        !repeated.status.success(),
+        "repeat init must fail closed when local master.key is missing"
+    );
+    let repeat_stderr = stderr_text(&repeated);
+    assert!(
+        repeat_stderr.contains("master.key") || repeat_stderr.contains("SOLEN_MASTER_KEY"),
+        "unexpected stderr: {repeat_stderr}"
+    );
+    assert!(!data.join("master.key").exists());
+    assert_eq!(
+        std::fs::read(&cfg).expect("read config"),
+        config_before,
+        "repeat init changed config"
+    );
+    assert_eq!(
+        tree_snapshot(&data),
+        data_before,
+        "repeat init changed the data directory"
+    );
+
+    std::fs::rename(&held, data.join("master.key")).expect("restore master.key");
+    assert_eq!(
+        std::fs::read(data.join("master.key")).expect("read restored key"),
+        key_before
+    );
+    let storage = open_local_storage(&data).await;
+    let stored = storage
+        .resolve("control_token")
+        .await
+        .expect("resolve control token")
+        .expect("control token preserved");
+    assert_eq!(stored.expose(), "synthetic-control-token-10001");
+    storage.checkpoint_and_close().await.expect("close storage");
+}
+
+#[test]
+fn init_refuses_existing_database_when_external_master_key_withdrawn() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = tmp.path().join("config.toml");
+    let data = tmp.path().join("data");
+    let first = run_with_stdin(
+        {
+            let mut cmd = solen(tmp.path());
+            cmd.env("SOLEN_MASTER_KEY", EXTERNAL_KEY);
+            cmd.args(init_args(&cfg, &data, "19500", "owner-20001"));
+            cmd.arg("--control-token-stdin");
+            cmd
+        },
+        b"synthetic-control-token-20001\n",
+    );
+    assert!(
+        first.status.success(),
+        "external key init failed: {}",
+        stderr_text(&first)
+    );
+    assert!(!data.join("master.key").exists());
+    let config_before = std::fs::read(&cfg).expect("read config");
+    let data_before = tree_snapshot(&data);
+
+    let mut retry = solen(tmp.path());
+    retry.args(init_args(&cfg, &data, "19501", "owner-20002"));
+    retry.args(["--control-token-stdin", "--force"]);
+    let refused = run_with_stdin(retry, b"synthetic-control-token-20002\n");
+    assert!(
+        !refused.status.success(),
+        "init must fail closed after SOLEN_MASTER_KEY is withdrawn"
+    );
+    let stderr = stderr_text(&refused);
+    assert!(
+        stderr.contains("SOLEN_MASTER_KEY") && stderr.contains("master.key"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !data.join("master.key").exists(),
+        "refused init created a local master.key for an external-key database"
+    );
+    assert_eq!(
+        std::fs::read(&cfg).expect("read config"),
+        config_before,
+        "refused init changed config"
+    );
+    assert_eq!(
+        tree_snapshot(&data),
+        data_before,
+        "refused init changed the external-key database directory"
+    );
+    assert_no_temp_files(tmp.path());
 }

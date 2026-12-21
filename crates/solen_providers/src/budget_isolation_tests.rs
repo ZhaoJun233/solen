@@ -122,7 +122,7 @@ async fn budget_releases_reservation_when_request_never_dispatched() {
     let (base, server) = spawn_router(app).await;
     let clock = Arc::new(VirtualClock::new(140_000));
 
-    // Local assembly failure after reservation: base_url whitespace fails encode_request.
+    // Local encode failure is detected before reservation: no ledger row is ever created.
     let fake_local = Arc::new(FakeBudget::new());
     let router_local = build_router(
         &[endpoint_cfg("primary", "   ".to_owned(), 10, 3, 1_000)],
@@ -136,14 +136,8 @@ async fn budget_releases_reservation_when_request_never_dispatched() {
         .await
         .expect_err("local encode failure");
     assert_eq!(local_err.kind(), ErrorKind::Permanent);
-    let reserves = fake_local.reserves();
-    let releases = fake_local.releases();
-    assert_eq!(reserves.len(), 1);
-    assert_eq!(releases.len(), 1);
-    assert_eq!(
-        releases.first().expect("release").attempt_id,
-        reserves.first().expect("reserve").attempt_id
-    );
+    assert!(fake_local.reserves().is_empty());
+    assert!(fake_local.releases().is_empty());
     assert!(fake_local.settles().is_empty());
     assert_eq!(calls.load(Ordering::Acquire), 0);
 

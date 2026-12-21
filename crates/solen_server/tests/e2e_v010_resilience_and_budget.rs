@@ -3,15 +3,11 @@
 //! (contention, breaker/failover isolation, midnight write-back, restart reserved rows), and
 //! `solend` composition-root budget wiring.
 
+#[path = "e2e_v010_resilience_and_budget/r2_contract.rs"]
+mod r2_contract;
+#[path = "e2e_v010_resilience_and_budget/r2_e2e.rs"]
+mod r2_e2e;
 mod support;
-
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
 use aster_forge_crypto::MasterKey;
 use aster_forge_logging::test_support::CapturedLogs;
 use aster_forge_utils::time::{SystemClock, TimeSource};
@@ -44,6 +40,12 @@ use solen_engine::{
 use solen_providers::{CircuitState, ProviderRouter};
 use solen_server::{ServerError, prepare_server_with_storage_options};
 use solen_storage::{MasterKeySource, SolenStorage, StorageOpenOptions};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;

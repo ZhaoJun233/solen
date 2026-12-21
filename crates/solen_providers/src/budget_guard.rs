@@ -2,8 +2,8 @@
 //!
 //! Every upstream HTTP attempt reserves a provable input bound plus a forced output ceiling before
 //! dispatch. Reservations for requests that never leave the process are released; attempts that
-//! reached the wire settle with reported usage or stay unreserved-but-unresolved when usage is
-//! missing or the outcome is unknown.
+//! reached the wire settle with reported usage or stay unresolved when usage is missing or the
+//! outcome is unknown.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,17 +12,16 @@ use aster_forge_utils::time::TimeSource;
 use solen_core::config::BudgetConfig;
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
+use solen_core::ports::LlmRequest;
 use solen_core::ports::{
     BUDGET_REJECTED_CODE, BUDGET_UNBOUNDED_INPUT_CODE, BudgetAttemptId, BudgetReleaseOutcome,
     BudgetReleaseRequest, BudgetReserveOutcome, BudgetReserveRequest, BudgetSettleOutcome,
-    BudgetSettleRequest, TokenBudgetPort,
+    BudgetSettleRequest, TokenBudgetPort, TurnBudgetTracker,
 };
-use solen_core::ports::{LlmRequest, TokenUsage};
 
-/// Fixed structural allowance per request/message/tool so serialized framing is never undercounted.
+/// Fixed structural allowance per request so serialized JSON framing is never undercounted.
 const STRUCTURAL_TOKENS_FIXED: u64 = 64;
 const STRUCTURAL_TOKENS_PER_MESSAGE: u64 = 32;
-const STRUCTURAL_TOKENS_PER_TOOL: u64 = 32;
 
 /// Builds a Fail-Closed budget policy rejection with a stable machine code.
 pub(crate) fn budget_denied(reason: &'static str) -> SolenError {
@@ -32,29 +31,60 @@ pub(crate) fn budget_denied(reason: &'static str) -> SolenError {
     }
 }
 
-/// Per-turn reservation accumulator checked against `per_turn_max_tokens` when configured.
-#[derive(Debug, Default)]
+/// Returns a copy of `request` whose `max_output_tokens` is pinned to the forced ceiling.
+pub(crate) fn with_output_ceiling(request: &LlmRequest, output_ceiling: u32) -> LlmRequest {
+    LlmRequest {
+        max_output_tokens: Some(output_ceiling),
+        ..request.clone()
+    }
+}
+
+/// Per-turn budget state backed by either the caller's shared tracker or a call-local tracker.
+#[derive(Debug, Clone)]
 pub(crate) struct TurnBudgetState {
-    reserved_tokens: u64,
+    tracker: Arc<TurnBudgetTracker>,
+    config_limit: Option<u64>,
 }
 
 impl TurnBudgetState {
-    fn charge(
-        &mut self,
-        reserved_tokens: u64,
-        per_turn_max_tokens: Option<u64>,
-    ) -> Result<(), SolenError> {
-        if let Some(limit) = per_turn_max_tokens {
-            let next = self
-                .reserved_tokens
-                .checked_add(reserved_tokens)
-                .ok_or_else(|| budget_denied(BUDGET_REJECTED_CODE))?;
-            if next > limit {
-                return Err(budget_denied(BUDGET_REJECTED_CODE));
-            }
-            self.reserved_tokens = next;
+    /// Creates a call-local tracker bounded by `per_turn_max_tokens`.
+    pub(crate) fn local(limit: Option<u64>) -> Self {
+        Self {
+            tracker: Arc::new(TurnBudgetTracker::new(limit)),
+            config_limit: None,
+        }
+    }
+
+    /// Reuses a tracker shared across every LLM call in one turn, still honoring the configured cap.
+    pub(crate) fn from_shared(tracker: Arc<TurnBudgetTracker>, config_limit: Option<u64>) -> Self {
+        Self {
+            tracker,
+            config_limit,
+        }
+    }
+
+    /// Atomically reserves `reserved_tokens` against both the shared tracker and configured cap.
+    pub(crate) fn reserve(&self, reserved_tokens: u64) -> Result<(), SolenError> {
+        self.tracker
+            .try_reserve(reserved_tokens)
+            .map_err(|_remaining| budget_denied(BUDGET_REJECTED_CODE))?;
+        if let Some(limit) = self.config_limit
+            && self.tracker.spent_tokens() > limit
+        {
+            self.tracker.release_unspent(reserved_tokens);
+            return Err(budget_denied(BUDGET_REJECTED_CODE));
         }
         Ok(())
+    }
+
+    /// Refunds a reservation that never reached the upstream provider.
+    pub(crate) fn release_unspent(&self, reserved_tokens: u64) {
+        self.tracker.release_unspent(reserved_tokens);
+    }
+
+    /// Replaces a dispatched reservation with the authoritative upstream-reported usage.
+    pub(crate) fn reconcile(&self, reserved_tokens: u64, actual_tokens: u64) {
+        self.tracker.reconcile(reserved_tokens, actual_tokens);
     }
 }
 
@@ -62,7 +92,7 @@ impl TurnBudgetState {
 #[derive(Debug, Clone)]
 pub(crate) struct BudgetAdmission {
     attempt_id: BudgetAttemptId,
-    output_ceiling: u32,
+    reserved_tokens: u64,
 }
 
 impl BudgetAdmission {
@@ -71,12 +101,9 @@ impl BudgetAdmission {
         &self.attempt_id
     }
 
-    /// Returns a copy of `request` whose `max_output_tokens` is clamped to the forced ceiling.
-    pub(crate) fn capped_request(&self, request: &LlmRequest) -> LlmRequest {
-        LlmRequest {
-            max_output_tokens: Some(self.output_ceiling),
-            ..request.clone()
-        }
+    /// Reservation upper bound recorded in the ledger.
+    pub(crate) fn reserved_tokens(&self) -> u64 {
+        self.reserved_tokens
     }
 }
 
@@ -99,17 +126,40 @@ impl BudgetGuard {
         self.config.is_enabled()
     }
 
-    /// Validates provable bounds and reserves quota for one upstream attempt before dispatch.
+    /// Builds the per-turn tracker for one call, reusing `request.turn_budget` when present.
+    pub(crate) fn turn_state(&self, request: &LlmRequest) -> TurnBudgetState {
+        match &request.turn_budget {
+            Some(shared) => {
+                TurnBudgetState::from_shared(Arc::clone(shared), self.config.per_turn_max_tokens)
+            }
+            None => TurnBudgetState::local(self.config.per_turn_max_tokens),
+        }
+    }
+
+    /// Rejects unbounded multimodal inputs and missing forced output ceilings before encoding.
+    pub(crate) fn precheck_request(&self, request: &LlmRequest) -> Result<u32, SolenError> {
+        if request_contains_multimodal(request) {
+            return Err(budget_denied(BUDGET_UNBOUNDED_INPUT_CODE));
+        }
+        self.output_ceiling(request)
+    }
+
+    /// Bounds the encoded wire payload and reserves quota for one upstream attempt before dispatch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admission needs the encoded wire size, provider metadata, clock and turn state"
+    )]
     pub(crate) async fn admit(
         &self,
-        request: &LlmRequest,
+        output_ceiling: u32,
+        wire_payload_bytes: usize,
+        message_count: usize,
         provider_id: &str,
         model: &str,
         time_source: &dyn TimeSource,
-        turn: &mut TurnBudgetState,
+        turn: &TurnBudgetState,
     ) -> Result<BudgetAdmission, SolenError> {
-        let input_bound = estimate_input_upper_bound(request)?;
-        let output_ceiling = self.output_ceiling(request)?;
+        let input_bound = estimate_wire_input_upper_bound(wire_payload_bytes, message_count)?;
         let reserved_tokens = input_bound
             .checked_add(u64::from(output_ceiling))
             .ok_or_else(|| budget_denied(BUDGET_REJECTED_CODE))?;
@@ -117,7 +167,12 @@ impl BudgetGuard {
             .config
             .daily_token_budget
             .ok_or_else(|| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
-        turn.charge(reserved_tokens, self.config.per_turn_max_tokens)?;
+        turn.reserve(reserved_tokens)?;
+        let mut charge = TurnChargeGuard {
+            turn,
+            reserved_tokens,
+            armed: true,
+        };
 
         let (window_utc_day, now_unix, subsec_nanos) = utc_now_parts(time_source);
         let reserve_request = BudgetReserveRequest {
@@ -147,7 +202,13 @@ impl BudgetGuard {
                 budget_denied(BUDGET_REJECTED_CODE)
             })?;
         match &outcome {
-            BudgetReserveOutcome::Reserved { .. } => {}
+            BudgetReserveOutcome::Reserved { .. } => {
+                charge.armed = false;
+                Ok(BudgetAdmission {
+                    attempt_id: reserve_request.attempt_id,
+                    reserved_tokens,
+                })
+            }
             BudgetReserveOutcome::AlreadyRecorded { .. } => {
                 // A freshly generated attempt id must never collide with an existing ledger row;
                 // permitting it would send a request without reserving any quota.
@@ -156,7 +217,7 @@ impl BudgetGuard {
                     reason = BUDGET_REJECTED_CODE,
                     "token budget attempt id collided with an existing ledger row; failing closed"
                 );
-                return Err(budget_denied(BUDGET_REJECTED_CODE));
+                Err(budget_denied(BUDGET_REJECTED_CODE))
             }
             BudgetReserveOutcome::Exhausted { .. } => {
                 let reason = outcome.rejection_code().unwrap_or(BUDGET_REJECTED_CODE);
@@ -165,13 +226,9 @@ impl BudgetGuard {
                     reason,
                     "token budget rejected upstream attempt"
                 );
-                return Err(budget_denied(reason));
+                Err(budget_denied(reason))
             }
         }
-        Ok(BudgetAdmission {
-            attempt_id: reserve_request.attempt_id,
-            output_ceiling,
-        })
     }
 
     /// Settles a dispatched attempt with reported usage, or keeps it unresolved when usage is absent.
@@ -239,64 +296,163 @@ impl BudgetGuard {
     }
 }
 
-/// Converts reported usage into settlement tokens; zero usage is treated as missing usage.
-pub(crate) fn usage_tokens(usage: TokenUsage) -> Option<u64> {
-    let total = usage.input_tokens.saturating_add(usage.output_tokens);
-    (total > 0).then_some(total)
+/// Refunds the turn tracker reservation unless the ledger accepted and now owns it.
+struct TurnChargeGuard<'a> {
+    turn: &'a TurnBudgetState,
+    reserved_tokens: u64,
+    armed: bool,
 }
 
-fn byte_len(raw: &str) -> u64 {
-    u64::try_from(raw.len()).unwrap_or(u64::MAX)
+impl Drop for TurnChargeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.turn.release_unspent(self.reserved_tokens);
+        }
+    }
 }
 
-pub(crate) fn estimate_input_upper_bound(request: &LlmRequest) -> Result<u64, SolenError> {
-    let mut bound = STRUCTURAL_TOKENS_FIXED;
-    for message in &request.messages {
-        bound = bound.saturating_add(STRUCTURAL_TOKENS_PER_MESSAGE);
-        bound = bound.saturating_add(byte_len(&message.role));
-        if let Some(tool_call_id) = &message.tool_call_id {
-            bound = bound.saturating_add(byte_len(tool_call_id));
+/// RAII guard for one resolved budget attempt.
+///
+/// Explicit settlement or release disarms the guard. Dropping a dispatched-but-unsettled attempt
+/// spawns an idempotent `unresolved` settlement so the ledger row cannot stay `reserved` forever.
+pub(crate) struct PendingSettlement {
+    guard: BudgetGuard,
+    attempt_id: BudgetAttemptId,
+    time_source: Arc<dyn TimeSource>,
+    turn: Option<TurnBudgetState>,
+    reserved_tokens: u64,
+    dispatched: bool,
+    finished: bool,
+}
+
+impl PendingSettlement {
+    pub(crate) fn new(
+        guard: BudgetGuard,
+        admission: &BudgetAdmission,
+        time_source: Arc<dyn TimeSource>,
+        turn: Option<TurnBudgetState>,
+    ) -> Self {
+        Self {
+            guard,
+            attempt_id: admission.attempt_id().clone(),
+            time_source,
+            turn,
+            reserved_tokens: admission.reserved_tokens(),
+            dispatched: false,
+            finished: false,
         }
-        if let Some(tool_name) = &message.tool_name {
-            bound = bound.saturating_add(byte_len(tool_name));
+    }
+
+    /// Marks the attempt as possibly sent, so any drop settles it as `unresolved`.
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
+    /// Settles the attempt; `None` keeps the full reservation counted as unresolved.
+    pub(crate) async fn settle(mut self, actual_tokens: Option<u64>) -> Result<(), SolenError> {
+        let result = self
+            .guard
+            .settle(&self.attempt_id, actual_tokens, self.time_source.as_ref())
+            .await;
+        self.finished = true;
+        if result.is_ok()
+            && let (Some(turn), Some(actual)) = (&self.turn, actual_tokens)
+        {
+            turn.reconcile(self.reserved_tokens, actual);
         }
-        for block in &message.blocks {
-            match block {
-                ContentBlock::Text { text } => {
-                    bound = bound.saturating_add(byte_len(text));
+        result
+    }
+
+    /// Releases an attempt that never reached the upstream provider.
+    pub(crate) async fn release(mut self) -> Result<(), SolenError> {
+        let result = self
+            .guard
+            .release(&self.attempt_id, self.time_source.as_ref())
+            .await;
+        self.finished = true;
+        if result.is_ok()
+            && let Some(turn) = &self.turn
+        {
+            turn.release_unspent(self.reserved_tokens);
+        }
+        result
+    }
+}
+
+impl Drop for PendingSettlement {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // Without a runtime the reservation stays counted, which is Fail-Closed.
+            return;
+        };
+        let guard = self.guard.clone();
+        let attempt_id = self.attempt_id.clone();
+        let time_source = Arc::clone(&self.time_source);
+        let turn = self.turn.clone();
+        let reserved = self.reserved_tokens;
+        if self.dispatched {
+            drop(handle.spawn(async move {
+                if let Err(err) = guard.settle(&attempt_id, None, time_source.as_ref()).await {
+                    aster_forge_logging::error!(
+                        error_kind = err.kind().as_str(),
+                        "abandoned token budget attempt settlement failed; reservation stays counted"
+                    );
                 }
-                ContentBlock::QuoteRef {
-                    quoted_message_id,
-                    preview,
-                } => {
-                    bound = bound.saturating_add(byte_len(quoted_message_id));
-                    if let Some(preview) = preview {
-                        bound = bound.saturating_add(byte_len(preview));
+                drop(turn);
+            }));
+        } else {
+            drop(handle.spawn(async move {
+                if guard
+                    .release(&attempt_id, time_source.as_ref())
+                    .await
+                    .is_ok()
+                {
+                    if let Some(turn) = turn {
+                        turn.release_unspent(reserved);
                     }
+                } else {
+                    aster_forge_logging::error!(
+                        "abandoned token budget reservation release failed; reservation stays counted"
+                    );
                 }
-                // Binary/multimodal payloads have no reliable token upper bound without a tokenizer.
-                ContentBlock::Image { .. } | ContentBlock::ImageRef { .. } => {
-                    return Err(budget_denied(BUDGET_UNBOUNDED_INPUT_CODE));
-                }
-            }
-        }
-        for tool_call in &message.tool_calls {
-            bound = bound.saturating_add(byte_len(&tool_call.call_id));
-            bound = bound.saturating_add(byte_len(&tool_call.tool_name));
-            let encoded = serde_json::to_vec(&tool_call.arguments)
-                .map_err(|_err| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
-            bound = bound.saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+            }));
         }
     }
-    for tool in &request.tools {
-        bound = bound.saturating_add(STRUCTURAL_TOKENS_PER_TOOL);
-        bound = bound.saturating_add(byte_len(tool.name.as_str()));
-        bound = bound.saturating_add(byte_len(&tool.description));
-        let encoded = serde_json::to_vec(&tool.input_schema)
-            .map_err(|_err| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
-        bound = bound.saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
-    }
-    Ok(bound)
+}
+
+/// Conservative input-token upper bound over the final serialized wire JSON bytes.
+///
+/// Under byte-level BPE every token covers at least one UTF-8 byte, so the serialized payload
+/// length plus per-message framing overhead strictly bounds the real input token count.
+pub(crate) fn estimate_wire_input_upper_bound(
+    wire_payload_bytes: usize,
+    message_count: usize,
+) -> Result<u64, SolenError> {
+    let payload = u64::try_from(wire_payload_bytes)
+        .map_err(|_overflow| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
+    let messages = u64::try_from(message_count)
+        .map_err(|_overflow| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
+    let message_overhead = messages
+        .checked_mul(STRUCTURAL_TOKENS_PER_MESSAGE)
+        .and_then(|overhead| overhead.checked_add(STRUCTURAL_TOKENS_FIXED))
+        .ok_or_else(|| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))?;
+    payload
+        .checked_add(message_overhead)
+        .ok_or_else(|| budget_denied(BUDGET_UNBOUNDED_INPUT_CODE))
+}
+
+fn request_contains_multimodal(request: &LlmRequest) -> bool {
+    request.messages.iter().any(|msg| {
+        msg.blocks.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Image { .. } | ContentBlock::ImageRef { .. }
+            )
+        })
+    })
 }
 
 #[expect(

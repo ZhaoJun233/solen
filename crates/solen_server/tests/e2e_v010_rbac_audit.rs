@@ -312,7 +312,10 @@ impl Harness {
             Arc::clone(&storage) as Arc<dyn DedupRepo>,
         ));
         let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
-        let supervisor = Arc::new(ConversationSupervisor::new(settings, pacing, guard, ports));
+        let supervisor = Arc::new(
+            ConversationSupervisor::new(settings, pacing, guard, ports)
+                .with_per_turn_max_tokens(None),
+        );
         Self {
             provider,
             llm,
@@ -515,6 +518,21 @@ fn precheck_official_and_mcp_cases() -> Vec<PrecheckCase<'static>> {
             expected_tool: "<unknown>",
             expected_mutability: "unverified",
             expected_role: "owner",
+            expected_offered: &[],
+        },
+        PrecheckCase {
+            label: "official_domain_unknown_tool_unverified",
+            channel: ChannelKind::QqOfficial,
+            scope: "official:group:10003",
+            visibility: ChatVisibility::Group,
+            role: PrincipalRole::Member,
+            direct_allowlisted: false,
+            granted: no_tools,
+            call_tool: "mcp.lookup",
+            expected_reason: "unverified_tool",
+            expected_tool: "<unknown>",
+            expected_mutability: "unverified",
+            expected_role: "member",
             expected_offered: &[],
         },
     ]

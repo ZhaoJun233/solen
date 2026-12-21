@@ -22,6 +22,8 @@
 pub mod builtin;
 pub mod html;
 pub mod mcp_http;
+#[cfg(test)]
+mod mcp_http_timeout_tests;
 #[cfg(feature = "mcp-stdio")]
 pub mod mcp_stdio;
 pub mod registry;

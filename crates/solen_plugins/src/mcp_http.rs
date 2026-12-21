@@ -464,10 +464,11 @@ async fn read_bounded_http_body(
                     component: "mcp_http",
                     detail: format!("MCP HTTP response exceeded {limit} bytes"),
                 },
-                ResponseBodyError::Read(transport) => SolenError::Transient {
-                    component: "mcp_http",
-                    detail: format!("MCP HTTP body transport error: {transport}"),
-                },
+                ResponseBodyError::Read(transport) => crate::ssrf::map_http_transport_error(
+                    "mcp_http",
+                    &transport,
+                    "MCP HTTP body transport error",
+                ),
             })
     };
     if let Some(tok) = cancel {
@@ -493,7 +494,6 @@ async fn read_sse_jsonrpc_streaming(
     let mut pending = Vec::<u8>::new();
     let mut current_data = Vec::<String>::new();
     let mut last_parsed: Option<Value> = None;
-
     loop {
         let next_chunk = if let Some(tok) = cancel {
             tokio::select! {
@@ -508,11 +508,11 @@ async fn read_sse_jsonrpc_streaming(
         };
 
         let chunk_opt = next_chunk.map_err(|err| {
-            let transport = HttpTransportError::from(err);
-            SolenError::Transient {
-                component: "mcp_http",
-                detail: format!("MCP SSE stream error: {transport}"),
-            }
+            crate::ssrf::map_http_transport_error(
+                "mcp_http",
+                &HttpTransportError::from(err),
+                "MCP SSE stream error",
+            )
         })?;
         let Some(chunk) = chunk_opt else {
             break;

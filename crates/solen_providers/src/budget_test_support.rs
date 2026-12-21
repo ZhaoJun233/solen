@@ -1,7 +1,7 @@
 //! Shared synthetic fixtures for D2-A / M9 budget tests.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aster_forge_utils::time::TimeSource;
@@ -16,9 +16,9 @@ use solen_core::content::{BoundedImage, ContentBlock};
 use solen_core::error::SolenError;
 use solen_core::ports::{BoxFuture, LlmMessage, LlmRequest, LlmStreamEvent, LlmStreamSink};
 use solen_core::ports::{
-    BudgetAttemptStatus, BudgetPruneRequest, BudgetReleaseOutcome, BudgetReleaseRequest,
-    BudgetReserveOutcome, BudgetReserveRequest, BudgetSettleOutcome, BudgetSettleRequest,
-    BudgetWindowQuery, BudgetWindowSnapshot, TokenBudgetPort,
+    BudgetAttemptStatus, BudgetMetricsPort, BudgetPruneRequest, BudgetReleaseOutcome,
+    BudgetReleaseRequest, BudgetReserveOutcome, BudgetReserveRequest, BudgetSettleOutcome,
+    BudgetSettleRequest, BudgetWindowQuery, BudgetWindowSnapshot, TokenBudgetPort,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +59,7 @@ pub(crate) enum FakeMode {
     Exhausted,
     StorageFault,
     AlreadyRecorded,
+    EnforceDaily,
 }
 
 #[derive(Default)]
@@ -80,6 +81,9 @@ pub(crate) struct FakeBudget {
     log: Mutex<BudgetLog>,
     cancel_on_reserve: Mutex<Option<CancellationToken>>,
     rows: Mutex<BTreeMap<String, Row>>,
+    settle_unresolved_fault: AtomicBool,
+    settle_some_fault: AtomicBool,
+    release_fault: AtomicBool,
 }
 
 impl FakeBudget {
@@ -89,6 +93,9 @@ impl FakeBudget {
             log: Mutex::new(BudgetLog::default()),
             cancel_on_reserve: Mutex::new(None),
             rows: Mutex::new(BTreeMap::new()),
+            settle_unresolved_fault: AtomicBool::new(false),
+            settle_some_fault: AtomicBool::new(false),
+            release_fault: AtomicBool::new(false),
         }
     }
 
@@ -98,6 +105,26 @@ impl FakeBudget {
 
     pub(crate) fn arm_cancel_on_reserve(&self, token: CancellationToken) {
         *self.cancel_on_reserve.lock().expect("cancel lock") = Some(token);
+    }
+
+    pub(crate) fn arm_settle_unresolved_fault(&self) {
+        self.settle_unresolved_fault.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn arm_settle_some_fault(&self) {
+        self.settle_some_fault.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn arm_release_fault(&self) {
+        self.release_fault.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn row_status(&self, attempt_id: &str) -> Option<BudgetAttemptStatus> {
+        self.rows
+            .lock()
+            .expect("rows lock")
+            .get(attempt_id)
+            .map(|row| row.status)
     }
 
     pub(crate) fn reserves(&self) -> Vec<BudgetReserveRequest> {
@@ -145,7 +172,18 @@ impl TokenBudgetPort for FakeBudget {
             }
             let mode = *self.mode.lock().expect("mode lock");
             match mode {
-                FakeMode::Reserve => {
+                FakeMode::EnforceDaily if request.reserved_tokens > request.daily_limit_tokens => {
+                    Ok(BudgetReserveOutcome::Exhausted {
+                        attempt_id: request.attempt_id.clone(),
+                        requested_tokens: request.reserved_tokens,
+                        window: window_snapshot(
+                            &request.window_utc_day,
+                            request.daily_limit_tokens,
+                            request.daily_limit_tokens,
+                        ),
+                    })
+                }
+                FakeMode::Reserve | FakeMode::EnforceDaily => {
                     self.rows.lock().expect("rows lock").insert(
                         request.attempt_id.as_str().to_owned(),
                         Row {
@@ -197,6 +235,20 @@ impl TokenBudgetPort for FakeBudget {
                 .expect("log lock")
                 .settles
                 .push(request.clone());
+            if request.actual_tokens.is_none()
+                && self.settle_unresolved_fault.load(Ordering::Acquire)
+            {
+                return Err(SolenError::Internal {
+                    component: "budget",
+                    detail: "synthetic unresolved settle fault".to_owned(),
+                });
+            }
+            if request.actual_tokens.is_some() && self.settle_some_fault.load(Ordering::Acquire) {
+                return Err(SolenError::Internal {
+                    component: "budget",
+                    detail: "synthetic settle fault".to_owned(),
+                });
+            }
             let mut rows = self.rows.lock().expect("rows lock");
             let Some(row) = rows.get_mut(request.attempt_id.as_str()) else {
                 return Ok(BudgetSettleOutcome::NotFound {
@@ -246,6 +298,12 @@ impl TokenBudgetPort for FakeBudget {
                 .expect("log lock")
                 .releases
                 .push(request.clone());
+            if self.release_fault.load(Ordering::Acquire) {
+                return Err(SolenError::Internal {
+                    component: "budget",
+                    detail: "synthetic release fault".to_owned(),
+                });
+            }
             let mut rows = self.rows.lock().expect("rows lock");
             match rows.get_mut(request.attempt_id.as_str()) {
                 Some(row) if row.status == BudgetAttemptStatus::Reserved => {
@@ -430,5 +488,31 @@ impl RecordingSink {
                 | LlmStreamEvent::Done { .. } => None,
             })
             .collect()
+    }
+
+    pub(crate) fn done_count(&self) -> usize {
+        self.events
+            .lock()
+            .expect("sink lock")
+            .iter()
+            .filter(|event| matches!(event, LlmStreamEvent::Done { .. }))
+            .count()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingBudgetMetrics {
+    reasons: Mutex<Vec<&'static str>>,
+}
+
+impl RecordingBudgetMetrics {
+    pub(crate) fn reasons(&self) -> Vec<&'static str> {
+        self.reasons.lock().expect("metrics lock").clone()
+    }
+}
+
+impl BudgetMetricsPort for RecordingBudgetMetrics {
+    fn record_budget_rejection(&self, reason: &'static str) {
+        self.reasons.lock().expect("metrics lock").push(reason);
     }
 }

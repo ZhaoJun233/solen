@@ -13,7 +13,8 @@ use solen_core::policy::{
 };
 use solen_core::ports::{
     CancelTokenPort, LlmMessage, LlmResponse, LlmStreamSink, LlmToolCall, MAX_TOOL_OUTPUT_BYTES,
-    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, truncate_utf8_bytes,
+    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, TurnBudgetTracker,
+    truncate_utf8_bytes,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -156,6 +157,14 @@ enum ClassifiedToolCall {
     },
 }
 
+/// Creates the single per-turn tracker and attaches it to the request shared by every LLM call.
+fn attach_turn_budget(shared: &ActorSharedContext, request: &mut solen_core::ports::LlmRequest) {
+    let tracker = Arc::new(TurnBudgetTracker::new(
+        shared.configured_per_turn_max_tokens(),
+    ));
+    request.turn_budget = Some(tracker);
+}
+
 pub(super) async fn run_llm_and_tool_loop(
     shared: &ActorSharedContext,
     work: &TurnWork,
@@ -166,6 +175,7 @@ pub(super) async fn run_llm_and_tool_loop(
     sink: Option<&dyn LlmStreamSink>,
 ) -> Result<LlmResponse, SolenError> {
     let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
+    attach_turn_budget(shared, &mut request);
     let budget_token = work.turn_cancel.child_token();
     let cancel_adapter = EngineCancelAdapter {
         token: budget_token.clone(),
@@ -274,6 +284,31 @@ pub(super) async fn run_llm_and_tool_loop(
 
 const TOOL_DENIED_TEXT: &str = "Tool invocation denied by access policy.";
 
+/// Stable precheck audit reason when the turn's policy snapshot went stale before tool dispatch.
+const POLICY_SNAPSHOT_STALE_REASON: &str = "policy_snapshot_stale";
+
+fn fill_tool_denied(ordered_results: &mut [Option<String>], index: usize) {
+    if let Some(slot) = ordered_results.get_mut(index) {
+        *slot = Some(TOOL_DENIED_TEXT.to_owned());
+    }
+}
+
+/// Builds the redacted precheck audit record for a call denied because the snapshot went stale.
+fn policy_snapshot_stale_audit(
+    role: PrincipalRole,
+    conversation_key: &ConversationKey,
+    call: &LlmToolCall,
+    auth: &ToolAuthorizationContext,
+) -> RbacAuditRecord {
+    RbacAuditRecord::new(
+        RbacAuditStage::Precheck,
+        POLICY_SNAPSHOT_STALE_REASON,
+        role,
+        conversation_key,
+    )
+    .with_verified_tool(&call.tool_name, auth.expected_mutability)
+}
+
 pub(super) struct ToolExec<'a> {
     pub(super) shared: &'a ActorSharedContext,
     pub(super) work: &'a TurnWork,
@@ -342,17 +377,19 @@ async fn execute_tool_round(
     for item in classified {
         match item {
             ClassifiedToolCall::Denied(index) => {
-                if let Some(slot) = ordered_results.get_mut(index) {
-                    *slot = Some(TOOL_DENIED_TEXT.to_owned());
-                }
+                fill_tool_denied(&mut ordered_results, index);
             }
             ClassifiedToolCall::Allowed { index, call, auth } => {
                 // Re-verify the policy snapshot at the tool invocation boundary; a stale snapshot
-                // fails closed instead of executing with authorization from another point in time.
+                // fails closed with a redacted precheck audit instead of executing under old auth.
                 if !exec.policy_current().await? {
-                    if let Some(slot) = ordered_results.get_mut(index) {
-                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
-                    }
+                    emit_precheck_audit(&policy_snapshot_stale_audit(
+                        turn_auth.role,
+                        &work.inbound.conversation_key,
+                        &call,
+                        &auth,
+                    ));
+                    fill_tool_denied(&mut ordered_results, index);
                     continue;
                 }
                 if auth.expected_mutability == ToolMutability::ReadOnly {
@@ -370,9 +407,13 @@ async fn execute_tool_round(
                 .await?;
                 // The read wave may outlive the snapshot; recheck after it drains.
                 if !exec.policy_current().await? {
-                    if let Some(slot) = ordered_results.get_mut(index) {
-                        *slot = Some(TOOL_DENIED_TEXT.to_owned());
-                    }
+                    emit_precheck_audit(&policy_snapshot_stale_audit(
+                        turn_auth.role,
+                        &work.inbound.conversation_key,
+                        &call,
+                        &auth,
+                    ));
+                    fill_tool_denied(&mut ordered_results, index);
                     continue;
                 }
                 let text =
@@ -411,10 +452,14 @@ async fn flush_read_wave(
     }
     let batch = std::mem::take(pending_reads);
     if !exec.policy_current().await? {
-        for (index, _, _) in batch {
-            if let Some(slot) = ordered_results.get_mut(index) {
-                *slot = Some(TOOL_DENIED_TEXT.to_owned());
-            }
+        for (index, call, auth) in batch {
+            emit_precheck_audit(&policy_snapshot_stale_audit(
+                exec.auth.role,
+                &exec.work.inbound.conversation_key,
+                &call,
+                &auth,
+            ));
+            fill_tool_denied(ordered_results, index);
         }
         return Ok(());
     }
@@ -451,6 +496,7 @@ async fn flush_read_wave(
             };
             // Waiting for a read permit can outlive the snapshot; recheck before side effects.
             if !guard.current().await? {
+                emit_precheck_audit(&policy_snapshot_stale_audit(role, &conv_key, &call, &auth));
                 return Ok((index, TOOL_DENIED_TEXT.to_owned()));
             }
             let ctx = ToolCallContext {

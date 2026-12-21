@@ -8,7 +8,7 @@ use solen_core::config::StorageConfig;
 use solen_core::ports::{StorageInspectionStatus, StoragePort};
 use tempfile::TempDir;
 
-use super::{verify_backup_artifact, verify_backup_integrity};
+use super::{FreshBackupGuard, verify_backup_artifact, verify_backup_integrity};
 use crate::{
     CURRENT_SCHEMA_VERSION, MasterKeySource, SolenStorage, StorageError, StorageOpenOptions,
 };
@@ -245,4 +245,96 @@ async fn inspect_readonly_classifies_schema_versions_with_zero_side_effects() {
     assert_eq!(too_new.expected_schema_version, CURRENT_SCHEMA_VERSION);
     assert!(!too_new.is_healthy());
     assert_eq!(directory_entries(&data_dir), entries_too_new);
+}
+
+#[tokio::test]
+async fn backup_to_preserves_preexisting_destination_on_failure() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let destination_dir = TempDir::new().expect("destination dir");
+    let target = destination_dir.path().join("existing-backup.db");
+    let sentinel = b"synthetic-preexisting-backup-sentinel";
+    std::fs::write(&target, sentinel).expect("write pre-existing destination");
+
+    let error = storage
+        .backup_to(&target)
+        .await
+        .expect_err("existing destination must be rejected");
+    assert!(
+        matches!(error, StorageError::InvalidBackupTarget { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("reread pre-existing destination"),
+        sentinel,
+        "cleanup must never delete a destination that existed before backup_to"
+    );
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+#[test]
+fn fresh_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
+    let root = TempDir::new().expect("tempdir");
+
+    let failed = root.path().join("failed-copy.db");
+    std::fs::write(&failed, b"partial-vacuum-or-verify-output").expect("write partial artifact");
+    let mut failure = StorageError::BackupIntegrity {
+        path: failed.clone(),
+        detail: "synthetic integrity failure".to_owned(),
+    };
+    FreshBackupGuard::new(&failed).fail(&mut failure);
+    assert!(
+        !failed.exists(),
+        "explicit failure path must delete the unverified artifact"
+    );
+
+    let dropped = root.path().join("aborted-copy.db");
+    std::fs::write(&dropped, b"partial").expect("write aborted artifact");
+    {
+        let _guard = FreshBackupGuard::new(&dropped);
+    }
+    assert!(
+        !dropped.exists(),
+        "RAII drop path must delete the unverified artifact"
+    );
+
+    let kept = root.path().join("verified-copy.db");
+    std::fs::write(&kept, b"verified").expect("write verified artifact");
+    FreshBackupGuard::new(&kept).disarm();
+    assert!(
+        kept.exists(),
+        "disarmed guard must keep the verified artifact"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_to_removes_fresh_artifact_when_vacuum_into_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let locked_dir = root.path().join("readonly-backup-dir");
+    std::fs::create_dir(&locked_dir).expect("create backup dir");
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("restrict backup dir");
+    let target = locked_dir.join("failed.db");
+
+    let outcome = storage.backup_to(&target).await;
+
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore backup dir permissions");
+    let error = outcome.expect_err("VACUUM INTO into read-only directory must fail");
+    assert!(
+        !matches!(error, StorageError::InvalidBackupTarget { .. }),
+        "expected VACUUM failure, got: {error:?}"
+    );
+    assert!(
+        !target.exists(),
+        "failed VACUUM INTO must not leave a target file"
+    );
+    assert!(directory_entries(&locked_dir).is_empty());
+    storage.checkpoint_and_close().await.expect("close");
 }

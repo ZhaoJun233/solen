@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aster_forge_http::{
-    HttpClient, HttpClientBuildError, HttpTransportError, ResponseBodyError,
+    HttpClient, HttpClientBuildError, HttpTransportError, HttpTransportKind, ResponseBodyError,
     read_reqwest_body_limited,
 };
 use http::header::{
@@ -107,6 +107,11 @@ impl SsrfError {
             },
             Self::Cancelled => SolenError::Cancelled { component },
             Self::DnsResolutionFailed { detail } => SolenError::Transient { component, detail },
+            Self::Transport(err) if err.kind() == HttpTransportKind::Timeout => {
+                SolenError::Timeout {
+                    component: "ssrf_http",
+                }
+            }
             Self::Transport(err) => SolenError::Transient {
                 component,
                 detail: format!("http transport error ({:?})", err.kind()),
@@ -132,6 +137,26 @@ impl SsrfError {
                 component,
                 detail: format!("http client build failed: {err}"),
             },
+        }
+    }
+}
+
+/// Maps a framed HTTP transport error to `Timeout` on deadline expiry, otherwise `Transient`.
+///
+/// Used by callers that observe body/SSE chunk errors directly instead of through
+/// [`SsrfError::into_solen_error`].
+#[must_use]
+pub(crate) fn map_http_transport_error(
+    component: &'static str,
+    transport: &HttpTransportError,
+    context: &str,
+) -> SolenError {
+    if transport.kind() == HttpTransportKind::Timeout {
+        SolenError::Timeout { component }
+    } else {
+        SolenError::Transient {
+            component,
+            detail: format!("{context}: {transport}"),
         }
     }
 }
@@ -794,5 +819,40 @@ mod tests {
 
         origin_task.abort();
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_transport_timeout_maps_to_timeout_instead_of_transient() {
+        use std::time::Duration;
+
+        use aster_forge_http::HttpTransportKind;
+        use solen_core::error::{ErrorKind, SolenError};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
+        let addr = listener.local_addr().expect("stall addr");
+        let stall = tokio::spawn(async move {
+            let (_socket, _peer) = listener.accept().await.expect("accept stalled client");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = SsrfSafeHttpClient::new().with_allow_loopback_for_test();
+        let mut req = SsrfRequest::get(format!("http://{addr}/stall"));
+        req.timeout = Duration::from_millis(200);
+        let err = client
+            .send_streaming(req, None)
+            .await
+            .expect_err("stalled loopback response must time out");
+        let SsrfError::Transport(transport) = &err else {
+            panic!("expected transport timeout, got {err:?}");
+        };
+        assert_eq!(transport.kind(), HttpTransportKind::Timeout);
+        let mapped = err.into_solen_error("mcp_http");
+        assert_eq!(mapped.kind(), ErrorKind::Timeout);
+        assert!(matches!(
+            mapped,
+            SolenError::Timeout {
+                component: "ssrf_http"
+            }
+        ));
+        stall.abort();
     }
 }

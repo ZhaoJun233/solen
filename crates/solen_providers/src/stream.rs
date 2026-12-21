@@ -13,7 +13,7 @@ use solen_core::ports::{
 use crate::sse::SseParser;
 use crate::wire::{StreamAccumulator, classify_http_status, encode_request};
 
-/// Component name carried by all provider-phase timeout errors (connect, first byte, read idle).
+/// Component name carried by provider-phase timeout and stream-truncation errors.
 pub(crate) const TIMEOUT_COMPONENT: &str = "llm_provider";
 
 /// Phase timeout used when a provider endpoint leaves `timeout_ms` unset (`30` seconds).
@@ -27,22 +27,57 @@ pub(crate) struct StreamTargets<'a> {
     pub(crate) delta_state: &'a StreamDeltaState,
 }
 
-/// Builds the protocol-specific HTTP request without any whole-exchange timeout.
+/// Final serialized wire payload prepared before budget admission and dispatch.
+pub(crate) struct PreparedWire {
+    pub(crate) url: String,
+    pub(crate) body_bytes: Vec<u8>,
+}
+
+/// Completed upstream stream: normalized response plus usage total only when fully reported.
+pub(crate) struct DispatchedStream {
+    pub(crate) response: LlmResponse,
+    pub(crate) usage_tokens: Option<u64>,
+}
+
+/// Encodes the final JSON request payload that will be sent upstream.
 ///
 /// # Errors
 /// Returns [`SolenError::Permanent`] when the provider URL or request payload cannot be encoded.
-pub(crate) fn encode_candidate_request(
-    client: &HttpClient,
+pub(crate) fn encode_wire_payload(
     endpoint: &ProviderEndpointConfig,
     model: &str,
     request: &LlmRequest,
+) -> Result<PreparedWire, SolenError> {
+    let encoded = encode_request(endpoint.kind, &endpoint.base_url, model, request)?;
+    let body_bytes =
+        serde_json::to_vec(&encoded.body).map_err(|_serialize_err| SolenError::Permanent {
+            component: "providers",
+            detail: format!(
+                "failed to serialize request payload for provider '{}'",
+                endpoint.id
+            ),
+        })?;
+    Ok(PreparedWire {
+        url: encoded.url,
+        body_bytes,
+    })
+}
+
+/// Builds the protocol-specific HTTP request sending the already-serialized wire payload.
+///
+/// # Errors
+/// Returns [`SolenError::Permanent`] when the HTTP request cannot be constructed.
+pub(crate) fn build_http_request(
+    client: &HttpClient,
+    endpoint: &ProviderEndpointConfig,
+    prepared: &PreparedWire,
     api_key: Option<&SecretValue>,
 ) -> Result<reqwest::Request, SolenError> {
-    let encoded = encode_request(endpoint.kind, &endpoint.base_url, model, request)?;
     let mut req_builder = client
-        .post(&encoded.url)
+        .post(&prepared.url)
         .header("accept", "text/event-stream")
-        .json(&encoded.body);
+        .header("content-type", "application/json")
+        .body(prepared.body_bytes.clone());
     if let Some(secret) = api_key {
         match endpoint.kind {
             ProviderProtocol::OpenAiCompatible => {
@@ -74,14 +109,16 @@ pub(crate) fn encode_candidate_request(
 ///
 /// # Errors
 /// Returns [`SolenError::Timeout`] when first-byte or read-idle waits exceed the endpoint phase
-/// timeout, [`SolenError::Cancelled`] on cancellation, and classified transport/HTTP/stream errors.
+/// timeout, a `Transient` error with component `llm_provider` when the stream ends before its
+/// protocol terminal marker, [`SolenError::Cancelled`] on cancellation, and classified
+/// transport/HTTP/stream errors.
 pub(crate) async fn dispatch_and_stream(
     client: &HttpClient,
     built_req: reqwest::Request,
     endpoint: &ProviderEndpointConfig,
     model: &str,
     targets: StreamTargets<'_>,
-) -> Result<LlmResponse, SolenError> {
+) -> Result<DispatchedStream, SolenError> {
     let phase_timeout = phase_timeout(endpoint.timeout_ms);
     let response = await_phase(client.execute(built_req), phase_timeout, targets.cancel)
         .await?
@@ -118,7 +155,7 @@ async fn read_sse_stream(
     model: String,
     targets: StreamTargets<'_>,
     read_idle_timeout: Duration,
-) -> Result<LlmResponse, SolenError> {
+) -> Result<DispatchedStream, SolenError> {
     let mut parser = SseParser::new();
     let mut acc = StreamAccumulator::new(kind, provider_id.clone(), model);
 
@@ -146,9 +183,21 @@ async fn read_sse_stream(
         let events = acc.consume_frame(&frame)?;
         forward_events(events, &targets);
     }
+    if !acc.is_terminated() {
+        return Err(SolenError::Transient {
+            component: TIMEOUT_COMPONENT,
+            detail: format!(
+                "provider '{provider_id}' SSE stream ended before protocol terminal marker"
+            ),
+        });
+    }
+    let usage_tokens = acc.complete_usage_total();
     let final_events = acc.finish_events();
     forward_events(final_events, &targets);
-    Ok(acc.into_response())
+    Ok(DispatchedStream {
+        response: acc.into_response(),
+        usage_tokens,
+    })
 }
 
 fn forward_events(events: Vec<LlmStreamEvent>, targets: &StreamTargets<'_>) {

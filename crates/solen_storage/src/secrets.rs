@@ -54,13 +54,31 @@ pub enum SecretEnvelopeError {
     /// Decrypted secret bytes were not valid UTF-8.
     #[error("decrypted secret payload is not valid UTF-8")]
     InvalidUtf8,
+    /// Existing database without any master key: refuse to mint a replacement key.
+    #[error(
+        "data directory '{data_dir}' already contains a database but no master key is available; restore the original master.key or set the original SOLEN_MASTER_KEY (refusing to generate a new key for existing data)"
+    )]
+    MissingMasterKeyForExistingDatabase {
+        /// Data directory containing the existing database.
+        data_dir: PathBuf,
+    },
+    /// Existing encrypted rows do not decrypt under the configured master key.
+    #[error(
+        "existing encrypted secrets cannot be decrypted with the current master key; restore the original SOLEN_MASTER_KEY or master.key belonging to this data directory"
+    )]
+    ExistingSecretKeyMismatch {
+        /// Underlying AEAD authentication failure (never contains key material).
+        #[source]
+        source: CryptoError,
+    },
 }
 
 /// Strategy used to obtain or provision the Solen AEAD [`MasterKey`].
 #[derive(Clone, Default)]
 pub enum MasterKeySource {
     /// Reads `SOLEN_MASTER_KEY` from process environment, falling back to `<data_dir>/master.key`
-    /// (auto-generating a strong 64-hex key with `0600` permissions if neither exists).
+    /// (auto-generating a strong 64-hex key with `0600` permissions only for a brand-new data
+    /// directory; an existing `solen.db` without its original key fails closed).
     #[default]
     EnvOrKeyFile,
     /// Uses an explicit pre-validated [`MasterKey`] (never touches environment or key files).
@@ -204,6 +222,21 @@ impl SecretCipher {
             .map_err(|_utf8_err| SecretEnvelopeError::InvalidUtf8)?;
         Ok(SecretValue::new(text))
     }
+
+    /// Verifies an existing stored envelope authenticates under this cipher's master key without
+    /// retaining plaintext, so a mismatched key fails closed at storage open time.
+    pub(crate) fn verify_existing_envelope(
+        &self,
+        name: &str,
+        envelope: &str,
+    ) -> Result<(), SecretEnvelopeError> {
+        let valid_name = Self::validate_secret_name(name)?;
+        let aad = format!("solen:secret:{valid_name}");
+        self.sealer
+            .open(aad.as_bytes(), envelope)
+            .map(|_opened| ())
+            .map_err(|source| SecretEnvelopeError::ExistingSecretKeyMismatch { source })
+    }
 }
 
 fn process_env_lookup() -> EnvLookupFn {
@@ -235,21 +268,34 @@ fn resolve_or_create_master_key(
         return Ok(MasterKey::new(content)?);
     }
 
-    std::fs::create_dir_all(data_dir).map_err(|source| SecretEnvelopeError::KeyFileIo {
+    // An existing database owns its original key: never mint a new key over existing data.
+    if data_dir.join(solen_core::DATABASE_FILENAME).exists() {
+        return Err(SecretEnvelopeError::MissingMasterKeyForExistingDatabase {
+            data_dir: data_dir.to_path_buf(),
+        });
+    }
+
+    create_private_dir_all(data_dir).map_err(|source| SecretEnvelopeError::KeyFileIo {
         path: data_dir.to_path_buf(),
         source,
     })?;
     let generated = MasterKey::generate();
-    // Only a brand-new key file reaches this branch; log it without key material so operators
-    // notice the new key belongs exclusively to this data directory.
+    // Only a brand-new data directory reaches this branch; log it without key material so
+    // operators notice the new key belongs exclusively to this data directory.
     aster_forge_logging::warn!(
         key_path = %key_path.display(),
         "generated a new master.key; back it up and keep it paired with this data directory"
     );
-    // Write exclusively (`create_new`) so concurrent processes cannot silently clobber a master key.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    // Write exclusively (`create_new`) with `0600` applied at creation so no lax-permission
+    // window exists and concurrent processes cannot silently clobber a master key.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&key_path)
         .map_err(|source| SecretEnvelopeError::KeyFileIo {
             path: key_path.clone(),
@@ -271,6 +317,19 @@ fn resolve_or_create_master_key(
         source,
     })?;
     Ok(generated)
+}
+
+/// Creates `data_dir` (and missing parents) with owner-only `0700` mode from the moment each
+/// directory is created on Unix, avoiding a permissive creation window before `set_permissions`.
+fn create_private_dir_all(data_dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(data_dir)
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -378,6 +437,59 @@ mod tests {
         );
         assert!(!data_dir.join(MASTER_KEY_FILENAME).exists());
         assert!(!data_dir.exists());
+    }
+
+    #[test]
+    fn existing_database_without_master_key_refuses_to_generate_new_key() {
+        let root = TempDir::new().expect("tempdir");
+        let data_dir = root.path().join("existing-db");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+        let marker = b"synthetic existing database placeholder";
+        std::fs::write(&database_path, marker).expect("write database marker");
+
+        let error =
+            SecretCipher::initialize(&data_dir, &MasterKeySource::EnvOrKeyFile, Some(empty_env()))
+                .expect_err("existing database without key must fail closed");
+        assert!(matches!(
+            error,
+            SecretEnvelopeError::MissingMasterKeyForExistingDatabase { .. }
+        ));
+        let message = error.to_string();
+        assert!(message.contains("SOLEN_MASTER_KEY"), "message: {message}");
+        assert!(message.contains("master.key"), "message: {message}");
+        assert!(
+            !data_dir.join(MASTER_KEY_FILENAME).exists(),
+            "refusal must not generate a new master.key"
+        );
+        assert_eq!(
+            std::fs::read(&database_path).expect("reread database marker"),
+            marker
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_creation_applies_private_directory_and_key_modes_immediately() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().expect("tempdir");
+        let data_dir = root.path().join("private-data");
+        let _cipher =
+            SecretCipher::initialize(&data_dir, &MasterKeySource::EnvOrKeyFile, Some(empty_env()))
+                .expect("init");
+        let dir_mode = std::fs::metadata(&data_dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let key_mode = std::fs::metadata(data_dir.join(MASTER_KEY_FILENAME))
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
     }
 
     #[test]

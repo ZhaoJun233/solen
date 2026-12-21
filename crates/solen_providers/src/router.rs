@@ -13,17 +13,17 @@ use solen_core::config::{
 };
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
-use solen_core::ports::{BUDGET_REJECTED_CODE, TokenBudgetPort};
 use solen_core::ports::{
-    BoxFuture, CancelTokenPort, LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink,
-    ReadinessProbe, SecretStore, StreamDeltaState,
+    BUDGET_REJECTED_CODE, BoxFuture, BudgetMetricsPort, CancelTokenPort, LlmProviderPort,
+    LlmRequest, LlmResponse, LlmStreamSink, NoopBudgetMetrics, ReadinessProbe, SecretStore,
+    StreamDeltaState, TokenBudgetPort,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::ProviderBuildError;
-use crate::breaker::{CircuitBreaker, CircuitState};
+use crate::breaker::{CircuitBreaker, CircuitState, ProbePermit};
 use crate::budget_guard::{
-    BudgetAdmission, BudgetGuard, TurnBudgetState, budget_denied, usage_tokens,
+    BudgetAdmission, BudgetGuard, PendingSettlement, TurnBudgetState, with_output_ceiling,
 };
 use crate::stream::{self, StreamTargets};
 
@@ -78,7 +78,16 @@ pub struct ProviderDescriptor {
 
 /// Why one candidate attempt failed; budget policy rejections are isolated from provider health.
 enum AttemptFailure {
+    /// Local budget policy rejection; preserves breaker state and never fails over.
     Budget(SolenError),
+    /// Budget ledger fault; aborts routing immediately without failover.
+    Ledger {
+        /// Ledger error returned to the caller.
+        error: SolenError,
+        /// Provider fault observed before the ledger error, when any.
+        provider_fault: Option<ErrorKind>,
+    },
+    /// Upstream provider failure eligible for breaker recording and failover.
     Provider(SolenError),
 }
 
@@ -87,6 +96,32 @@ enum AttemptAction {
     Succeeded(LlmResponse),
     Failover(SolenError),
     Stop(SolenError),
+}
+
+/// Synchronously releases an acquired half-open probe permit when the attempt future is dropped.
+struct HalfOpenProbeGuard {
+    breakers: Arc<Mutex<BTreeMap<String, CircuitBreaker>>>,
+    provider_id: String,
+    armed: bool,
+}
+
+impl HalfOpenProbeGuard {
+    fn defuse(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.breakers.lock()
+            && let Some(breaker) = guard.get_mut(&self.provider_id)
+        {
+            breaker.release_probe();
+        }
+    }
 }
 
 /// Multi-provider LLM router implementing [`LlmProviderPort`] with HTTP/SSE streaming,
@@ -102,6 +137,7 @@ pub struct ProviderRouter {
     time_source: Arc<dyn TimeSource>,
     base_backoff_ms: u64,
     budget: Option<BudgetGuard>,
+    budget_metrics: Arc<dyn BudgetMetricsPort>,
 }
 
 impl std::fmt::Debug for ProviderRouter {
@@ -134,6 +170,7 @@ impl ProviderRouter {
             time_source: Arc::new(SystemClock),
             base_backoff_ms: 50,
             budget: None,
+            budget_metrics: Arc::new(NoopBudgetMetrics),
         }
     }
 
@@ -167,6 +204,7 @@ impl ProviderRouter {
             time_source,
             base_backoff_ms: 50,
             budget: None,
+            budget_metrics: Arc::new(NoopBudgetMetrics),
         };
         for endpoint in providers {
             router.register_endpoint(endpoint.clone());
@@ -191,6 +229,13 @@ impl ProviderRouter {
         config: BudgetConfig,
     ) -> Self {
         self.budget = Some(BudgetGuard::new(budget_port, config));
+        self
+    }
+
+    /// Attaches the rejection metrics sink recorded on every budget policy denial.
+    #[must_use]
+    pub fn with_budget_metrics(mut self, metrics: Arc<dyn BudgetMetricsPort>) -> Self {
+        self.budget_metrics = metrics;
         self
     }
 
@@ -336,6 +381,51 @@ impl ProviderRouter {
         })
     }
 
+    async fn encode_and_admit(
+        &self,
+        guard: Option<&BudgetGuard>,
+        endpoint: &ProviderEndpointConfig,
+        model: &str,
+        request: &LlmRequest,
+        turn: Option<&TurnBudgetState>,
+    ) -> Result<(stream::PreparedWire, Option<BudgetAdmission>), AttemptFailure> {
+        match (guard, turn) {
+            (Some(guard), Some(turn_state)) => {
+                let ceiling = guard
+                    .precheck_request(request)
+                    .map_err(AttemptFailure::Budget)?;
+                let effective_request = with_output_ceiling(request, ceiling);
+                let wire = stream::encode_wire_payload(endpoint, model, &effective_request)
+                    .map_err(AttemptFailure::Provider)?;
+                let admission = guard
+                    .admit(
+                        ceiling,
+                        wire.body_bytes.len(),
+                        effective_request.messages.len(),
+                        &endpoint.id,
+                        model,
+                        self.time_source.as_ref(),
+                        turn_state,
+                    )
+                    .await
+                    .map_err(AttemptFailure::Budget)?;
+                Ok((wire, Some(admission)))
+            }
+            (Some(_), None) => Err(AttemptFailure::Ledger {
+                error: SolenError::Internal {
+                    component: "providers",
+                    detail: "token budget turn state missing".to_owned(),
+                },
+                provider_fault: None,
+            }),
+            (None, _) => {
+                let wire = stream::encode_wire_payload(endpoint, model, request)
+                    .map_err(AttemptFailure::Provider)?;
+                Ok((wire, None))
+            }
+        }
+    }
+
     async fn run_attempt(
         &self,
         client: &HttpClient,
@@ -343,7 +433,7 @@ impl ProviderRouter {
         model: &str,
         request: &LlmRequest,
         targets: StreamTargets<'_>,
-        turn: &mut TurnBudgetState,
+        turn: Option<&TurnBudgetState>,
     ) -> Result<LlmResponse, AttemptFailure> {
         if targets.cancel.is_some_and(CancelTokenPort::is_cancelled) {
             return Err(AttemptFailure::Provider(SolenError::Cancelled {
@@ -351,99 +441,114 @@ impl ProviderRouter {
             }));
         }
 
-        let guard = self.budget.as_ref().filter(|guard| guard.enabled());
-        let admission = match guard {
-            Some(guard) => Some(
-                guard
-                    .admit(
-                        request,
-                        &endpoint.id,
-                        model,
-                        self.time_source.as_ref(),
-                        turn,
-                    )
-                    .await
-                    .map_err(AttemptFailure::Budget)?,
-            ),
-            None => None,
+        let api_key = match self.resolve_api_key(endpoint).await {
+            Ok(key) => key,
+            Err(err) => return Err(AttemptFailure::Provider(err)),
+        };
+
+        let active_guard = self.budget.as_ref().filter(|guard| guard.enabled());
+        let (wire, admission) = self
+            .encode_and_admit(active_guard, endpoint, model, request, turn)
+            .await?;
+        let mut pending = match (active_guard, admission.as_ref(), turn) {
+            (Some(guard), Some(admitted), Some(turn_state)) => Some(PendingSettlement::new(
+                guard.clone(),
+                admitted,
+                Arc::clone(&self.time_source),
+                Some(turn_state.clone()),
+            )),
+            _ => None,
         };
 
         if targets.cancel.is_some_and(CancelTokenPort::is_cancelled) {
-            self.release_admission(guard, admission.as_ref(), &endpoint.id)
-                .await;
-            return Err(AttemptFailure::Provider(SolenError::Cancelled {
+            let cancelled = SolenError::Cancelled {
                 component: "providers",
-            }));
+            };
+            return Err(self
+                .abort_before_dispatch(pending, cancelled, &endpoint.id)
+                .await);
         }
-        let api_key = match self.resolve_api_key(endpoint).await {
-            Ok(key) => key,
-            Err(err) => {
-                self.release_admission(guard, admission.as_ref(), &endpoint.id)
-                    .await;
-                return Err(AttemptFailure::Provider(err));
-            }
-        };
-        let effective_request = match &admission {
-            Some(admission) => admission.capped_request(request),
-            None => request.clone(),
-        };
-        let built_req = match stream::encode_candidate_request(
-            client,
-            endpoint,
-            model,
-            &effective_request,
-            api_key.as_ref(),
-        ) {
+        let built_req = match stream::build_http_request(client, endpoint, &wire, api_key.as_ref())
+        {
             Ok(built_req) => built_req,
             Err(err) => {
-                self.release_admission(guard, admission.as_ref(), &endpoint.id)
-                    .await;
-                return Err(AttemptFailure::Provider(err));
+                return Err(self.abort_before_dispatch(pending, err, &endpoint.id).await);
             }
         };
         if targets.cancel.is_some_and(CancelTokenPort::is_cancelled) {
-            self.release_admission(guard, admission.as_ref(), &endpoint.id)
-                .await;
-            return Err(AttemptFailure::Provider(SolenError::Cancelled {
+            let cancelled = SolenError::Cancelled {
                 component: "providers",
-            }));
+            };
+            return Err(self
+                .abort_before_dispatch(pending, cancelled, &endpoint.id)
+                .await);
         }
 
         // From dispatch onward the request may have reached the wire: unknown outcomes stay counted.
+        if let Some(settlement) = pending.as_mut() {
+            settlement.mark_dispatched();
+        }
         let dispatched =
             stream::dispatch_and_stream(client, built_req, endpoint, model, targets).await;
         match dispatched {
-            Ok(response) => {
-                if let (Some(guard), Some(admission)) = (guard, admission.as_ref()) {
-                    let actual = usage_tokens(response.usage);
-                    if let Err(err) = guard
-                        .settle(admission.attempt_id(), actual, self.time_source.as_ref())
-                        .await
-                    {
-                        aster_forge_logging::error!(
-                            provider = %endpoint.id,
-                            error_kind = err.kind().as_str(),
-                            "token budget settlement failed after upstream success; failing closed"
-                        );
-                        return Err(AttemptFailure::Budget(budget_denied(BUDGET_REJECTED_CODE)));
-                    }
-                }
-                Ok(response)
-            }
-            Err(err) => {
-                if let (Some(guard), Some(admission)) = (guard, admission.as_ref())
-                    && let Err(settle_err) = guard
-                        .settle(admission.attempt_id(), None, self.time_source.as_ref())
-                        .await
+            Ok(outcome) => {
+                if let Some(settlement) = pending
+                    && let Err(ledger_err) = settlement.settle(outcome.usage_tokens).await
                 {
                     aster_forge_logging::error!(
                         provider = %endpoint.id,
-                        error_kind = settle_err.kind().as_str(),
-                        "token budget unresolved settlement failed after upstream error"
+                        error_kind = ledger_err.kind().as_str(),
+                        "token budget settlement failed after upstream success; stopping route"
                     );
+                    return Err(AttemptFailure::Ledger {
+                        error: ledger_err,
+                        provider_fault: None,
+                    });
+                }
+                Ok(outcome.response)
+            }
+            Err(err) => {
+                if let Some(settlement) = pending
+                    && let Err(ledger_err) = settlement.settle(None).await
+                {
+                    aster_forge_logging::error!(
+                        provider = %endpoint.id,
+                        error_kind = ledger_err.kind().as_str(),
+                        "token budget unresolved settlement failed after upstream error; stopping route"
+                    );
+                    return Err(AttemptFailure::Ledger {
+                        error: ledger_err,
+                        provider_fault: Some(err.kind()),
+                    });
                 }
                 Err(AttemptFailure::Provider(err))
             }
+        }
+    }
+
+    async fn abort_before_dispatch(
+        &self,
+        pending: Option<PendingSettlement>,
+        fallback: SolenError,
+        endpoint_id: &str,
+    ) -> AttemptFailure {
+        if let Some(settlement) = pending {
+            match settlement.release().await {
+                Ok(()) => AttemptFailure::Provider(fallback),
+                Err(ledger_err) => {
+                    aster_forge_logging::error!(
+                        provider = %endpoint_id,
+                        error_kind = ledger_err.kind().as_str(),
+                        "token budget release failed before upstream dispatch; stopping route"
+                    );
+                    AttemptFailure::Ledger {
+                        error: ledger_err,
+                        provider_fault: None,
+                    }
+                }
+            }
+        } else {
+            AttemptFailure::Provider(fallback)
         }
     }
 
@@ -462,12 +567,29 @@ impl ProviderRouter {
             Err(AttemptFailure::Budget(err)) => {
                 // Budget denial is local policy: no breaker fault, no failover, free probe.
                 self.release_breaker_probe(endpoint_id);
+                let reason = budget_rejection_reason(&err);
+                self.budget_metrics.record_budget_rejection(reason);
                 aster_forge_logging::warn!(
                     provider = %endpoint_id,
-                    reason = budget_rejection_reason(&err),
+                    reason,
                     "token budget rejected attempt; preserving breaker state without failover"
                 );
                 AttemptAction::Stop(err)
+            }
+            Err(AttemptFailure::Ledger {
+                error,
+                provider_fault,
+            }) => {
+                match provider_fault {
+                    Some(kind) => self.record_breaker_error(endpoint_id, kind),
+                    None => self.release_breaker_probe(endpoint_id),
+                }
+                aster_forge_logging::error!(
+                    provider = %endpoint_id,
+                    error_kind = error.kind().as_str(),
+                    "token budget ledger operation failed; stopping route without failover"
+                );
+                AttemptAction::Stop(error)
             }
             Err(AttemptFailure::Provider(err)) => {
                 let kind = err.kind();
@@ -505,33 +627,24 @@ impl ProviderRouter {
         }
     }
 
-    async fn release_admission(
-        &self,
-        guard: Option<&BudgetGuard>,
-        admission: Option<&BudgetAdmission>,
-        provider_id: &str,
-    ) {
-        if let (Some(guard), Some(admission)) = (guard, admission)
-            && let Err(err) = guard
-                .release(admission.attempt_id(), self.time_source.as_ref())
-                .await
-        {
-            aster_forge_logging::error!(
-                provider = %provider_id,
-                error_kind = err.kind().as_str(),
-                "token budget release failed before upstream dispatch"
-            );
-        }
-    }
-
-    fn try_acquire_breaker(&self, provider_id: &str) -> bool {
+    fn acquire_breaker_probe(&self, provider_id: &str) -> Option<HalfOpenProbeGuard> {
         let now_unix = self.now_unix();
-        match self.breakers.lock() {
-            Ok(mut guard) => guard
-                .get_mut(provider_id)
-                .is_none_or(|breaker| breaker.try_acquire(now_unix)),
-            Err(_) => false,
-        }
+        let armed = match self.breakers.lock() {
+            Ok(mut guard) => match guard.get_mut(provider_id) {
+                Some(breaker) => match breaker.try_acquire_permit(now_unix) {
+                    Some(ProbePermit::HalfOpen) => true,
+                    Some(ProbePermit::Closed) => false,
+                    None => return None,
+                },
+                None => false,
+            },
+            Err(_) => return None,
+        };
+        Some(HalfOpenProbeGuard {
+            breakers: Arc::clone(&self.breakers),
+            provider_id: provider_id.to_owned(),
+            armed,
+        })
     }
 
     fn record_breaker_success(&self, provider_id: &str) {
@@ -618,7 +731,11 @@ impl LlmProviderPort for ProviderRouter {
             let mut last_transient: Option<SolenError> = None;
             let mut skipped_open_count: usize = 0;
             let delta_state = StreamDeltaState::new();
-            let mut turn_budget = TurnBudgetState::default();
+            let turn_budget = self
+                .budget
+                .as_ref()
+                .filter(|guard| guard.enabled())
+                .map(|guard| guard.turn_state(request));
 
             for (attempt_idx, (endpoint, model)) in candidates.iter().enumerate() {
                 if cancel.is_some_and(CancelTokenPort::is_cancelled) {
@@ -626,14 +743,14 @@ impl LlmProviderPort for ProviderRouter {
                         component: "providers",
                     });
                 }
-                if !self.try_acquire_breaker(&endpoint.id) {
+                let Some(mut probe_guard) = self.acquire_breaker_probe(&endpoint.id) else {
                     skipped_open_count = skipped_open_count.saturating_add(1);
                     aster_forge_logging::debug!(
                         provider = %endpoint.id,
                         "skipping provider with open circuit breaker"
                     );
                     continue;
-                }
+                };
 
                 delta_state.reset();
                 let targets = StreamTargets {
@@ -642,8 +759,16 @@ impl LlmProviderPort for ProviderRouter {
                     delta_state: &delta_state,
                 };
                 let outcome = self
-                    .run_attempt(&client, endpoint, model, request, targets, &mut turn_budget)
+                    .run_attempt(
+                        &client,
+                        endpoint,
+                        model,
+                        request,
+                        targets,
+                        turn_budget.as_ref(),
+                    )
                     .await;
+                probe_guard.defuse();
                 let action =
                     self.classify_attempt_outcome(&endpoint.id, attempt_idx, outcome, &delta_state);
                 match action {

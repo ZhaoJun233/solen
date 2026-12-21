@@ -16,11 +16,24 @@ use solen_core::ports::LlmProviderPort;
 use solen_core::ports::{BUDGET_EXHAUSTED_CODE, BUDGET_REJECTED_CODE, BUDGET_UNBOUNDED_INPUT_CODE};
 
 use crate::CircuitState;
-use crate::budget_guard::estimate_input_upper_bound;
+use crate::budget_guard::{estimate_wire_input_upper_bound, with_output_ceiling};
 use crate::budget_test_support::{
     FakeBudget, FakeMode, SSE_NO_USAGE, SSE_OK_USAGE, VirtualClock, budget_config, build_router,
     endpoint_cfg, image_request, spawn_router, sse_response, text_request,
 };
+
+fn expected_wire_bound(request: &solen_core::ports::LlmRequest, output_ceiling: u32) -> u64 {
+    let effective = with_output_ceiling(request, output_ceiling);
+    let encoded = crate::wire::encode_request(
+        solen_core::config::ProviderProtocol::OpenAiCompatible,
+        "http://example.invalid/v1",
+        "gpt-4o-mini",
+        &effective,
+    )
+    .expect("encode wire payload");
+    let bytes = serde_json::to_vec(&encoded.body).expect("serialize wire payload");
+    estimate_wire_input_upper_bound(bytes.len(), effective.messages.len()).expect("wire bound")
+}
 
 #[tokio::test]
 async fn budget_reserves_before_send_and_settles_usage_in_start_window() {
@@ -53,7 +66,7 @@ async fn budget_reserves_before_send_and_settles_usage_in_start_window() {
         budget_config(1_000, Some(100), None),
     );
     let request = text_request(None);
-    let expected_bound = estimate_input_upper_bound(&request).expect("bound");
+    let expected_bound = expected_wire_bound(&request, 100);
     let response = router.complete(&request).await.expect("budgeted success");
     assert_eq!(response.text, "ok");
 
@@ -110,7 +123,7 @@ async fn budget_clamps_request_output_limit_below_forced_ceiling() {
         budget_config(1_000, Some(100), None),
     );
     let request = text_request(Some(42));
-    let expected_bound = estimate_input_upper_bound(&request).expect("bound");
+    let expected_bound = expected_wire_bound(&request, 42);
     router.complete(&request).await.expect("budgeted success");
     let reserves = fake.reserves();
     assert_eq!(
@@ -417,9 +430,7 @@ async fn budget_per_turn_limit_rejects_single_and_cumulative_attempts() {
     assert_eq!(primary_calls.load(Ordering::Acquire), 0);
 
     let request = text_request(None);
-    let unit = estimate_input_upper_bound(&request)
-        .expect("bound")
-        .saturating_add(100);
+    let unit = expected_wire_bound(&request, 100).saturating_add(100);
     let per_turn = unit.saturating_mul(2).saturating_sub(1);
     let fake = Arc::new(FakeBudget::new());
     let router = build_router(

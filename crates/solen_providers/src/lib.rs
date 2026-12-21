@@ -22,6 +22,7 @@ mod router;
 pub mod sse;
 mod stream;
 pub mod wire;
+mod wire_usage;
 
 use aster_forge_http::HttpClientBuildError;
 use thiserror::Error;
@@ -52,3 +53,9 @@ mod budget_test_support;
 
 #[cfg(test)]
 mod budget_tests;
+
+#[cfg(test)]
+mod s2_r2_tests;
+
+#[cfg(test)]
+mod wire_tests;

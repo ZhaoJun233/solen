@@ -1,9 +1,11 @@
-//! `solen init`: validate first, then atomically write a `0600` config and initialize storage.
+//! `solen init`: validate first, stage a private config, verify storage, then publish atomically.
 //!
 //! Invariants:
 //! - Every input is validated in memory before any file is created.
 //! - An existing `config.toml` is never replaced without `--force` and never silently overwritten
 //!   when its content differs.
+//! - An existing database without its original master key is rejected before any write or storage
+//!   open, so `master.key`, ciphertext, and config stay untouched.
 //! - `master.key` and stored ciphertext are never regenerated or rewritten; the initial owner rule
 //!   is inserted only when the rule table is empty.
 
@@ -24,12 +26,14 @@ use solen_core::policy::{
 };
 use solen_core::ports::{AccessRule, AccessRuleRepo, SecretStore, SecretValue};
 use solen_storage::{
-    MASTER_KEY_FILENAME, SecretCipher, SolenStorage, StorageError, StorageOpenOptions,
-    load_config_from_str,
+    ENV_MASTER_KEY, MASTER_KEY_FILENAME, MasterKeySource, SecretCipher, SolenStorage, StorageError,
+    StorageLayout, StorageOpenOptions, load_config_from_str,
 };
 
 use crate::CliError;
-use crate::config_path::{PublishMode, default_config_path, write_private_atomic};
+use crate::config_path::{
+    PreparedConfigWrite, PublishMode, default_config_path, prepare_private_atomic,
+};
 use crate::status::OutputFormat;
 
 /// Provider protocol selector accepted by `solen init --provider-kind`.
@@ -132,8 +136,9 @@ struct InitOutcome {
 /// Executes `solen init` with explicit IO streams and storage options.
 ///
 /// # Errors
-/// Returns [`CliError`] when validation fails, an existing config refuses replacement, or
-/// storage initialization fails (the newly written config is rolled back on failure).
+/// Returns [`CliError`] when validation fails, an existing config refuses replacement, the
+/// existing database lacks its original master key, or storage initialization fails (the staged
+/// config temporary file is removed without touching the target config).
 pub(crate) async fn run_init(
     args: InitArgs,
     env: &EnvOverrides,
@@ -142,47 +147,82 @@ pub(crate) async fn run_init(
     storage_options: StorageOpenOptions,
 ) -> Result<(), CliError> {
     let plan = build_plan(&args, env, input, out)?;
-    if plan.needs_write {
-        let publish = if plan.previous_bytes.is_some() {
-            PublishMode::Replace
-        } else {
-            PublishMode::Exclusive
-        };
-        write_private_atomic(&plan.config_path, plan.toml_text.as_bytes(), publish)?;
-    }
-    let result = initialize_storage(
+    ensure_existing_database_has_master_key(&plan.loaded.storage, &storage_options)?;
+    let staged = if plan.needs_write {
+        Some(prepare_private_atomic(
+            &plan.config_path,
+            plan.toml_text.as_bytes(),
+        )?)
+    } else {
+        None
+    };
+    // Open/validate storage before publishing config: a missing key or unreadable database must
+    // leave any existing config and ciphertext byte-for-byte untouched.
+    let outcome = match initialize_storage(
         &plan.loaded,
         &plan.owner,
         plan.control_secret.as_ref(),
         storage_options,
     )
-    .await;
-    let outcome = match result {
+    .await
+    {
         Ok(outcome) => outcome,
-        Err(error) => {
-            rollback_config(&plan);
-            return Err(error);
-        }
+        Err(error) => return Err(abort_staged_config(staged, error)),
     };
-    if plan.needs_write {
+    if let Some(staged) = staged {
+        let publish = if plan.previous_bytes.is_some() {
+            PublishMode::Replace
+        } else {
+            PublishMode::Exclusive
+        };
+        staged.publish(publish)?;
         solen_storage::restrict_file_permissions_0600(&plan.config_path)?;
     }
     write_receipt(out, &args, &plan, &outcome)
 }
 
-fn rollback_config(plan: &InitPlan) {
-    match plan.previous_bytes.as_deref() {
-        Some(previous) => {
-            drop(write_private_atomic(
-                &plan.config_path,
-                previous,
-                PublishMode::Replace,
-            ));
-        }
-        None => {
-            drop(std::fs::remove_file(&plan.config_path));
-        }
+fn abort_staged_config(staged: Option<PreparedConfigWrite>, primary: CliError) -> CliError {
+    let Some(staged) = staged else {
+        return primary;
+    };
+    match staged.abort() {
+        Ok(()) => primary,
+        Err(rollback) => CliError::InitRollback {
+            primary: Box::new(primary),
+            rollback: Box::new(rollback),
+        },
     }
+}
+
+/// Rejects re-initializing an existing database when the original master key is unavailable,
+/// because opening storage would otherwise silently generate a fresh `master.key`.
+fn ensure_existing_database_has_master_key(
+    storage_config: &solen_core::config::StorageConfig,
+    storage_options: &StorageOpenOptions,
+) -> Result<(), CliError> {
+    let layout = StorageLayout::from_config(storage_config);
+    let database = layout.database_path();
+    if !database.exists() {
+        return Ok(());
+    }
+    let key_file = layout.data_dir().join(MASTER_KEY_FILENAME);
+    let key_available = match &storage_options.master_key {
+        MasterKeySource::Explicit(_) => true,
+        MasterKeySource::EnvOrKeyFile => {
+            let external_env = match &storage_options.env_lookup {
+                Some(lookup) => lookup(ENV_MASTER_KEY).is_some(),
+                None => std::env::var_os(ENV_MASTER_KEY).is_some(),
+            };
+            external_env || key_file.exists()
+        }
+    };
+    if key_available {
+        return Ok(());
+    }
+    Err(CliError::MissingMasterKey {
+        database: database.to_path_buf(),
+        key_file,
+    })
 }
 
 fn build_plan(
@@ -571,17 +611,10 @@ async fn initialize_storage(
     control_secret: Option<&(String, SecretValue)>,
     storage_options: StorageOpenOptions,
 ) -> Result<InitOutcome, CliError> {
+    prepare_private_data_dir(&config.storage.data_dir)?;
     let storage =
         SolenStorage::open_with_options(&config.storage, Arc::new(SystemClock), storage_options)
             .await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            &config.storage.data_dir,
-            std::fs::Permissions::from_mode(0o700),
-        )?;
-    }
     let now = storage
         .clock()
         .now_unlocked(WaitBound::NoLock)
@@ -604,6 +637,24 @@ async fn initialize_storage(
         rule_status,
         master_key_file_present,
     })
+}
+
+/// Creates `data_dir` (and missing parents) with owner-only permissions from the start on Unix.
+fn prepare_private_data_dir(data_dir: &Path) -> Result<(), CliError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 async fn ensure_owner_rule(

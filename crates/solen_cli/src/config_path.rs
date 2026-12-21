@@ -21,7 +21,7 @@ pub(crate) fn resolve_config_path(explicit: Option<PathBuf>) -> Option<PathBuf> 
     }
 }
 
-/// How [`write_private_atomic`] publishes a prepared temporary file.
+/// How [`PreparedConfigWrite::publish`] publishes a prepared temporary file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishMode {
     /// Fail if the destination already exists.
@@ -60,21 +60,16 @@ impl Drop for TempFileGuard {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `bytes` to a sibling temporary file with owner-only (`0600`) permissions, flushes it,
-/// and publishes it atomically.
-///
-/// With [`PublishMode::Exclusive`] an existing destination is never overwritten (returns
-/// [`CliError::ConfigExists`]); with [`PublishMode::Replace`] the destination is atomically
-/// replaced.
+/// Prepares `bytes` in a private (`0600`) sibling temporary file, flushed to disk, without
+/// touching `target` until [`PreparedConfigWrite::publish`] is called.
 ///
 /// # Errors
-/// Returns [`CliError::Io`] on filesystem failure or [`CliError::ConfigExists`] when
-/// [`PublishMode::Exclusive`] finds an existing destination.
-pub(crate) fn write_private_atomic(
+/// Returns [`CliError::Io`] on filesystem failure or [`CliError::InvalidInput`] when `path`
+/// does not name a file.
+pub(crate) fn prepare_private_atomic(
     path: &Path,
     bytes: &[u8],
-    mode: PublishMode,
-) -> Result<(), CliError> {
+) -> Result<PreparedConfigWrite, CliError> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -84,7 +79,7 @@ pub(crate) fn write_private_atomic(
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    create_private_dirs(parent)?;
     let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_path = parent.join(format!(
         ".{file_name}.tmp-{}-{sequence}",
@@ -99,37 +94,105 @@ pub(crate) fn write_private_atomic(
         options.mode(0o600);
     }
     let mut file = options.open(&temp_path)?;
-    let mut guard = TempFileGuard::new(temp_path);
+    let mut guard = TempFileGuard::new(temp_path.clone());
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+    drop(guard.disarm());
+    Ok(PreparedConfigWrite {
+        temp_path: Some(temp_path),
+        target: path.to_path_buf(),
+    })
+}
 
-    if mode == PublishMode::Replace {
-        let source = guard
-            .path
-            .as_deref()
-            .ok_or_else(|| CliError::InvalidInput("temporary path missing".to_owned()))?;
-        std::fs::rename(source, path)?;
-        drop(guard.disarm());
-    } else {
-        let source = guard
-            .path
-            .as_deref()
-            .ok_or_else(|| CliError::InvalidInput("temporary path missing".to_owned()))?;
-        match std::fs::hard_link(source, path) {
-            Ok(()) => {
-                if let Some(temp) = guard.disarm() {
-                    drop(std::fs::remove_file(temp));
+fn create_private_dirs(dir: &Path) -> Result<(), CliError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+/// Staged private config file whose target is untouched until published.
+pub(crate) struct PreparedConfigWrite {
+    temp_path: Option<PathBuf>,
+    target: PathBuf,
+}
+
+impl PreparedConfigWrite {
+    /// Publishes the staged temporary file at its target using `mode`.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Io`] on filesystem failure or [`CliError::ConfigExists`] when
+    /// [`PublishMode::Exclusive`] finds an existing destination.
+    pub(crate) fn publish(mut self, mode: PublishMode) -> Result<(), CliError> {
+        let Some(source) = self.temp_path.clone() else {
+            return Err(CliError::InvalidInput(
+                "prepared config temporary path is missing".to_owned(),
+            ));
+        };
+        match mode {
+            PublishMode::Replace => {
+                std::fs::rename(&source, &self.target)?;
+                self.temp_path = None;
+            }
+            PublishMode::Exclusive => match std::fs::hard_link(&source, &self.target) {
+                Ok(()) => {
+                    std::fs::remove_file(&source)?;
+                    self.temp_path = None;
                 }
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(CliError::ConfigExists(path.to_path_buf()));
-            }
-            Err(error) => return Err(CliError::Io(error)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(CliError::ConfigExists(self.target.clone()));
+                }
+                Err(error) => return Err(CliError::Io(error)),
+            },
+        }
+        solen_storage::restrict_file_permissions_0600(&self.target)?;
+        Ok(())
+    }
+
+    /// Removes the staged temporary file without touching the target.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Io`] if the temporary file cannot be removed.
+    pub(crate) fn abort(mut self) -> Result<(), CliError> {
+        match self.temp_path.take() {
+            Some(temp) => std::fs::remove_file(temp).map_err(CliError::Io),
+            None => Ok(()),
         }
     }
-    solen_storage::restrict_file_permissions_0600(path)?;
-    Ok(())
+}
+
+impl Drop for PreparedConfigWrite {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp_path.take() {
+            // Fallback cleanup after an error was already reported; explicit callers use `abort`.
+            drop(std::fs::remove_file(temp));
+        }
+    }
+}
+
+/// Writes `bytes` to a sibling temporary file with owner-only (`0600`) permissions, flushes it,
+/// and publishes it atomically.
+///
+/// With [`PublishMode::Exclusive`] an existing destination is never overwritten (returns
+/// [`CliError::ConfigExists`]); with [`PublishMode::Replace`] the destination is atomically
+/// replaced.
+///
+/// # Errors
+/// Returns [`CliError::Io`] on filesystem failure or [`CliError::ConfigExists`] when
+/// [`PublishMode::Exclusive`] finds an existing destination.
+#[cfg(test)]
+pub(crate) fn write_private_atomic(
+    path: &Path,
+    bytes: &[u8],
+    mode: PublishMode,
+) -> Result<(), CliError> {
+    prepare_private_atomic(path, bytes)?.publish(mode)
 }
 
 #[cfg(test)]
@@ -140,7 +203,7 @@ mod tests {
     #[test]
     fn atomic_write_creates_without_overwriting_and_replaces_when_allowed() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("config.toml");
+        let target = dir.path().join("nested/conf/config.toml");
         write_private_atomic(&target, b"first\n", PublishMode::Exclusive).expect("create");
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "first\n");
         let refused = write_private_atomic(&target, b"second\n", PublishMode::Exclusive);
@@ -151,12 +214,15 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&target)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&target), 0o600);
+            assert_eq!(mode(&target.parent().expect("parent")), 0o700);
         }
     }
 

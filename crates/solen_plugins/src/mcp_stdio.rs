@@ -521,7 +521,7 @@ where
             }),
             res = timed => match res {
                 Ok(inner) => inner,
-                Err(_elapsed) => Err(SolenError::Cancelled {
+                Err(_elapsed) => Err(SolenError::Timeout {
                     component: "mcp_stdio",
                 }),
             },
@@ -529,7 +529,7 @@ where
     } else {
         match timed.await {
             Ok(inner) => inner,
-            Err(_elapsed) => Err(SolenError::Cancelled {
+            Err(_elapsed) => Err(SolenError::Timeout {
                 component: "mcp_stdio",
             }),
         }
@@ -998,7 +998,7 @@ while True:
             )
             .await
             .expect_err("hanging tool must time out");
-        assert_eq!(timed_err.kind(), ErrorKind::Cancelled);
+        assert_eq!(timed_err.kind(), ErrorKind::Timeout);
         hang_provider.shutdown().await;
 
         let (child_pid, gc_pid) = wait_for_pid_pair(&pid_file).await;

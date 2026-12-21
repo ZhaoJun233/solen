@@ -63,6 +63,7 @@ struct SnapshotEntry {
     is_dir: bool,
     len: u64,
     modified: Option<SystemTime>,
+    contents: Option<Vec<u8>>,
 }
 
 fn snapshot(root: &Path) -> Vec<SnapshotEntry> {
@@ -77,11 +78,13 @@ fn snapshot(root: &Path) -> Vec<SnapshotEntry> {
                 .expect("relative")
                 .to_string_lossy()
                 .replace('\\', "/");
+            let contents = (!meta.is_dir()).then(|| std::fs::read(&path).expect("read snapshot"));
             out.push(SnapshotEntry {
                 path: rel,
                 is_dir: meta.is_dir(),
                 len: meta.len(),
                 modified: meta.modified().ok(),
+                contents,
             });
             if meta.is_dir() {
                 walk(root, &path, out);
@@ -94,10 +97,30 @@ fn snapshot(root: &Path) -> Vec<SnapshotEntry> {
     out
 }
 
+fn remove_sidecars(data: &Path) {
+    for name in ["solen.db-wal", "solen.db-shm"] {
+        let path = data.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove sidecar");
+        }
+    }
+}
+
+fn sidecar_names(data: &Path) -> Vec<String> {
+    snapshot(data)
+        .into_iter()
+        .map(|entry| entry.path)
+        .filter(|name| name.ends_with("-wal") || name.ends_with("-shm"))
+        .collect()
+}
+
 #[test]
-fn doctor_offline_has_zero_write_side_effects_and_reports_checks() {
+fn doctor_offline_has_zero_write_side_effects_without_sidecars() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (cfg, data) = init_fixture(&tmp);
+    // Normalize the initial state: this case covers the deterministic no-sidecar baseline.
+    remove_sidecars(&data);
+    assert!(sidecar_names(&data).is_empty());
     let before = snapshot(tmp.path());
     let cfg_arg = cfg.display().to_string();
 
@@ -117,7 +140,11 @@ fn doctor_offline_has_zero_write_side_effects_and_reports_checks() {
     assert!(rendered.contains("[WARN] control_auth"), "{rendered}");
     assert!(rendered.contains("control_auth_unconfigured"), "{rendered}");
     assert!(rendered.contains("[PASS] master_key"), "{rendered}");
-    assert_eq!(snapshot(tmp.path()), before);
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor text run changed files or bytes"
+    );
 
     let json_run = solen(tmp.path())
         .args([
@@ -146,19 +173,106 @@ fn doctor_offline_has_zero_write_side_effects_and_reports_checks() {
         item.get("code") == Some(&Value::from("control_auth_unconfigured"))
             && item.get("status") == Some(&Value::from("warn"))
     }));
-    assert_eq!(snapshot(tmp.path()), before);
-
-    // The placeholder check must never create or modify database state.
-    let wal_files: Vec<String> = snapshot(&data)
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect();
-    assert!(
-        !wal_files
-            .iter()
-            .any(|name| name.ends_with("-wal") || name.ends_with("-shm")),
-        "doctor created sqlite sidecar files: {wal_files:?}"
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor json run changed files or bytes"
     );
+    assert!(
+        sidecar_names(&data).is_empty(),
+        "doctor created sqlite sidecar files: {:?}",
+        sidecar_names(&data)
+    );
+}
+
+#[tokio::test]
+async fn doctor_offline_preserves_preexisting_sqlite_sidecars_byte_for_byte() {
+    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_utils::url::CredentialedUrl;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture(&tmp);
+    remove_sidecars(&data);
+    let database_path = data.join("solen.db");
+    let db_config = DatabaseConfig {
+        url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
+        pool_size: 1,
+        retry_count: 1,
+    };
+    let db = db_config
+        .opener()
+        .open()
+        .await
+        .expect("open raw sqlite writer");
+    db.writer()
+        .execute_sql("PRAGMA journal_mode=WAL")
+        .await
+        .expect("enable wal");
+    db.writer()
+        .execute_sql("PRAGMA wal_autocheckpoint=0")
+        .await
+        .expect("disable autocheckpoint");
+    db.writer()
+        .execute_sql(
+            "INSERT INTO meta(key, value, updated_unix) VALUES('synthetic_wal_probe', '1', 0)",
+        )
+        .await
+        .expect("commit synthetic row inside WAL");
+    let wal = data.join("solen.db-wal");
+    let shm = data.join("solen.db-shm");
+    assert!(std::fs::metadata(&wal).expect("wal sidecar").len() > 0);
+    assert!(shm.exists(), "live WAL must keep its shm sidecar");
+    let before = snapshot(tmp.path());
+    let cfg_arg = cfg.display().to_string();
+
+    let text = solen(tmp.path())
+        .args(["doctor", "--offline", "--config", &cfg_arg])
+        .output()
+        .expect("doctor text with sidecars");
+    assert!(
+        text.status.success(),
+        "doctor failed: {} {}",
+        stdout_text(&text),
+        stderr_text(&text)
+    );
+    let rendered = stdout_text(&text);
+    assert!(rendered.contains("[PASS] config"), "{rendered}");
+    assert!(rendered.contains("[PASS] storage"), "{rendered}");
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor text run modified pre-existing sidecars"
+    );
+
+    let json_run = solen(tmp.path())
+        .args([
+            "doctor",
+            "--offline",
+            "--config",
+            &cfg_arg,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("doctor json with sidecars");
+    assert!(json_run.status.success());
+    let report: Value = serde_json::from_slice(&json_run.stdout).expect("doctor json body");
+    let storage_check = report
+        .get("checks")
+        .and_then(Value::as_array)
+        .expect("checks")
+        .iter()
+        .find(|item| item.get("name") == Some(&Value::from("storage")))
+        .expect("storage check");
+    assert_eq!(storage_check.get("status"), Some(&Value::from("pass")));
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor json run modified pre-existing sidecars"
+    );
+    assert!(wal.exists(), "pre-existing wal sidecar must survive");
+    assert!(shm.exists(), "pre-existing shm sidecar must survive");
+    db.close().await.expect("close raw sqlite writer");
 }
 
 #[test]
@@ -270,6 +384,103 @@ fn doctor_offline_reports_missing_and_present_stdio_mcp_paths() {
         "{rendered_ok}"
     );
     assert!(!data.exists());
+}
+
+#[tokio::test]
+async fn doctor_offline_reads_uncheckpointed_wal_schema_version_without_mutation() {
+    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_utils::url::CredentialedUrl;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture(&tmp);
+    remove_sidecars(&data);
+    let database_path = data.join("solen.db");
+    let db_config = DatabaseConfig {
+        url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
+        pool_size: 1,
+        retry_count: 1,
+    };
+    let db = db_config
+        .opener()
+        .open()
+        .await
+        .expect("open raw sqlite writer");
+    db.writer()
+        .execute_sql("PRAGMA journal_mode=WAL")
+        .await
+        .expect("enable wal");
+    db.writer()
+        .execute_sql("PRAGMA wal_autocheckpoint=0")
+        .await
+        .expect("disable autocheckpoint");
+    db.writer()
+        .execute_sql("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+        .await
+        .expect("bump schema_version inside WAL");
+    let wal_path = data.join("solen.db-wal");
+    assert!(
+        std::fs::metadata(&wal_path).expect("wal sidecar").len() > 0,
+        "uncheckpointed WAL must hold the schema_version=5 commit"
+    );
+    let before = snapshot(tmp.path());
+    let cfg_arg = cfg.display().to_string();
+
+    let json_run = solen(tmp.path())
+        .args([
+            "doctor",
+            "--offline",
+            "--config",
+            &cfg_arg,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("doctor json on WAL schema 5");
+    assert!(
+        !json_run.status.success(),
+        "schema_version=5 in WAL must fail doctor, stdout: {}",
+        stdout_text(&json_run)
+    );
+    let report: Value = serde_json::from_slice(&json_run.stdout).expect("doctor json body");
+    let storage_check = report
+        .get("checks")
+        .and_then(Value::as_array)
+        .expect("checks")
+        .iter()
+        .find(|item| item.get("name") == Some(&Value::from("storage")))
+        .expect("storage check");
+    assert_eq!(storage_check.get("status"), Some(&Value::from("fail")));
+    assert_eq!(
+        storage_check.get("code"),
+        Some(&Value::from("storage_schema_too_new"))
+    );
+    let detail = storage_check
+        .get("detail")
+        .and_then(Value::as_str)
+        .expect("detail");
+    assert!(
+        detail.contains("schema_version=5"),
+        "detail must report the observed WAL version: {detail}"
+    );
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor json run changed WAL database, sidecars, files, or mtimes"
+    );
+
+    let text_run = solen(tmp.path())
+        .args(["doctor", "--offline", "--config", &cfg_arg])
+        .output()
+        .expect("doctor text on WAL schema 5");
+    assert!(!text_run.status.success());
+    let rendered = stdout_text(&text_run);
+    assert!(rendered.contains("storage_schema_too_new"), "{rendered}");
+    assert_eq!(
+        snapshot(tmp.path()),
+        before,
+        "doctor text run changed WAL database, sidecars, files, or mtimes"
+    );
+    db.close().await.expect("close raw sqlite writer");
 }
 
 #[cfg(unix)]

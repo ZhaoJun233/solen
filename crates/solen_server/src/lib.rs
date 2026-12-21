@@ -21,6 +21,7 @@
 mod control;
 mod provider_wiring;
 mod reload;
+mod shutdown_join;
 mod startup_audit;
 mod webhooks;
 use control::{AuthSnapshot, ControlFacade};
@@ -253,17 +254,16 @@ impl PreparedServer {
 
         // Shutdown order: HTTP -> OneBot forward -> reminders/pruner -> engine -> tools -> WAL -> metrics.
         if let Some(handle) = refresh {
-            drop(handle.await);
+            shutdown_join::observe_join(handle.await, "bot_refresh");
         }
         if let Some((ob_cancel, ob_handle)) = self.onebot_forward_task {
             ob_cancel.cancel();
-            drop(ob_handle.await);
+            shutdown_join::observe_join(ob_handle.await, "onebot_forward");
         }
-
         #[cfg(feature = "reminders")]
         if let Some((rem_cancel, rem_handle)) = self.reminder_task {
             rem_cancel.cancel();
-            drop(rem_handle.await);
+            shutdown_join::observe_join(rem_handle.await, "reminder_dispatch");
         }
         if let Some(pruner) = self.budget_pruner {
             pruner.stop().await;
@@ -470,11 +470,9 @@ async fn prepare(
             .await?;
     let storage_arc = Arc::new(storage.clone());
 
-    let providers = Arc::new(provider_wiring::build_provider_router(
-        config,
-        &storage_arc,
-        Arc::clone(&time_source),
-    )?);
+    let (router, metrics) =
+        provider_wiring::build_router_and_metrics(config, &storage_arc, Arc::clone(&time_source))?;
+    let providers = Arc::new(router);
     let Adapters {
         local_channel,
         channel_router,
@@ -518,6 +516,7 @@ async fn prepare(
         onebot_channel.as_ref(),
         &hooks,
         time_source.clone(),
+        metrics,
     )
     .await
     {
@@ -789,6 +788,7 @@ async fn setup_http_plane(
     onebot_channel: Option<&Arc<OneBotV11Channel>>,
     hooks: &Webhooks,
     time_source: Arc<dyn TimeSource>,
+    metrics: MetricsProvider,
 ) -> Result<
     (
         SocketAddr,
@@ -833,11 +833,6 @@ async fn setup_http_plane(
     if let Some(binding) = &hooks.feishu {
         state = state.with_webhook(binding.channel.clone())?;
     }
-    let metrics = MetricsProvider::builder()
-        .with_prometheus()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?
-        .build()
-        .map_err(|err| ServerError::Metrics(err.to_string()))?;
     let listener = bind_tcp_listener(config.server.socket_addr()?)?;
     let local_addr = listener.local_addr()?;
     let (runtime, shutdown_token, control_state) =
@@ -872,7 +867,8 @@ fn build_engine_runtime(
         time_source,
     });
     let pacing = ReplyPacingDefaults::from_engine_settings(&config.engine);
-    let engine = EngineRuntime::with_ports(config.engine.clone(), pacing, guard, engine_ports);
+    let engine = EngineRuntime::with_ports(config.engine.clone(), pacing, guard, engine_ports)
+        .with_per_turn_max_tokens(config.budget.per_turn_max_tokens);
     let reaper_interval_secs = u64::try_from(
         config
             .engine

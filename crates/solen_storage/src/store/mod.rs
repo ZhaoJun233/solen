@@ -14,6 +14,8 @@ mod revisions;
 mod secrets;
 mod settings;
 #[cfg(test)]
+mod storage_tests;
+#[cfg(test)]
 pub(crate) use revisions::test_support;
 
 use std::collections::BTreeMap;
@@ -26,7 +28,10 @@ use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError, Ex
 use aster_forge_db_migration::ForgeMigrationsError;
 use aster_forge_utils::time::TimeSource;
 use aster_forge_utils::url::CredentialedUrl;
-use sea_orm::{ConnectOptions, DatabaseConnection, SqlxSqliteConnector, Value as SeaValue};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, DatabaseBackend, DatabaseConnection, SqlxSqliteConnector,
+    Statement, Value as SeaValue,
+};
 use solen_core::channel::ChannelKind;
 use solen_core::config::StorageConfig;
 use solen_core::error::SolenError;
@@ -175,17 +180,15 @@ impl StorageHandles {
     }
 
     async fn close(self) -> Result<(), StorageError> {
-        // Close both pools concurrently so one stuck lease cannot keep the other pool accepting
-        // new operations; each pool rejects new acquisitions as soon as its close starts.
-        let reader_fut = async move {
-            if self.split_reader {
-                self.reader.close().await.map_err(driver_close_error)
-            } else {
-                Ok(())
-            }
+        // Close the read-only reader pool before the writer pool so the read-write connection is
+        // last: `SQLite` deletes `-wal`/`-shm` on the final writer close, which fails on Windows
+        // if a reader still has the shared-memory file mapped.
+        let reader_res = if self.split_reader {
+            self.reader.close().await.map_err(driver_close_error)
+        } else {
+            Ok(())
         };
-        let writer_fut = async move { self.writer.close().await.map_err(driver_close_error) };
-        let (reader_res, writer_res) = tokio::join!(reader_fut, writer_fut);
+        let writer_res = self.writer.close().await.map_err(driver_close_error);
         reader_res?;
         writer_res
     }
@@ -281,6 +284,12 @@ impl SolenStorage {
                     aster_forge_db::DriverError::new(aster_forge_db::DriverStage::Operation, err),
                 ))));
             }
+        }
+
+        // Fail-Closed when existing ciphertext was sealed under a different key.
+        if let Err(err) = verify_existing_secret_envelopes(writer.writer(), &cipher).await {
+            let _closed = writer.close().await;
+            return Err(err);
         }
 
         let clock = Clock::new(time_source);
@@ -408,15 +417,33 @@ impl SolenStorage {
     /// Returns [`StorageError`] if checkpointing or closing either pool fails.
     pub async fn checkpoint_and_close(self) -> Result<(), StorageError> {
         self.close_gate();
+        // TRUNCATE drains and truncates the WAL so a clean single-instance shutdown leaves no
+        // uncheckpointed sidecar residue behind.
         let checkpoint_res = self
             .handles
             .writer()
-            .execute_sql("PRAGMA wal_checkpoint(PASSIVE);")
+            .execute_sql("PRAGMA wal_checkpoint(TRUNCATE);")
             .await
             .map_err(driver_op_error);
         let close_res = self.handles.close().await;
-        checkpoint_res?;
-        close_res
+        match (checkpoint_res, close_res) {
+            (Ok(_checkpointed), close) => close,
+            (Err(err), Ok(())) => {
+                aster_forge_logging::warn!(
+                    error = %err,
+                    "failed to truncate WAL checkpoint while closing storage"
+                );
+                Err(err)
+            }
+            (Err(err), Err(close_err)) => {
+                aster_forge_logging::warn!(
+                    error = %err,
+                    close_error = %close_err,
+                    "failed to truncate WAL checkpoint and close storage pools"
+                );
+                Err(err)
+            }
+        }
     }
 }
 
@@ -465,6 +492,43 @@ pub(super) async fn open_sqlite_reader_pool(
 async fn apply_pragmas(db: &DatabaseConnection, pragmas: &[&str]) -> Result<(), StorageError> {
     for pragma in pragmas {
         db.execute_sql(pragma).await.map_err(driver_op_error)?;
+    }
+    Ok(())
+}
+
+/// Verifies every pre-existing encrypted secret row under the active master key so a key
+/// mismatch fails closed when the storage opens instead of silently corrupting later writes.
+async fn verify_existing_secret_envelopes(
+    db: &DatabaseConnection,
+    cipher: &SecretCipher,
+) -> Result<(), StorageError> {
+    let table = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'secrets'",
+        ))
+        .await
+        .map_err(driver_op_error)?;
+    let Some(table) = table else {
+        return Ok(());
+    };
+    let table_count: i64 = table.try_get_by_index(0).map_err(driver_op_error)?;
+    if table_count == 0 {
+        return Ok(());
+    }
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT name, envelope FROM secrets",
+        ))
+        .await
+        .map_err(driver_op_error)?;
+    for row in rows {
+        let name: String = row.try_get_by_index(0).map_err(driver_op_error)?;
+        let envelope: String = row.try_get_by_index(1).map_err(driver_op_error)?;
+        cipher
+            .verify_existing_envelope(&name, &envelope)
+            .map_err(StorageError::Secrets)?;
     }
     Ok(())
 }
@@ -572,6 +636,11 @@ fn map_secret_err(err: SecretEnvelopeError) -> SolenError {
         SecretEnvelopeError::InvalidMasterKey(problem) => SolenError::Permanent {
             component: "storage",
             detail: problem.to_string(),
+        },
+        SecretEnvelopeError::MissingMasterKeyForExistingDatabase { .. }
+        | SecretEnvelopeError::ExistingSecretKeyMismatch { .. } => SolenError::Permanent {
+            component: "storage",
+            detail: err.to_string(),
         },
         SecretEnvelopeError::KeyFileIo { .. }
         | SecretEnvelopeError::Crypto(_)

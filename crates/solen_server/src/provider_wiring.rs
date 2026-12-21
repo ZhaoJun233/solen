@@ -3,16 +3,98 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use aster_forge_metrics::{MetricDescriptor, MetricsProvider, ProductCounter};
 use aster_forge_utils::time::TimeSource;
 use solen_core::config::SolenConfig;
-use solen_core::ports::{BudgetPruneRequest, SecretStore, TokenBudgetPort};
+use solen_core::ports::{
+    BUDGET_EXHAUSTED_CODE, BUDGET_REJECTED_CODE, BUDGET_UNBOUNDED_INPUT_CODE, BudgetMetricsPort,
+    BudgetPruneRequest, SecretStore, TokenBudgetPort,
+};
 use solen_providers::{ProviderBuildError, ProviderRouter};
 use solen_storage::SolenStorage;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::ServerError;
+
 /// Interval between expired budget-ledger prune sweeps while `solend` runs.
 const BUDGET_PRUNE_INTERVAL: Duration = Duration::from_hours(1);
+
+/// Builds the Prometheus provider together with the RFC 0004 §3.4.4 budget rejection counter.
+///
+/// # Errors
+/// Returns [`ServerError::Metrics`] when the Prometheus provider or counter registration fails.
+pub(crate) fn build_metrics() -> Result<(MetricsProvider, ServerBudgetMetrics), ServerError> {
+    let metrics = MetricsProvider::builder()
+        .with_prometheus()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?
+        .build()
+        .map_err(|err| ServerError::Metrics(err.to_string()))?;
+    let budget_metrics = ServerBudgetMetrics::register(&metrics)?;
+    Ok((metrics, budget_metrics))
+}
+
+/// Prometheus-backed [`BudgetMetricsPort`] exporting `solen_budget_rejections_total{reason=...}`.
+#[derive(Clone)]
+pub(crate) struct ServerBudgetMetrics {
+    counter: ProductCounter,
+}
+
+impl ServerBudgetMetrics {
+    /// Registers the labeled rejection counter on `metrics` and initializes known reason series.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Metrics`] when the descriptor is rejected or no handle is returned.
+    pub(crate) fn register(metrics: &MetricsProvider) -> Result<Self, ServerError> {
+        let descriptor = MetricDescriptor::counter(
+            "solen",
+            "budget_rejections",
+            "Total token budget rejections by stable reason code.",
+            &["reason"],
+        )
+        .with_unit("{rejection}");
+        let mut handles = metrics
+            .register_batch(&[descriptor])
+            .map_err(|err| ServerError::Metrics(err.to_string()))?;
+        let handle = handles.pop().ok_or_else(|| {
+            ServerError::Metrics("budget rejection metric handle missing".to_owned())
+        })?;
+        let counter = ProductCounter::from_handle(handle)
+            .map_err(|err| ServerError::Metrics(err.to_string()))?;
+        for reason in [
+            BUDGET_EXHAUSTED_CODE,
+            BUDGET_UNBOUNDED_INPUT_CODE,
+            BUDGET_REJECTED_CODE,
+        ] {
+            counter.inc(&[reason], 0);
+        }
+        Ok(Self { counter })
+    }
+}
+
+impl BudgetMetricsPort for ServerBudgetMetrics {
+    fn record_budget_rejection(&self, reason: &'static str) {
+        self.counter.inc(&[reason], 1);
+    }
+}
+
+/// Builds the live [`ProviderRouter`] and attaches the budget guard only when a daily hard limit
+/// is configured, so the default `[budget]` `None` path performs zero ledger work.
+///
+/// The `budget_metrics` handle is registered on the Prometheus provider by [`build_metrics`] and
+/// attached to every rejection recorded by the router.
+///
+/// # Errors
+/// Returns [`ServerError`] when metrics initialization or provider client construction fails.
+pub(crate) fn build_router_and_metrics(
+    config: &SolenConfig,
+    storage: &Arc<SolenStorage>,
+    time_source: Arc<dyn TimeSource>,
+) -> Result<(ProviderRouter, MetricsProvider), ServerError> {
+    let (metrics, budget_metrics) = build_metrics()?;
+    let router = build_provider_router(config, storage, time_source, budget_metrics)?;
+    Ok((router, metrics))
+}
 
 /// Builds the live [`ProviderRouter`] and attaches the budget guard only when a daily hard limit
 /// is configured, so the default `[budget]` `None` path performs zero ledger work.
@@ -23,13 +105,15 @@ pub(crate) fn build_provider_router(
     config: &SolenConfig,
     storage: &Arc<SolenStorage>,
     time_source: Arc<dyn TimeSource>,
+    budget_metrics: ServerBudgetMetrics,
 ) -> Result<ProviderRouter, ProviderBuildError> {
     let mut router = ProviderRouter::from_config(
         &config.providers,
         &config.models,
         Some(Arc::clone(storage) as Arc<dyn SecretStore>),
         time_source,
-    )?;
+    )?
+    .with_budget_metrics(Arc::new(budget_metrics));
     if config.budget.is_enabled() {
         router = router.with_budget_guard(
             Arc::clone(storage) as Arc<dyn TokenBudgetPort>,
@@ -112,4 +196,83 @@ pub(crate) fn start_pruner(
 )]
 fn now_unix(time_source: &dyn TimeSource) -> i64 {
     time_source.now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use aster_forge_metrics::MetricsProvider;
+    use solen_core::ports::{
+        BUDGET_EXHAUSTED_CODE, BUDGET_REJECTED_CODE, BUDGET_UNBOUNDED_INPUT_CODE, BudgetMetricsPort,
+    };
+
+    use super::{ServerBudgetMetrics, build_metrics};
+
+    async fn export(provider: &MetricsProvider) -> String {
+        provider
+            .export_prometheus(Duration::from_secs(5))
+            .await
+            .expect("prometheus export")
+    }
+
+    #[tokio::test]
+    async fn budget_rejection_counter_exports_series_and_increments_by_reason() {
+        let (provider, metrics) = build_metrics().expect("build metrics");
+        let initial = export(&provider).await;
+        assert!(
+            initial.contains(r#"solen_budget_rejections_total{reason="budget_exhausted"} 0"#),
+            "{initial}"
+        );
+        assert!(
+            initial.contains(r#"solen_budget_rejections_total{reason="budget_unbounded_input"} 0"#),
+            "{initial}"
+        );
+        assert!(
+            initial.contains(r#"solen_budget_rejections_total{reason="budget_rejected"} 0"#),
+            "{initial}"
+        );
+
+        metrics.record_budget_rejection(BUDGET_EXHAUSTED_CODE);
+        metrics.record_budget_rejection(BUDGET_EXHAUSTED_CODE);
+        metrics.record_budget_rejection(BUDGET_REJECTED_CODE);
+        let body = export(&provider).await;
+        assert!(
+            body.contains(r#"solen_budget_rejections_total{reason="budget_exhausted"} 2"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"solen_budget_rejections_total{reason="budget_rejected"} 1"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"solen_budget_rejections_total{reason="budget_unbounded_input"} 0"#),
+            "{body}"
+        );
+        provider
+            .shutdown(Duration::from_secs(5))
+            .await
+            .expect("shutdown metrics");
+    }
+
+    #[tokio::test]
+    async fn cloned_budget_metrics_share_the_registered_series() {
+        let provider = MetricsProvider::builder()
+            .with_prometheus()
+            .expect("prometheus builder")
+            .build()
+            .expect("metrics provider");
+        let metrics = ServerBudgetMetrics::register(&provider).expect("register counter");
+        let clone = metrics.clone();
+        clone.record_budget_rejection(BUDGET_UNBOUNDED_INPUT_CODE);
+        let body = export(&provider).await;
+        assert!(
+            body.contains(r#"solen_budget_rejections_total{reason="budget_unbounded_input"} 1"#),
+            "{body}"
+        );
+        provider
+            .shutdown(Duration::from_secs(5))
+            .await
+            .expect("shutdown metrics");
+    }
 }

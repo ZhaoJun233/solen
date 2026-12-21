@@ -81,10 +81,22 @@ pub(super) async fn finalize_turn(
             );
             let safe_message = format!("{} [trace: {trace_id}]", err.safe_user_message());
             match deliver_outbound(shared, inbound, &safe_message, cancel).await {
-                Ok(_receipt) => Ok(TurnOutcome::RepliedSafeError {
+                Ok(receipt) if receipt.is_fully_delivered() => Ok(TurnOutcome::RepliedSafeError {
                     safe_message,
                     trace_id,
                 }),
+                Ok(receipt) => {
+                    shared
+                        .safe_error_delivery_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    let status = receipt.status;
+                    aster_forge_logging::warn!(
+                        trace_id = %trace_id,
+                        status = status.as_str(),
+                        "safe error fallback delivery incomplete; reporting explicit incomplete status"
+                    );
+                    Ok(TurnOutcome::SafeErrorDeliveryIncomplete { trace_id, status })
+                }
                 Err(delivery_err) => {
                     shared
                         .safe_error_delivery_failures

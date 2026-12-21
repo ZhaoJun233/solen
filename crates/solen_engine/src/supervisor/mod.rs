@@ -24,6 +24,8 @@ mod actor;
 mod finalize;
 mod policy;
 #[cfg(test)]
+mod r2_tests;
+#[cfg(test)]
 mod tests;
 mod tool_loop;
 mod turn_state;
@@ -205,6 +207,32 @@ struct ActorSharedContext {
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     actor_deaths: Arc<AtomicU64>,
     safe_error_delivery_failures: Arc<AtomicU64>,
+    // Per-turn token ceiling shared by every LLM call in one turn; `None` disables the cap.
+    per_turn_max_tokens: Mutex<Option<u64>>,
+}
+
+impl ActorSharedContext {
+    fn configured_per_turn_max_tokens(&self) -> Option<u64> {
+        match self.per_turn_max_tokens.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => {
+                aster_forge_logging::error!(
+                    "per-turn token budget setting lock poisoned; reusing stored value"
+                );
+                *poisoned.into_inner()
+            }
+        }
+    }
+
+    fn set_per_turn_max_tokens(&self, limit: Option<u64>) {
+        match self.per_turn_max_tokens.lock() {
+            Ok(mut guard) => *guard = limit,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = limit;
+            }
+        }
+    }
 }
 
 /// Supervises per-conversation Tokio actors with bounded mailboxes, backpressure, idle eviction,
@@ -273,6 +301,7 @@ impl ConversationSupervisor {
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             actor_deaths: Arc::new(AtomicU64::new(0)),
             safe_error_delivery_failures: Arc::new(AtomicU64::new(0)),
+            per_turn_max_tokens: Mutex::new(None),
         });
         Self {
             guard,
@@ -286,6 +315,20 @@ impl ConversationSupervisor {
             dedup_prune_cancel,
             dedup_prune_task: Mutex::new(None),
         }
+    }
+
+    /// Sets the per-turn token ceiling shared by every LLM call within a single turn.
+    ///
+    /// Backward compatible builder: constructors default to `None` (no per-turn cap).
+    #[must_use]
+    pub fn with_per_turn_max_tokens(self, limit: Option<u64>) -> Self {
+        self.shared.set_per_turn_max_tokens(limit);
+        self
+    }
+
+    /// Updates the per-turn token ceiling used by turns that start after this call.
+    pub(crate) fn set_per_turn_max_tokens(&self, limit: Option<u64>) {
+        self.shared.set_per_turn_max_tokens(limit);
     }
 
     /// Prunes `inbound_dedup` rows older than `now_unix - ttl_secs` via [`IngressGuard::dedup_repo`].
@@ -707,4 +750,17 @@ fn link_cancellation(root: &CancellationToken, caller: CancellationToken) -> Lin
 )]
 pub(crate) fn read_now_unix(source: &dyn TimeSource) -> i64 {
     source.now().timestamp()
+}
+
+impl crate::EngineRuntime {
+    /// Sets the per-turn token ceiling shared by every LLM call within a single turn.
+    ///
+    /// Backward compatible builder: [`crate::EngineRuntime::with_ports`] defaults to `None`.
+    #[must_use]
+    pub fn with_per_turn_max_tokens(self, limit: Option<u64>) -> Self {
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.set_per_turn_max_tokens(limit);
+        }
+        self
+    }
 }
