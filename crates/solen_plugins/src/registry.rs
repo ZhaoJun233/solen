@@ -12,7 +12,7 @@ use solen_core::config::ToolsConfig;
 use solen_core::error::SolenError;
 use solen_core::policy::{
     PrincipalRole, RbacAuditRecord, RbacAuditStage, ToolAccessDecision, ToolAccessRequest,
-    ToolMutability, evaluate_tool_access,
+    ToolMutability, ToolVerification, evaluate_tool_access,
 };
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES,
@@ -273,6 +273,7 @@ impl ToolRegistry {
             direct_allowlist: auth.direct_allowlist,
             tool_mutability: entry.spec.mutability,
             tool_grant: auth.tool_grant,
+            tool_verification: ToolVerification::Verified,
         }) != ToolAccessDecision::Allow
         {
             return Err(execution_denial(

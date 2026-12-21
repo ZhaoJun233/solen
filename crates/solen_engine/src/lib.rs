@@ -1291,6 +1291,7 @@ mod tests {
             | TurnOutcome::Suppressed(_)
             | TurnOutcome::DroppedBackpressure
             | TurnOutcome::SafeErrorDeliveryFailed { .. }
+            | TurnOutcome::SafeErrorDeliveryIncomplete { .. }
             | TurnOutcome::Cancelled => panic!("expected RepliedSafeError, got {err_outcome:?}"),
         }
         err_engine.shutdown(Duration::from_secs(2)).await;
@@ -1376,7 +1377,6 @@ mod tests {
         assert!(matches!(r2, TurnOutcome::Replied { .. }));
 
         engine.shutdown(Duration::from_secs(2)).await;
-
         let key = ConversationKey::parse("local:sum1").expect("key");
         let summary = repos
             .get_summary(&key)

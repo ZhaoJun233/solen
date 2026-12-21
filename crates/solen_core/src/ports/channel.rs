@@ -113,6 +113,24 @@ pub enum DeliveryStatus {
     Uncertain,
 }
 
+impl DeliveryStatus {
+    /// Returns `true` only when every outbound chunk was confirmed accepted by the platform.
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Delivered)
+    }
+
+    /// Returns the stable `snake_case` machine identifier for logs and metrics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::PartialDelivered => "partial_delivered",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
 /// Structured delivery receipt returned by [`ChannelOutboundPort::send_with_receipt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundDeliveryReceipt {
@@ -124,6 +142,14 @@ pub struct OutboundDeliveryReceipt {
     pub message_ids: Vec<String>,
     /// Exact text actually accepted by the platform (reflecting link stripping, truncation, or partial send).
     pub delivered_text: String,
+}
+
+impl OutboundDeliveryReceipt {
+    /// Returns `true` only when this receipt confirms complete platform delivery.
+    #[must_use]
+    pub const fn is_fully_delivered(&self) -> bool {
+        self.status.is_complete()
+    }
 }
 
 /// Channel outbound delivery port implemented by `solen_channels`.
@@ -448,5 +474,35 @@ impl std::fmt::Debug for WebhookResponse {
             .field("status", &self.status)
             .field("body_len", &self.body.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeliveryStatus, OutboundDeliveryReceipt};
+
+    fn receipt(status: DeliveryStatus) -> OutboundDeliveryReceipt {
+        OutboundDeliveryReceipt {
+            status,
+            primary_message_id: None,
+            message_ids: Vec::new(),
+            delivered_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_delivered_status_counts_as_complete() {
+        assert!(DeliveryStatus::Delivered.is_complete());
+        assert!(!DeliveryStatus::PartialDelivered.is_complete());
+        assert!(!DeliveryStatus::Uncertain.is_complete());
+        assert_eq!(DeliveryStatus::Delivered.as_str(), "delivered");
+        assert_eq!(
+            DeliveryStatus::PartialDelivered.as_str(),
+            "partial_delivered"
+        );
+        assert_eq!(DeliveryStatus::Uncertain.as_str(), "uncertain");
+        assert!(receipt(DeliveryStatus::Delivered).is_fully_delivered());
+        assert!(!receipt(DeliveryStatus::PartialDelivered).is_fully_delivered());
+        assert!(!receipt(DeliveryStatus::Uncertain).is_fully_delivered());
     }
 }

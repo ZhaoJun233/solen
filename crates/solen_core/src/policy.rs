@@ -74,6 +74,15 @@ pub enum ToolGrant {
     NotGranted,
 }
 
+/// Whether the requested tool name resolved to a verified entry in the active tool catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolVerification {
+    /// Tool name resolved to a verified catalog entry with known mutability.
+    Verified,
+    /// Tool name could not be verified; callers must never infer read or write capability.
+    Unverified,
+}
+
 /// Input parameters for evaluating a single tool invocation against Solen's RBAC policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolAccessRequest<'a> {
@@ -89,6 +98,8 @@ pub struct ToolAccessRequest<'a> {
     pub tool_mutability: ToolMutability,
     /// Whether the tool is explicitly enabled for this scope.
     pub tool_grant: ToolGrant,
+    /// Whether the tool name was verified against the active catalog.
+    pub tool_verification: ToolVerification,
 }
 
 /// Machine-readable reason why a tool request was denied.
@@ -97,6 +108,8 @@ pub struct ToolAccessRequest<'a> {
 pub enum ToolDenyReason {
     /// Principal is explicitly blocked.
     BlockedPrincipal,
+    /// Tool name could not be verified against the active catalog (Fail-Closed).
+    UnverifiedTool,
     /// Mutating tools are never permitted inside the isolated `official:` trust domain.
     OfficialDomainMutatingForbidden,
     /// Read-only tools inside `official:` require an explicit allowlist grant.
@@ -124,6 +137,10 @@ pub fn evaluate_tool_access(request: &ToolAccessRequest<'_>) -> ToolAccessDecisi
     }
 
     if request.conversation_key.is_official() {
+        // Never infer mutability for an unknown tool inside the official domain.
+        if request.tool_verification == ToolVerification::Unverified {
+            return ToolAccessDecision::Deny(ToolDenyReason::UnverifiedTool);
+        }
         if request.tool_mutability == ToolMutability::Mutating {
             return ToolAccessDecision::Deny(ToolDenyReason::OfficialDomainMutatingForbidden);
         }
@@ -135,7 +152,9 @@ pub fn evaluate_tool_access(request: &ToolAccessRequest<'_>) -> ToolAccessDecisi
         };
     }
 
-    if request.tool_grant == ToolGrant::NotGranted {
+    if request.tool_grant == ToolGrant::NotGranted
+        || request.tool_verification == ToolVerification::Unverified
+    {
         return ToolAccessDecision::Deny(ToolDenyReason::ToolNotGranted);
     }
 
@@ -170,6 +189,7 @@ impl ToolDenyReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BlockedPrincipal => "blocked_principal",
+            Self::UnverifiedTool => "unverified_tool",
             Self::OfficialDomainMutatingForbidden => "official_domain_mutating_forbidden",
             Self::OfficialDomainRequiresExplicitGrant => "official_domain_requires_explicit_grant",
             Self::ToolNotGranted => "tool_not_granted",
@@ -413,7 +433,7 @@ impl RbacAuditRecord {
 mod tests {
     use super::{
         ChatVisibility, DirectAllowlist, PrincipalRole, ToolAccessDecision, ToolAccessRequest,
-        ToolDenyReason, ToolGrant, ToolMutability, evaluate_tool_access,
+        ToolDenyReason, ToolGrant, ToolMutability, ToolVerification, evaluate_tool_access,
     };
     use crate::channel::ConversationKey;
 
@@ -427,6 +447,7 @@ mod tests {
             direct_allowlist: DirectAllowlist::Allowlisted,
             tool_mutability: ToolMutability::ReadOnly,
             tool_grant: ToolGrant::ExplicitlyAllowed,
+            tool_verification: ToolVerification::Verified,
         });
         assert_eq!(
             decision,
@@ -445,6 +466,7 @@ mod tests {
             direct_allowlist: DirectAllowlist::Allowlisted,
             tool_mutability: ToolMutability::Mutating,
             tool_grant: ToolGrant::ExplicitlyAllowed,
+            tool_verification: ToolVerification::Verified,
         });
         assert_eq!(
             mutating,
@@ -458,6 +480,7 @@ mod tests {
             direct_allowlist: DirectAllowlist::NotAllowlisted,
             tool_mutability: ToolMutability::ReadOnly,
             tool_grant: ToolGrant::NotGranted,
+            tool_verification: ToolVerification::Verified,
         });
         assert_eq!(
             ungranted_read,
@@ -471,8 +494,62 @@ mod tests {
             direct_allowlist: DirectAllowlist::NotAllowlisted,
             tool_mutability: ToolMutability::ReadOnly,
             tool_grant: ToolGrant::ExplicitlyAllowed,
+            tool_verification: ToolVerification::Verified,
         });
         assert_eq!(granted_read, ToolAccessDecision::Allow);
+    }
+
+    #[test]
+    fn official_domain_unverified_tool_never_assumes_mutating_reason() {
+        let official = ConversationKey::parse("official:group:10001").expect("official key");
+        for role in [
+            PrincipalRole::Owner,
+            PrincipalRole::Admin,
+            PrincipalRole::Member,
+        ] {
+            let decision = evaluate_tool_access(&ToolAccessRequest {
+                conversation_key: &official,
+                role,
+                chat_visibility: ChatVisibility::Group,
+                direct_allowlist: DirectAllowlist::NotAllowlisted,
+                tool_mutability: ToolMutability::Mutating,
+                tool_grant: ToolGrant::NotGranted,
+                tool_verification: ToolVerification::Unverified,
+            });
+            assert_eq!(
+                decision,
+                ToolAccessDecision::Deny(ToolDenyReason::UnverifiedTool)
+            );
+        }
+        assert_eq!(ToolDenyReason::UnverifiedTool.as_str(), "unverified_tool");
+
+        let group = ConversationKey::parse("group:10001").expect("group key");
+        let ungranted_unverified = evaluate_tool_access(&ToolAccessRequest {
+            conversation_key: &group,
+            role: PrincipalRole::Member,
+            chat_visibility: ChatVisibility::Group,
+            direct_allowlist: DirectAllowlist::NotAllowlisted,
+            tool_mutability: ToolMutability::Mutating,
+            tool_grant: ToolGrant::NotGranted,
+            tool_verification: ToolVerification::Unverified,
+        });
+        assert_eq!(
+            ungranted_unverified,
+            ToolAccessDecision::Deny(ToolDenyReason::ToolNotGranted)
+        );
+        let granted_unverified = evaluate_tool_access(&ToolAccessRequest {
+            conversation_key: &group,
+            role: PrincipalRole::Owner,
+            chat_visibility: ChatVisibility::Direct,
+            direct_allowlist: DirectAllowlist::Allowlisted,
+            tool_mutability: ToolMutability::ReadOnly,
+            tool_grant: ToolGrant::ExplicitlyAllowed,
+            tool_verification: ToolVerification::Unverified,
+        });
+        assert_eq!(
+            granted_unverified,
+            ToolAccessDecision::Deny(ToolDenyReason::ToolNotGranted)
+        );
     }
 
     #[test]
@@ -489,6 +566,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::NotAllowlisted,
                 tool_mutability: ToolMutability::Mutating,
                 tool_grant: ToolGrant::ExplicitlyAllowed,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Allow
         );
@@ -502,6 +580,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::NotAllowlisted,
                 tool_mutability: ToolMutability::ReadOnly,
                 tool_grant: ToolGrant::NotGranted,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Deny(ToolDenyReason::ToolNotGranted)
         );
@@ -515,6 +594,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::NotAllowlisted,
                 tool_mutability: ToolMutability::ReadOnly,
                 tool_grant: ToolGrant::ExplicitlyAllowed,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Allow
         );
@@ -526,6 +606,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::NotAllowlisted,
                 tool_mutability: ToolMutability::Mutating,
                 tool_grant: ToolGrant::ExplicitlyAllowed,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Deny(ToolDenyReason::MutatingRequiresElevatedRole)
         );
@@ -539,6 +620,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::NotAllowlisted,
                 tool_mutability: ToolMutability::Mutating,
                 tool_grant: ToolGrant::ExplicitlyAllowed,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Deny(ToolDenyReason::MutatingRequiresElevatedRole)
         );
@@ -550,6 +632,7 @@ mod tests {
                 direct_allowlist: DirectAllowlist::Allowlisted,
                 tool_mutability: ToolMutability::Mutating,
                 tool_grant: ToolGrant::ExplicitlyAllowed,
+                tool_verification: ToolVerification::Verified,
             }),
             ToolAccessDecision::Allow
         );

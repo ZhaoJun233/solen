@@ -579,6 +579,13 @@ async fn execute_single_chat_turn(
         TurnOutcome::SafeErrorDeliveryFailed { trace_id } => {
             writeln!(out, "[error delivery failed] [trace: {trace_id}]")?;
         }
+        TurnOutcome::SafeErrorDeliveryIncomplete { trace_id, status } => {
+            writeln!(
+                out,
+                "[error delivery incomplete: {}] [trace: {trace_id}]",
+                status.as_str()
+            )?;
+        }
         TurnOutcome::Cancelled => {
             writeln!(out, "[cancelled]")?;
         }

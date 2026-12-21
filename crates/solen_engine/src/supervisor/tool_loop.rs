@@ -8,7 +8,8 @@ use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::policy::{
     ChatVisibility, DirectAllowlist, PrincipalRole, RbacAuditRecord, RbacAuditStage,
-    ToolAccessDecision, ToolAccessRequest, ToolGrant, ToolMutability, evaluate_tool_access,
+    ToolAccessDecision, ToolAccessRequest, ToolGrant, ToolMutability, ToolVerification,
+    evaluate_tool_access,
 };
 use solen_core::ports::{
     CancelTokenPort, LlmMessage, LlmResponse, LlmStreamSink, LlmToolCall, MAX_TOOL_OUTPUT_BYTES,
@@ -85,6 +86,11 @@ pub(super) fn precheck_tool_call(
         direct_allowlist: context.direct_allowlist,
         tool_mutability: mutability,
         tool_grant: grant,
+        tool_verification: if verified.is_some() {
+            ToolVerification::Verified
+        } else {
+            ToolVerification::Unverified
+        },
     });
     match decision {
         ToolAccessDecision::Allow => PrecheckDecision::Allow(ToolAuthorizationContext {

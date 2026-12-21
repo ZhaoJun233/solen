@@ -167,6 +167,7 @@ pub fn text_request() -> LlmRequest {
         )],
         tools: Vec::new(),
         max_output_tokens: Some(64),
+        turn_budget: None,
     }
 }
 

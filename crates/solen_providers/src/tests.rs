@@ -311,6 +311,7 @@ fn multimodal_request(alias: &str) -> LlmRequest {
         ],
         tools: Vec::new(),
         max_output_tokens: Some(128),
+        turn_budget: None,
     }
 }
 

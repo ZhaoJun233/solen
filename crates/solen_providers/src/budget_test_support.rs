@@ -349,6 +349,7 @@ pub(crate) fn text_request(max_output_tokens: Option<u32>) -> LlmRequest {
         )],
         tools: Vec::new(),
         max_output_tokens,
+        turn_budget: None,
     }
 }
 
@@ -367,6 +368,7 @@ pub(crate) fn image_request() -> LlmRequest {
         )],
         tools: Vec::new(),
         max_output_tokens: Some(64),
+        turn_budget: None,
     }
 }
 

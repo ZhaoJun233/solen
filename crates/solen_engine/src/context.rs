@@ -191,6 +191,7 @@ pub async fn assemble_context(
             messages,
             tools: visible_tools,
             max_output_tokens: None,
+            turn_budget: None,
         },
         estimated_tokens: used_tokens,
         summary_covered_until_id,
@@ -281,6 +282,7 @@ pub async fn maybe_compact_summary(
         )],
         tools: Vec::new(),
         max_output_tokens: Some(512),
+        turn_budget: None,
     };
 
     match llm.complete_stream(&request, None, cancel).await {

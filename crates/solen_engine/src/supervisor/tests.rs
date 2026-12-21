@@ -249,6 +249,7 @@ async fn safe_error_delivery_failure_is_explicit_and_counted() {
         | TurnOutcome::Suppressed(_)
         | TurnOutcome::DroppedBackpressure
         | TurnOutcome::RepliedSafeError { .. }
+        | TurnOutcome::SafeErrorDeliveryIncomplete { .. }
         | TurnOutcome::Cancelled => panic!("expected SafeErrorDeliveryFailed"),
     }
     assert_eq!(channel.attempts.load(Ordering::Acquire), 1);
@@ -301,6 +302,7 @@ async fn turn_timeout_returns_timeout_safe_fallback_not_cancellation() {
         | TurnOutcome::Suppressed(_)
         | TurnOutcome::DroppedBackpressure
         | TurnOutcome::SafeErrorDeliveryFailed { .. }
+        | TurnOutcome::SafeErrorDeliveryIncomplete { .. }
         | TurnOutcome::Cancelled => panic!("expected RepliedSafeError for turn timeout"),
     }
     assert_eq!(supervisor.safe_error_delivery_failure_count(), 0);

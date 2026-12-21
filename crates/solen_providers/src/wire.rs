@@ -935,6 +935,7 @@ mod tests {
             ],
             tools: Vec::new(),
             max_output_tokens: Some(256),
+            turn_budget: None,
         }
     }
 
@@ -978,7 +979,6 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("call_42")
         );
-
         let anthropic = encode_request(
             ProviderProtocol::Anthropic,
             "https://example.com/v1",
@@ -1085,6 +1085,7 @@ mod tests {
             ],
             tools: Vec::new(),
             max_output_tokens: Some(256),
+            turn_budget: None,
         };
 
         // Anthropic: strictly ["user", "assistant", "user"] with 2 tool_result blocks + object inputs.
@@ -1123,7 +1124,6 @@ mod tests {
             .and_then(serde_json::Value::as_array)
             .expect("coalesced tool_result blocks");
         assert_eq!(a_res_blocks.len(), 2);
-
         // Gemini: strictly ["user", "model", "user"] with 2 functionResponse parts + object args.
         let gem = encode_request(
             ProviderProtocol::Gemini,

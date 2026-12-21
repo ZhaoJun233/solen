@@ -6,7 +6,7 @@ use solen_core::channel::ConversationKey;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::policy::{
     DirectAllowlist, PrincipalRole, ToolAccessDecision, ToolAccessRequest, ToolGrant,
-    evaluate_tool_access,
+    ToolVerification, evaluate_tool_access,
 };
 use solen_core::ports::{
     AccessRule, ConversationRecord, ConversationRepo, InboundMessage, ToolSpec,
@@ -359,6 +359,7 @@ pub(super) fn visible_tools_for_turn(
             direct_allowlist,
             tool_mutability: spec.mutability,
             tool_grant: grant,
+            tool_verification: ToolVerification::Verified,
         }) == ToolAccessDecision::Allow
     });
     (version, specs)

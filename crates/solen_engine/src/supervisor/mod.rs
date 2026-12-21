@@ -13,8 +13,8 @@ use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::policy::{ChatVisibility, PrincipalRole};
 use solen_core::ports::{
-    BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRepo, InboundMessage,
-    LlmProviderPort, LlmStreamSink, MemoryRepo, ToolRegistryPort,
+    BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRepo, DeliveryStatus,
+    InboundMessage, LlmProviderPort, LlmStreamSink, MemoryRepo, ToolRegistryPort,
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -96,6 +96,14 @@ pub enum TurnOutcome {
     SafeErrorDeliveryFailed {
         /// Anonymous diagnostic trace identifier.
         trace_id: String,
+    },
+    /// Safe error fallback reached the channel but delivery did not complete (`PartialDelivered`
+    /// or `Uncertain`); callers must not report it as delivered or resend blindly.
+    SafeErrorDeliveryIncomplete {
+        /// Anonymous diagnostic trace identifier.
+        trace_id: String,
+        /// Delivery certainty reported by the channel adapter.
+        status: DeliveryStatus,
     },
     /// Turn was cancelled due to caller abort or runtime shutdown.
     Cancelled,

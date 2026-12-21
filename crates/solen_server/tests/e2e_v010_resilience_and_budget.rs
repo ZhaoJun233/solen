@@ -537,6 +537,7 @@ async fn actor_panic_self_heals_and_safe_error_delivery_failure_is_explicit() {
         | TurnOutcome::Suppressed(_)
         | TurnOutcome::DroppedBackpressure
         | TurnOutcome::RepliedSafeError { .. }
+        | TurnOutcome::SafeErrorDeliveryIncomplete { .. }
         | TurnOutcome::Cancelled => panic!("expected SafeErrorDeliveryFailed"),
     }
     assert_eq!(failing.attempts.load(Ordering::Acquire), 1);

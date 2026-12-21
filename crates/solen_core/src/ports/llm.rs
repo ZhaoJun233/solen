@@ -1,11 +1,12 @@
 //! LLM request/response DTOs, streaming sink contract, and provider port.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{BoxFuture, CancelTokenPort, ToolSpec, VisionCapability};
+use super::{BoxFuture, CancelTokenPort, ToolSpec, TurnBudgetTracker, VisionCapability};
 use crate::content::ContentBlock;
 use crate::error::SolenError;
 
@@ -71,7 +72,7 @@ impl LlmMessage {
 }
 
 /// Model completion request dispatched across Layer 1 `solen_providers`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
     /// Logical model alias (for example `default`, `fast`, `vision`).
     pub model_alias: String,
@@ -81,7 +82,22 @@ pub struct LlmRequest {
     pub tools: Vec<ToolSpec>,
     /// Optional maximum output tokens.
     pub max_output_tokens: Option<u32>,
+    /// Shared per-turn budget ledger; every LLM call and candidate retry in one turn shares the
+    /// same tracker so `per_turn_max_tokens` holds across calls. Not serialized on the wire.
+    #[serde(skip)]
+    pub turn_budget: Option<Arc<TurnBudgetTracker>>,
 }
+
+impl PartialEq for LlmRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.model_alias == other.model_alias
+            && self.messages == other.messages
+            && self.tools == other.tools
+            && self.max_output_tokens == other.max_output_tokens
+    }
+}
+
+impl Eq for LlmRequest {}
 
 /// Tool call emitted by an LLM response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +289,9 @@ pub trait LlmProviderPort: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{LlmStreamEvent, LlmStreamSink, StreamDeltaState, TokenUsage};
+    use super::{
+        LlmRequest, LlmStreamEvent, LlmStreamSink, StreamDeltaState, TokenUsage, TurnBudgetTracker,
+    };
 
     #[derive(Default)]
     struct RecordingSink {
@@ -333,5 +351,21 @@ mod tests {
         assert!(!state.delivered_visible_delta());
         state.note_event(&LlmStreamEvent::TextDelta("x".to_owned()));
         assert!(state.delivered_visible_delta());
+    }
+
+    #[test]
+    fn turn_budget_is_skipped_in_serde_and_ignored_in_request_equality() {
+        let request = LlmRequest {
+            model_alias: "default".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            turn_budget: Some(std::sync::Arc::new(TurnBudgetTracker::new(Some(64)))),
+        };
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert!(json.get("turn_budget").is_none());
+        let decoded: LlmRequest = serde_json::from_value(json).expect("deserialize");
+        assert!(decoded.turn_budget.is_none());
+        assert_eq!(decoded, request);
     }
 }
