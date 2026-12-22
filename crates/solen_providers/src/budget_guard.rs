@@ -18,6 +18,7 @@ use solen_core::ports::{
     BudgetReleaseRequest, BudgetReserveOutcome, BudgetReserveRequest, BudgetSettleOutcome,
     BudgetSettleRequest, TokenBudgetPort, TurnBudgetTracker,
 };
+use tokio::sync::oneshot;
 
 /// Fixed structural allowance per request so serialized JSON framing is never undercounted.
 const STRUCTURAL_TOKENS_FIXED: u64 = 64;
@@ -89,10 +90,13 @@ impl TurnBudgetState {
 }
 
 /// Successful ledger admission for one upstream attempt.
-#[derive(Debug, Clone)]
+///
+/// Until a [`PendingSettlement`] claims it, dropping the admission releases the freshly created
+/// reservation and refunds the turn tracker because the request never left the router.
 pub(crate) struct BudgetAdmission {
     attempt_id: BudgetAttemptId,
     reserved_tokens: u64,
+    unclaimed: Option<UnclaimedReservation>,
 }
 
 impl BudgetAdmission {
@@ -104,6 +108,173 @@ impl BudgetAdmission {
     /// Reservation upper bound recorded in the ledger.
     pub(crate) fn reserved_tokens(&self) -> u64 {
         self.reserved_tokens
+    }
+}
+
+/// Releases a fresh reservation (and its turn charge) unless a settlement claims it in time.
+struct UnclaimedReservation {
+    port: Arc<dyn TokenBudgetPort>,
+    attempt_id: BudgetAttemptId,
+    provider_id: String,
+    now_unix: i64,
+    reserved_tokens: u64,
+    turn: Option<TurnBudgetState>,
+    armed: bool,
+}
+
+impl UnclaimedReservation {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnclaimedReservation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        spawn_release_reservation(
+            Arc::clone(&self.port),
+            self.attempt_id.clone(),
+            self.provider_id.clone(),
+            self.now_unix,
+            self.turn.take(),
+            self.reserved_tokens,
+        );
+    }
+}
+
+/// Wrapper crossing the cancellation-safe reservation channel.
+///
+/// If the caller drops its future before claiming an `Ok(Reserved)` outcome, `Drop` releases the
+/// committed row instead of stranding quota. Non-`Reserved` outcomes are never released.
+struct ReservationReceipt {
+    port: Arc<dyn TokenBudgetPort>,
+    provider_id: String,
+    now_unix: i64,
+    result: Option<Result<BudgetReserveOutcome, SolenError>>,
+}
+
+impl ReservationReceipt {
+    fn claim(mut self) -> Result<BudgetReserveOutcome, SolenError> {
+        match self.result.take() {
+            Some(result) => result,
+            None => Err(SolenError::Internal {
+                component: "providers",
+                detail: "token budget reservation receipt missing result".to_owned(),
+            }),
+        }
+    }
+
+    async fn release_unclaimed(mut self) {
+        if let Some(Ok(BudgetReserveOutcome::Reserved { attempt_id, .. })) = self.result.take()
+            && release_reservation(&self.port, &attempt_id, &self.provider_id, self.now_unix).await
+        {
+            aster_forge_logging::debug!(
+                provider = %self.provider_id,
+                "released unclaimed token budget reservation after caller cancellation"
+            );
+        }
+    }
+}
+
+impl Drop for ReservationReceipt {
+    fn drop(&mut self) {
+        if let Some(Ok(BudgetReserveOutcome::Reserved { attempt_id, .. })) = self.result.take() {
+            spawn_release_reservation(
+                Arc::clone(&self.port),
+                attempt_id,
+                self.provider_id.clone(),
+                self.now_unix,
+                None,
+                0,
+            );
+        }
+    }
+}
+
+/// Runs `reserve_attempt` in a detached task so cancellation cannot lose its committed outcome.
+async fn reserve_cancellation_safe(
+    port: Arc<dyn TokenBudgetPort>,
+    request: BudgetReserveRequest,
+    now_unix: i64,
+) -> Result<BudgetReserveOutcome, SolenError> {
+    let (sender, receiver) = oneshot::channel();
+    let task_port = Arc::clone(&port);
+    let provider_id = request.provider_id.clone();
+    drop(tokio::spawn(async move {
+        let result = task_port.reserve_attempt(&request).await;
+        let receipt = ReservationReceipt {
+            port: Arc::clone(&task_port),
+            provider_id,
+            now_unix,
+            result: Some(result),
+        };
+        if let Err(receipt) = sender.send(receipt) {
+            // Caller future was cancelled before delivery, so nothing was sent upstream.
+            receipt.release_unclaimed().await;
+        }
+    }));
+    let receipt = receiver.await.map_err(|_closed| SolenError::Internal {
+        component: "providers",
+        detail: "token budget reservation task ended without a result".to_owned(),
+    })?;
+    receipt.claim()
+}
+
+fn spawn_release_reservation(
+    port: Arc<dyn TokenBudgetPort>,
+    attempt_id: BudgetAttemptId,
+    provider_id: String,
+    now_unix: i64,
+    turn: Option<TurnBudgetState>,
+    reserved_tokens: u64,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // Without a runtime the reservation stays counted, which is Fail-Closed.
+        aster_forge_logging::error!(
+            provider = %provider_id,
+            "unclaimed token budget reservation dropped without runtime; reservation stays counted"
+        );
+        return;
+    };
+    drop(handle.spawn(async move {
+        let released = release_reservation(&port, &attempt_id, &provider_id, now_unix).await;
+        if released && let Some(turn) = turn {
+            turn.release_unspent(reserved_tokens);
+        }
+    }));
+}
+
+async fn release_reservation(
+    port: &Arc<dyn TokenBudgetPort>,
+    attempt_id: &BudgetAttemptId,
+    provider_id: &str,
+    now_unix: i64,
+) -> bool {
+    let request = BudgetReleaseRequest {
+        attempt_id: attempt_id.clone(),
+        now_unix,
+    };
+    match port.release_attempt(&request).await {
+        Ok(
+            BudgetReleaseOutcome::Released { .. } | BudgetReleaseOutcome::AlreadyRecorded { .. },
+        ) => true,
+        Ok(BudgetReleaseOutcome::NotFound { .. }) => {
+            aster_forge_logging::warn!(
+                provider = %provider_id,
+                "abandoned token budget reservation release found no ledger row"
+            );
+            false
+        }
+        Err(err) => {
+            aster_forge_logging::warn!(
+                provider = %provider_id,
+                error_kind = err.kind().as_str(),
+                "abandoned token budget reservation release failed; reservation stays counted"
+            );
+            false
+        }
     }
 }
 
@@ -189,9 +360,8 @@ impl BudgetGuard {
             trace_id: None,
             now_unix,
         };
-        let outcome = self
-            .port
-            .reserve_attempt(&reserve_request)
+        let attempt_id = reserve_request.attempt_id.clone();
+        let outcome = reserve_cancellation_safe(Arc::clone(&self.port), reserve_request, now_unix)
             .await
             .map_err(|err| {
                 aster_forge_logging::error!(
@@ -201,12 +371,23 @@ impl BudgetGuard {
                 );
                 budget_denied(BUDGET_REJECTED_CODE)
             })?;
-        match &outcome {
+        let rejection = outcome.rejection_code();
+        match outcome {
             BudgetReserveOutcome::Reserved { .. } => {
                 charge.armed = false;
-                Ok(BudgetAdmission {
-                    attempt_id: reserve_request.attempt_id,
+                let unclaimed = UnclaimedReservation {
+                    port: Arc::clone(&self.port),
+                    attempt_id: attempt_id.clone(),
+                    provider_id: provider_id.to_owned(),
+                    now_unix,
                     reserved_tokens,
+                    turn: Some(turn.clone()),
+                    armed: true,
+                };
+                Ok(BudgetAdmission {
+                    attempt_id,
+                    reserved_tokens,
+                    unclaimed: Some(unclaimed),
                 })
             }
             BudgetReserveOutcome::AlreadyRecorded { .. } => {
@@ -220,7 +401,7 @@ impl BudgetGuard {
                 Err(budget_denied(BUDGET_REJECTED_CODE))
             }
             BudgetReserveOutcome::Exhausted { .. } => {
-                let reason = outcome.rejection_code().unwrap_or(BUDGET_REJECTED_CODE);
+                let reason = rejection.unwrap_or(BUDGET_REJECTED_CODE);
                 aster_forge_logging::warn!(
                     provider = %provider_id,
                     reason,
@@ -328,10 +509,18 @@ pub(crate) struct PendingSettlement {
 impl PendingSettlement {
     pub(crate) fn new(
         guard: BudgetGuard,
-        admission: &BudgetAdmission,
+        admission: &mut BudgetAdmission,
         time_source: Arc<dyn TimeSource>,
         turn: Option<TurnBudgetState>,
     ) -> Self {
+        let mut turn = turn;
+        if let Some(mut unclaimed) = admission.unclaimed.take() {
+            // The settlement owns the reservation from here on; never release it on this drop.
+            unclaimed.disarm();
+            if turn.is_none() {
+                turn = unclaimed.turn.take();
+            }
+        }
         Self {
             guard,
             attempt_id: admission.attempt_id().clone(),

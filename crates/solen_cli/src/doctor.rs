@@ -329,53 +329,63 @@ fn check_permissions(
     let mut examined: usize = 0;
     let mut violations: Vec<String> = Vec::new();
     let data_dir = &config.storage.data_dir;
-    if let Ok(meta) = std::fs::metadata(data_dir) {
-        examined = examined.saturating_add(1);
-        if !meta.is_dir() {
-            violations.push("data_dir is not a directory".to_owned());
-        } else {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                violations.push(format!(
-                    "data_dir mode {mode:04o} allows group/other access (expected 0700)"
-                ));
+    match std::fs::metadata(data_dir) {
+        Ok(meta) => {
+            examined = examined.saturating_add(1);
+            if !meta.is_dir() {
+                violations.push("data_dir is not a directory".to_owned());
+            } else {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    violations.push(format!(
+                        "data_dir mode {mode:04o} allows group/other access (expected 0700)"
+                    ));
+                }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            violations.push(format!("data_dir metadata failed: {error}"));
+        }
     }
-    if let Some(path) = config_path
-        && path.is_file()
-    {
+    if let Some(path) = config_path {
         inspect_private_file(path, "config", &mut examined, &mut violations);
     }
     let key_path = data_dir.join(MASTER_KEY_FILENAME);
-    if key_path.is_file() {
-        inspect_private_file(
-            &key_path,
-            MASTER_KEY_FILENAME,
-            &mut examined,
-            &mut violations,
-        );
-    }
+    inspect_private_file(
+        &key_path,
+        MASTER_KEY_FILENAME,
+        &mut examined,
+        &mut violations,
+    );
     let db_path = config.storage.database_path();
-    if db_path.is_file() {
-        inspect_private_file(&db_path, "solen.db", &mut examined, &mut violations);
-    }
+    inspect_private_file(&db_path, "solen.db", &mut examined, &mut violations);
     let lock_path = data_dir.join("solen.lock");
-    if lock_path.is_file() {
-        inspect_private_file(&lock_path, "solen.lock", &mut examined, &mut violations);
-    }
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_key = path.extension().is_some_and(|ext| ext == "key");
-            if is_key
-                && path.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name != MASTER_KEY_FILENAME)
-            {
-                inspect_private_file(&path, "*.key", &mut examined, &mut violations);
+    inspect_private_file(&lock_path, "solen.lock", &mut examined, &mut violations);
+    match std::fs::read_dir(data_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        violations.push(format!("data_dir entry read failed: {error}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let is_key = path.extension().is_some_and(|ext| ext == "key");
+                if is_key
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name != MASTER_KEY_FILENAME)
+                {
+                    inspect_private_file(&path, "*.key", &mut examined, &mut violations);
+                }
             }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            violations.push(format!("data_dir read failed: {error}"));
         }
     }
     if violations.is_empty() {
@@ -403,8 +413,14 @@ fn inspect_private_file(
     violations: &mut Vec<String>,
 ) {
     use std::os::unix::fs::PermissionsExt as _;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            violations.push(format!("{label} metadata failed: {error}"));
+            return;
+        }
     };
     *examined = examined.saturating_add(1);
     let mode = meta.permissions().mode() & 0o777;

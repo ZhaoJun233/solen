@@ -1,5 +1,8 @@
 //! Stage S2 R2 end-to-end regressions: B1/B2/B3/B4/B5/B11 and §二-4 metrics wiring.
 
+#[path = "r3_e2e.rs"]
+mod r3_e2e;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;

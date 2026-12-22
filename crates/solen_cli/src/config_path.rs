@@ -1,13 +1,166 @@
 //! Shared `--config` / `SOLEN_CONFIG` resolution and atomic `0600` file writing for the CLI.
 
+use std::ffi::OsStr;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use solen_core::DATABASE_FILENAME;
+use solen_storage::{INSTANCE_LOCK_FILENAME, MASTER_KEY_FILENAME};
 
 use crate::CliError;
 
 /// Default configuration filename resolved relative to the current working directory.
 pub(crate) const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
+
+/// Rejects a config target that resolves to `data_dir` itself or to any reserved storage entry
+/// (`master.key`, `solen.db*`, `solen.lock`) directly or through relative/symlink/Windows aliases.
+///
+/// # Errors
+/// Returns [`CliError::ConfigPathReserved`] on conflict or [`CliError::Io`] when path
+/// normalization fails (for example an unreadable ancestor).
+pub(crate) fn ensure_config_path_not_reserved(
+    config_path: &Path,
+    data_dir: &Path,
+) -> Result<(), CliError> {
+    let config_abs = absolute_path(config_path)?;
+    let data_abs = absolute_path(data_dir)?;
+    // Lexical pass first: catches missing paths and `<reserved file>/child` before touching the OS.
+    let config_lex = finalize_platform_path(&lexical_clean(&config_abs));
+    let data_lex = finalize_platform_path(&lexical_clean(&data_abs));
+    if let Some(reserved) = storage_path_conflict(&config_lex, &data_lex) {
+        return Err(CliError::ConfigPathReserved {
+            config: config_path.to_path_buf(),
+            reserved,
+            data_dir: data_dir.to_path_buf(),
+        });
+    }
+    // Canonical pass: resolves symlinks, junctions, short names and case aliases on existing parts.
+    let config_canon = finalize_platform_path(&canonicalize_for_compare(&config_abs)?);
+    let data_canon = finalize_platform_path(&canonicalize_for_compare(&data_abs)?);
+    if let Some(reserved) = storage_path_conflict(&config_canon, &data_canon) {
+        return Err(CliError::ConfigPathReserved {
+            config: config_path.to_path_buf(),
+            reserved,
+            data_dir: data_dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => cleaned.push(prefix.as_os_str()),
+            Component::RootDir => cleaned.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = cleaned.pop();
+            }
+            Component::Normal(part) => cleaned.push(part),
+        }
+    }
+    cleaned
+}
+
+/// Canonicalizes the longest existing ancestor and appends any remaining components lexically.
+fn canonicalize_for_compare(absolute: &Path) -> io::Result<PathBuf> {
+    let mut probe = absolute.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        let resolved = match std::fs::canonicalize(&probe) {
+            Ok(canonical) => Some(canonical),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let last = probe.components().next_back();
+                let stepped = match last {
+                    Some(Component::Normal(name)) => {
+                        suffix.push(name.to_os_string());
+                        probe.pop()
+                    }
+                    Some(Component::ParentDir) => {
+                        suffix.push(std::ffi::OsString::from(".."));
+                        probe.pop()
+                    }
+                    Some(Component::CurDir) => probe.pop(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None => false,
+                };
+                if stepped { None } else { Some(probe.clone()) }
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(mut resolved) = resolved else {
+            continue;
+        };
+        for part in suffix.iter().rev() {
+            if part == ".." {
+                let _ = resolved.pop();
+            } else {
+                resolved.push(part);
+            }
+        }
+        return Ok(resolved);
+    }
+}
+
+fn storage_path_conflict(config: &Path, data_dir: &Path) -> Option<PathBuf> {
+    if config == data_dir {
+        return Some(data_dir.to_path_buf());
+    }
+    let relative = config.strip_prefix(data_dir).ok()?;
+    for component in relative.components() {
+        if let Component::Normal(name) = component
+            && is_reserved_storage_name(name)
+        {
+            return Some(data_dir.join(name));
+        }
+    }
+    None
+}
+
+fn is_reserved_storage_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    let name = name.to_ascii_lowercase();
+    #[cfg(windows)]
+    let name = name.as_str();
+    name == MASTER_KEY_FILENAME
+        || name == INSTANCE_LOCK_FILENAME
+        || name.starts_with(DATABASE_FILENAME)
+}
+
+#[cfg(not(windows))]
+fn finalize_platform_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn finalize_platform_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text
+    };
+    PathBuf::from(stripped.to_lowercase())
+}
 
 /// Resolves an explicit or environment-provided config path, falling back to `./config.toml`
 /// only when that file actually exists.

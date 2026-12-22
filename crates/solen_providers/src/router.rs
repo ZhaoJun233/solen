@@ -21,7 +21,7 @@ use solen_core::ports::{
 use tokio_util::sync::CancellationToken;
 
 use crate::ProviderBuildError;
-use crate::breaker::{CircuitBreaker, CircuitState, ProbePermit};
+use crate::breaker::{BreakerPermit, CircuitBreaker, CircuitState};
 use crate::budget_guard::{
     BudgetAdmission, BudgetGuard, PendingSettlement, TurnBudgetState, with_output_ceiling,
 };
@@ -98,28 +98,55 @@ enum AttemptAction {
     Stop(SolenError),
 }
 
-/// Synchronously releases an acquired half-open probe permit when the attempt future is dropped.
-struct HalfOpenProbeGuard {
+/// RAII permit binding one attempt to its breaker generation and optional half-open probe.
+///
+/// The guard is never disarmed before its outcome is reported: normal completion consumes it via
+/// `record_success` / `record_failure`, neutral exits release only the probe this permit owns,
+/// and dropping the attempt future releases only a matching `HalfOpen` probe.
+struct BreakerPermitGuard {
     breakers: Arc<Mutex<BTreeMap<String, CircuitBreaker>>>,
-    provider_id: String,
-    armed: bool,
+    permit: BreakerPermit,
+    settled: bool,
 }
 
-impl HalfOpenProbeGuard {
-    fn defuse(&mut self) {
-        self.armed = false;
+impl BreakerPermitGuard {
+    fn record_success(mut self) {
+        self.settled = true;
+        if let Ok(mut guard) = self.breakers.lock()
+            && let Some(breaker) = guard.get_mut(&self.permit.provider_id)
+        {
+            breaker.record_permit_success(&self.permit);
+        }
+    }
+
+    fn record_failure(mut self, kind: ErrorKind, now_unix: i64) {
+        self.settled = true;
+        if let Ok(mut guard) = self.breakers.lock()
+            && let Some(breaker) = guard.get_mut(&self.permit.provider_id)
+        {
+            breaker.record_permit_error(&self.permit, kind, now_unix);
+        }
+    }
+
+    fn release_neutral(mut self) {
+        self.settled = true;
+        if let Ok(mut guard) = self.breakers.lock()
+            && let Some(breaker) = guard.get_mut(&self.permit.provider_id)
+        {
+            breaker.release_permit(&self.permit);
+        }
     }
 }
 
-impl Drop for HalfOpenProbeGuard {
+impl Drop for BreakerPermitGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if self.settled {
             return;
         }
         if let Ok(mut guard) = self.breakers.lock()
-            && let Some(breaker) = guard.get_mut(&self.provider_id)
+            && let Some(breaker) = guard.get_mut(&self.permit.provider_id)
         {
-            breaker.release_probe();
+            breaker.release_permit(&self.permit);
         }
     }
 }
@@ -450,10 +477,10 @@ impl ProviderRouter {
         let (wire, admission) = self
             .encode_and_admit(active_guard, endpoint, model, request, turn)
             .await?;
-        let mut pending = match (active_guard, admission.as_ref(), turn) {
-            (Some(guard), Some(admitted), Some(turn_state)) => Some(PendingSettlement::new(
+        let mut pending = match (active_guard, admission, turn) {
+            (Some(guard), Some(mut admitted), Some(turn_state)) => Some(PendingSettlement::new(
                 guard.clone(),
-                admitted,
+                &mut admitted,
                 Arc::clone(&self.time_source),
                 Some(turn_state.clone()),
             )),
@@ -558,15 +585,16 @@ impl ProviderRouter {
         attempt_idx: usize,
         outcome: Result<LlmResponse, AttemptFailure>,
         delta_state: &StreamDeltaState,
+        probe_guard: BreakerPermitGuard,
     ) -> AttemptAction {
         match outcome {
             Ok(response) => {
-                self.record_breaker_success(endpoint_id);
+                probe_guard.record_success();
                 AttemptAction::Succeeded(response)
             }
             Err(AttemptFailure::Budget(err)) => {
-                // Budget denial is local policy: no breaker fault, no failover, free probe.
-                self.release_breaker_probe(endpoint_id);
+                // Budget denial is local policy: no breaker fault, no failover, free own probe.
+                probe_guard.release_neutral();
                 let reason = budget_rejection_reason(&err);
                 self.budget_metrics.record_budget_rejection(reason);
                 aster_forge_logging::warn!(
@@ -581,8 +609,8 @@ impl ProviderRouter {
                 provider_fault,
             }) => {
                 match provider_fault {
-                    Some(kind) => self.record_breaker_error(endpoint_id, kind),
-                    None => self.release_breaker_probe(endpoint_id),
+                    Some(kind) => probe_guard.record_failure(kind, self.now_unix()),
+                    None => probe_guard.release_neutral(),
                 }
                 aster_forge_logging::error!(
                     provider = %endpoint_id,
@@ -594,10 +622,10 @@ impl ProviderRouter {
             Err(AttemptFailure::Provider(err)) => {
                 let kind = err.kind();
                 if kind == ErrorKind::Cancelled {
-                    self.release_breaker_probe(endpoint_id);
+                    probe_guard.release_neutral();
                     return AttemptAction::Stop(err);
                 }
-                self.record_breaker_error(endpoint_id, kind);
+                probe_guard.record_failure(kind, self.now_unix());
                 if delta_state.delivered_visible_delta() {
                     // RFC 0004 R-M4: never splice another candidate after visible output.
                     aster_forge_logging::warn!(
@@ -627,49 +655,25 @@ impl ProviderRouter {
         }
     }
 
-    fn acquire_breaker_probe(&self, provider_id: &str) -> Option<HalfOpenProbeGuard> {
+    fn acquire_breaker_probe(&self, provider_id: &str) -> Option<BreakerPermitGuard> {
         let now_unix = self.now_unix();
-        let armed = match self.breakers.lock() {
+        let permit = match self.breakers.lock() {
             Ok(mut guard) => match guard.get_mut(provider_id) {
-                Some(breaker) => match breaker.try_acquire_permit(now_unix) {
-                    Some(ProbePermit::HalfOpen) => true,
-                    Some(ProbePermit::Closed) => false,
-                    None => return None,
+                Some(breaker) => breaker.acquire(provider_id, now_unix)?,
+                None => BreakerPermit {
+                    provider_id: provider_id.to_owned(),
+                    is_half_open: false,
+                    generation: 0,
+                    probe_id: None,
                 },
-                None => false,
             },
             Err(_) => return None,
         };
-        Some(HalfOpenProbeGuard {
+        Some(BreakerPermitGuard {
             breakers: Arc::clone(&self.breakers),
-            provider_id: provider_id.to_owned(),
-            armed,
+            permit,
+            settled: false,
         })
-    }
-
-    fn record_breaker_success(&self, provider_id: &str) {
-        if let Ok(mut guard) = self.breakers.lock()
-            && let Some(breaker) = guard.get_mut(provider_id)
-        {
-            breaker.record_success();
-        }
-    }
-
-    fn record_breaker_error(&self, provider_id: &str, kind: ErrorKind) {
-        let now_unix = self.now_unix();
-        if let Ok(mut guard) = self.breakers.lock()
-            && let Some(breaker) = guard.get_mut(provider_id)
-        {
-            breaker.record_error(kind, now_unix);
-        }
-    }
-
-    fn release_breaker_probe(&self, provider_id: &str) {
-        if let Ok(mut guard) = self.breakers.lock()
-            && let Some(breaker) = guard.get_mut(provider_id)
-        {
-            breaker.release_probe();
-        }
     }
 }
 
@@ -743,7 +747,7 @@ impl LlmProviderPort for ProviderRouter {
                         component: "providers",
                     });
                 }
-                let Some(mut probe_guard) = self.acquire_breaker_probe(&endpoint.id) else {
+                let Some(probe_guard) = self.acquire_breaker_probe(&endpoint.id) else {
                     skipped_open_count = skipped_open_count.saturating_add(1);
                     aster_forge_logging::debug!(
                         provider = %endpoint.id,
@@ -768,9 +772,13 @@ impl LlmProviderPort for ProviderRouter {
                         turn_budget.as_ref(),
                     )
                     .await;
-                probe_guard.defuse();
-                let action =
-                    self.classify_attempt_outcome(&endpoint.id, attempt_idx, outcome, &delta_state);
+                let action = self.classify_attempt_outcome(
+                    &endpoint.id,
+                    attempt_idx,
+                    outcome,
+                    &delta_state,
+                    probe_guard,
+                );
                 match action {
                     AttemptAction::Succeeded(response) => return Ok(response),
                     AttemptAction::Stop(err) => return Err(err),

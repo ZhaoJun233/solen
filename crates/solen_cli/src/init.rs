@@ -8,6 +8,8 @@
 //!   open, so `master.key`, ciphertext, and config stay untouched.
 //! - `master.key` and stored ciphertext are never regenerated or rewritten; the initial owner rule
 //!   is inserted only when the rule table is empty.
+//! - The config target never resolves to `data_dir` or a reserved storage path (`master.key`,
+//!   `solen.db*`, `solen.lock`), even via `--force`, `SOLEN_CONFIG`, relative or Windows aliases.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,8 @@ use solen_storage::{
 
 use crate::CliError;
 use crate::config_path::{
-    PreparedConfigWrite, PublishMode, default_config_path, prepare_private_atomic,
+    PreparedConfigWrite, PublishMode, default_config_path, ensure_config_path_not_reserved,
+    prepare_private_atomic,
 };
 use crate::status::OutputFormat;
 
@@ -242,6 +245,9 @@ fn build_plan(
     let toml_text = render_config(&inputs);
     let loaded = load_config_from_str(Some(&toml_text), env, PortPolicy::RequireExplicitPort)?;
     let config_path = args.config.clone().unwrap_or_else(default_config_path);
+    // Reject reserved storage targets before reading, staging, or creating any directory.
+    ensure_config_path_not_reserved(&config_path, &inputs.data_dir)?;
+    ensure_config_path_not_reserved(&config_path, &loaded.storage.data_dir)?;
     let previous_bytes = read_previous_config(&config_path)?;
     let existing_matches = previous_bytes
         .as_deref()

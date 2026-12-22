@@ -58,4 +58,10 @@ mod budget_tests;
 mod s2_r2_tests;
 
 #[cfg(test)]
+mod s2_r3_tests;
+
+#[cfg(test)]
+mod s2_r3_boundary_tests;
+
+#[cfg(test)]
 mod wire_tests;

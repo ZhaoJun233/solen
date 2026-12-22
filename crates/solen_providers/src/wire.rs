@@ -533,8 +533,12 @@ impl StreamAccumulator {
             return Ok(Vec::new());
         }
         if trimmed == "[DONE]" {
-            self.terminal.mark_done();
-            return Ok(self.emit_done_once());
+            // `[DONE]` is only a terminal marker for the OpenAI-compatible protocol; other
+            // protocols must reach their own marker or fail as truncated without a fake `Done`.
+            if self.kind == ProviderProtocol::OpenAiCompatible {
+                self.terminal.mark_done();
+            }
+            return Ok(Vec::new());
         }
         let payload: Value =
             serde_json::from_str(trimmed).map_err(|_parse_err| SolenError::Transient {
@@ -548,8 +552,12 @@ impl StreamAccumulator {
         }
     }
 
-    /// Ensures a terminal [`LlmStreamEvent::Done`] event is emitted once when the stream closes.
+    /// Ensures a terminal [`LlmStreamEvent::Done`] event is emitted once, only after the
+    /// protocol-specific terminal marker was observed.
     pub fn finish_events(&mut self) -> Vec<LlmStreamEvent> {
+        if !self.is_terminated() {
+            return Vec::new();
+        }
         self.emit_done_once()
     }
 
@@ -559,10 +567,10 @@ impl StreamAccumulator {
         self.terminal.is_terminated(self.kind)
     }
 
-    /// Returns the usage total only when both input and output counts were explicitly reported.
+    /// Returns the protocol-authoritative usage total, or `None` when usage is incomplete.
     #[must_use]
     pub fn complete_usage_total(&self) -> Option<u64> {
-        self.usage.complete_total()
+        self.usage.complete_total(self.kind)
     }
 
     /// Consumes the accumulator and returns the assembled [`LlmResponse`].
@@ -613,12 +621,7 @@ impl StreamAccumulator {
         if let Some(usage) = payload.get("usage")
             && !usage.is_null()
         {
-            if let Some(prompt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                self.usage.set_input(prompt);
-            }
-            if let Some(completion) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                self.usage.set_output(completion);
-            }
+            self.usage.observe_openai(usage);
             events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
         }
 
@@ -690,13 +693,12 @@ impl StreamAccumulator {
                 return Err(classify_sse_error_object(err_obj));
             }
             "message_start" => {
-                if let Some(input) = payload
+                if let Some(usage) = payload
                     .get("message")
                     .and_then(|m| m.get("usage"))
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Value::as_u64)
+                    .filter(|usage| !usage.is_null())
                 {
-                    self.usage.set_input(input);
+                    self.usage.observe_anthropic(usage);
                     events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
                 }
             }
@@ -762,18 +764,13 @@ impl StreamAccumulator {
                 {
                     self.finish_reason = Some(reason.to_owned());
                 }
-                if let Some(output) = payload
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    self.usage.set_output(output);
+                if let Some(usage) = payload.get("usage").filter(|usage| !usage.is_null()) {
+                    self.usage.observe_anthropic(usage);
                     events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
                 }
             }
             "message_stop" => {
                 self.terminal.mark_message_stop();
-                events.extend(self.emit_done_once());
             }
             _ => {}
         }
@@ -827,12 +824,7 @@ impl StreamAccumulator {
             }
         }
         if let Some(usage) = payload.get("usageMetadata") {
-            if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                self.usage.set_input(prompt);
-            }
-            if let Some(candidates) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.usage.set_output(candidates);
-            }
+            self.usage.observe_gemini(usage);
             events.push(LlmStreamEvent::Usage(self.usage.snapshot()));
         }
         Ok(events)

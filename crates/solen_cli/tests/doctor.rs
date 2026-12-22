@@ -483,6 +483,224 @@ async fn doctor_offline_reads_uncheckpointed_wal_schema_version_without_mutation
     db.close().await.expect("close raw sqlite writer");
 }
 
+const WAL_HEADER_BYTES: usize = 32;
+const WAL_FRAME_HEADER_BYTES: usize = 24;
+
+fn wal_page_size(wal: &[u8]) -> usize {
+    let raw: [u8; 4] = wal
+        .get(8..12)
+        .expect("WAL page size")
+        .try_into()
+        .expect("page size bytes");
+    usize::try_from(u32::from_be_bytes(raw)).expect("page size fits usize")
+}
+
+fn wal_frame_count(wal: &[u8], frame_size: usize) -> usize {
+    let body_len = wal
+        .len()
+        .checked_sub(WAL_HEADER_BYTES)
+        .expect("WAL header present");
+    assert_eq!(
+        body_len.checked_rem(frame_size),
+        Some(0),
+        "whole WAL frames"
+    );
+    body_len.checked_div(frame_size).expect("frame divisor")
+}
+
+fn wal_current_salt_frames(wal: &[u8], frame_size: usize) -> usize {
+    let header_salt = (
+        wal.get(16..20).expect("salt-1"),
+        wal.get(20..24).expect("salt-2"),
+    );
+    wal.get(WAL_HEADER_BYTES..)
+        .expect("frame body")
+        .chunks_exact(frame_size)
+        .take_while(|frame| {
+            let salt1 = frame.get(8..12).expect("frame salt-1");
+            let salt2 = frame.get(12..16).expect("frame salt-2");
+            (salt1, salt2) == header_salt
+        })
+        .count()
+}
+
+fn storage_check(report: &Value) -> &Value {
+    report
+        .get("checks")
+        .and_then(Value::as_array)
+        .expect("checks")
+        .iter()
+        .find(|item| item.get("name") == Some(&Value::from("storage")))
+        .expect("storage check")
+}
+
+fn doctor_json_output(tmp: &Path, cfg_arg: &str) -> Output {
+    solen(tmp)
+        .args([
+            "doctor",
+            "--offline",
+            "--config",
+            cfg_arg,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("doctor json output")
+}
+
+fn assert_doctor_storage_healthy(tmp: &Path, cfg_arg: &str, label: &str) {
+    let before = snapshot(tmp);
+    let out = doctor_json_output(tmp, cfg_arg);
+    assert!(
+        out.status.success(),
+        "{label}: doctor failed: {} {}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json body");
+    let storage = storage_check(&report);
+    assert_eq!(storage.get("status"), Some(&Value::from("pass")), "{label}");
+    assert_eq!(
+        storage.get("code"),
+        Some(&Value::from("storage_healthy")),
+        "{label}"
+    );
+    assert_eq!(
+        snapshot(tmp),
+        before,
+        "{label}: doctor altered data_dir files, bytes, or mtimes"
+    );
+}
+
+fn assert_doctor_storage_failure(tmp: &Path, cfg_arg: &str, expected_code: &str, label: &str) {
+    let before = snapshot(tmp);
+    let out = doctor_json_output(tmp, cfg_arg);
+    assert!(
+        !out.status.success(),
+        "{label}: doctor unexpectedly succeeded: {}",
+        stdout_text(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json body");
+    let storage = storage_check(&report);
+    assert_eq!(storage.get("status"), Some(&Value::from("fail")), "{label}");
+    assert_eq!(
+        storage.get("code"),
+        Some(&Value::from(expected_code)),
+        "{label}"
+    );
+    assert_eq!(
+        snapshot(tmp),
+        before,
+        "{label}: doctor altered data_dir files, bytes, or mtimes"
+    );
+}
+
+async fn commit_meta_schema_version<C>(writer: &C, version: &str)
+where
+    C: aster_forge_db::ExecuteSql + ?Sized,
+{
+    writer
+        .execute_sql(&format!(
+            "UPDATE meta SET value = '{version}' WHERE key = 'schema_version'"
+        ))
+        .await
+        .expect("commit schema_version");
+}
+
+#[tokio::test]
+async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_frame() {
+    use std::io::{Seek as _, Write as _};
+
+    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_utils::url::CredentialedUrl;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture(&tmp);
+    remove_sidecars(&data);
+    let database_path = data.join("solen.db");
+    let wal_path = data.join("solen.db-wal");
+    let db_config = DatabaseConfig {
+        url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
+        pool_size: 1,
+        retry_count: 1,
+    };
+    let db = db_config
+        .opener()
+        .open()
+        .await
+        .expect("open raw sqlite writer");
+    let writer = db.writer();
+    for pragma in [
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA wal_autocheckpoint=0",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        writer.execute_sql(pragma).await.expect("prepare WAL");
+    }
+    for version in ["5", "4", "3", "4", "3", "4"] {
+        commit_meta_schema_version(writer, version).await;
+    }
+    let initial_wal = std::fs::read(&wal_path).expect("read initial WAL");
+    let frame_size = wal_page_size(&initial_wal)
+        .checked_add(WAL_FRAME_HEADER_BYTES)
+        .expect("frame size fits usize");
+    assert_eq!(wal_frame_count(&initial_wal, frame_size), 6);
+    assert_eq!(wal_current_salt_frames(&initial_wal, frame_size), 6);
+    writer
+        .execute_sql("PRAGMA wal_checkpoint(RESTART)")
+        .await
+        .expect("restart checkpoint");
+    let six_frame_wal_len = WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(6).expect("six frames fit"))
+        .expect("WAL length fits");
+    let cfg_arg = cfg.display().to_string();
+
+    // Commit v5 after RESTART reuses frame 0 of the six-frame physical WAL file.
+    commit_meta_schema_version(writer, "5").await;
+    let wal = std::fs::read(&wal_path).expect("read reused wal v5");
+    assert_eq!(wal.len(), six_frame_wal_len, "RESTART reuses WAL file");
+    assert_eq!(wal_current_salt_frames(&wal, frame_size), 1);
+    assert_doctor_storage_failure(
+        tmp.path(),
+        &cfg_arg,
+        "storage_schema_too_new",
+        "reused WAL v5",
+    );
+
+    // Commit v4 writes frame 1; frames 2..5 keep the stale previous-generation salt.
+    commit_meta_schema_version(writer, "4").await;
+    let wal = std::fs::read(&wal_path).expect("read reused wal v4");
+    assert_eq!(wal.len(), six_frame_wal_len);
+    assert_eq!(wal_current_salt_frames(&wal, frame_size), 2);
+    assert_doctor_storage_healthy(tmp.path(), &cfg_arg, "reused WAL v4");
+
+    // Corrupt the committed current-generation frame payload: doctor must fail closed instead of
+    // falling back to the older main-database checkpoint.
+    let tamper_offset = WAL_HEADER_BYTES
+        .checked_add(WAL_FRAME_HEADER_BYTES)
+        .and_then(|offset| offset.checked_add(8))
+        .expect("current frame payload offset");
+    let mut wal_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .expect("open WAL for tamper");
+    wal_file
+        .seek(std::io::SeekFrom::Start(
+            u64::try_from(tamper_offset).expect("offset fits u64"),
+        ))
+        .expect("seek WAL");
+    wal_file.write_all(&[0xA5]).expect("tamper current frame");
+    wal_file.sync_all().expect("sync tampered WAL");
+    drop(wal_file);
+    assert_doctor_storage_failure(
+        tmp.path(),
+        &cfg_arg,
+        "storage_corrupted",
+        "tampered current-generation frame",
+    );
+    drop(db.close().await);
+}
+
 #[cfg(unix)]
 #[test]
 fn doctor_offline_flags_insecure_generated_credential_permissions() {

@@ -224,6 +224,18 @@ pub enum CliError {
     /// Target config file already exists and `--force` was not supplied.
     #[error("config file already exists at '{0}'; pass --force to overwrite")]
     ConfigExists(PathBuf),
+    /// Target config path collides with a reserved storage path under `data_dir`.
+    #[error(
+        "refusing to write config to '{config}': path collides with reserved storage path '{reserved}' under data_dir '{data_dir}'"
+    )]
+    ConfigPathReserved {
+        /// Requested config path.
+        config: PathBuf,
+        /// Normalized storage path that the config target resolves to.
+        reserved: PathBuf,
+        /// Storage data directory owning the reserved path.
+        data_dir: PathBuf,
+    },
     /// RBAC policy validation failed.
     #[error(transparent)]
     Policy(#[from] RuleValidationError),

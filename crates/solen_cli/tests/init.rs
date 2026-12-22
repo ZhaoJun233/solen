@@ -1,7 +1,7 @@
 //! End-to-end `solen init` contract tests with isolated synthetic roots.
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
@@ -137,6 +137,252 @@ fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
         walk(root, root, &mut out);
     }
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MetaEntry(String, bool, u64, Option<std::time::SystemTime>, Vec<u8>);
+
+fn tree_snapshot_meta(root: &Path) -> Vec<MetaEntry> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<MetaEntry>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry"))
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).expect("metadata");
+            let rel = path
+                .strip_prefix(root)
+                .expect("relative")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let contents = if meta.is_dir() {
+                Vec::new()
+            } else {
+                std::fs::read(&path).expect("read file")
+            };
+            out.push(MetaEntry(
+                rel,
+                meta.is_dir(),
+                meta.len(),
+                meta.modified().ok(),
+                contents,
+            ));
+            if meta.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+fn init_fixture_with_token(tmp: &Path) -> (PathBuf, PathBuf) {
+    let cfg = tmp.join("config.toml");
+    let data = tmp.join("data");
+    let mut cmd = solen(tmp);
+    cmd.args(init_args(&cfg, &data, "19456", "10001"));
+    cmd.arg("--control-token-stdin");
+    let first = run_with_stdin(cmd, b"synthetic-control-token-10001\n");
+    assert!(
+        first.status.success(),
+        "initial init failed: {}",
+        stderr_text(&first)
+    );
+    (cfg, data)
+}
+
+fn assert_reserved_refusal(mut cmd: Command, root: &Path, label: &str) -> Output {
+    let before = tree_snapshot_meta(root);
+    let out = cmd.output().expect("run reserved-path init");
+    assert!(!out.status.success(), "{label}: unexpectedly succeeded");
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("reserved storage"),
+        "{label}: unexpected stderr: {stderr}"
+    );
+    assert_eq!(
+        tree_snapshot_meta(root),
+        before,
+        "{label}: refused init mutated the filesystem"
+    );
+    out
+}
+
+async fn assert_original_config_usable(cfg: &Path, data: &Path, tmp: &Path, token: &str) {
+    let mut repeat = solen(tmp);
+    repeat.args(init_args(cfg, data, "19456", "10001"));
+    repeat.args(["--control-token-ref", "control_token"]);
+    let out = repeat.output().expect("repeat init with original config");
+    assert!(
+        out.status.success(),
+        "original config unusable: {}",
+        stderr_text(&out)
+    );
+    assert!(stdout_text(&out).contains("owner_rule=preserved"));
+    let storage = open_local_storage(data).await;
+    let stored = storage
+        .resolve("control_token")
+        .await
+        .expect("resolve token")
+        .expect("token present");
+    assert_eq!(stored.expose(), token);
+    storage.checkpoint_and_close().await.expect("close storage");
+}
+
+#[tokio::test]
+async fn init_force_refuses_master_key_target_without_mutation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture_with_token(tmp.path());
+    let token = "synthetic-control-token-10001";
+    let key_path = data.join("master.key");
+    let key_before = std::fs::read(&key_path).expect("read master.key");
+    let before = tree_snapshot_meta(tmp.path());
+
+    let mut forced = solen(tmp.path());
+    forced.args(init_args(&key_path, &data, "19456", "10001"));
+    forced.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(forced, tmp.path(), "master.key target");
+
+    assert_eq!(
+        std::fs::read(&key_path).expect("reread master.key"),
+        key_before
+    );
+    assert_eq!(tree_snapshot_meta(tmp.path()), before);
+    assert_original_config_usable(&cfg, &data, tmp.path(), token).await;
+}
+
+#[tokio::test]
+async fn init_force_refuses_solen_db_target_without_mutation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture_with_token(tmp.path());
+    let token = "synthetic-control-token-10001";
+    let db_path = data.join("solen.db");
+    let db_before = std::fs::read(&db_path).expect("read solen.db");
+    let before = tree_snapshot_meta(tmp.path());
+
+    let mut forced = solen(tmp.path());
+    forced.args(init_args(&db_path, &data, "19456", "10001"));
+    forced.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(forced, tmp.path(), "solen.db target");
+
+    assert_eq!(std::fs::read(&db_path).expect("reread solen.db"), db_before);
+    assert_eq!(tree_snapshot_meta(tmp.path()), before);
+    assert_original_config_usable(&cfg, &data, tmp.path(), token).await;
+}
+
+#[tokio::test]
+async fn init_refuses_reserved_companion_targets_existing_or_missing_with_or_without_force() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_cfg, data) = init_fixture_with_token(tmp.path());
+    let targets = [
+        "solen.db-wal",
+        "solen.db-shm",
+        "solen.lock",
+        "master.key",
+        "solen.db",
+        "solen.db-journal",
+    ];
+    for name in targets {
+        let target = data.join(name);
+        let saved = std::fs::read(&target).ok();
+        for preexist in [false, true] {
+            if preexist {
+                std::fs::write(&target, b"synthetic-reserved-sentinel-10001")
+                    .expect("write sentinel");
+            } else if target.exists() {
+                std::fs::remove_file(&target).expect("remove reserved file");
+            }
+            let label = format!("{name} preexist={preexist}");
+            for force in [false, true] {
+                let mut cmd = solen(tmp.path());
+                cmd.args(init_args(&target, &data, "19456", "10001"));
+                cmd.args(["--control-token-ref", "control_token"]);
+                if force {
+                    cmd.arg("--force");
+                }
+                assert_reserved_refusal(cmd, tmp.path(), &format!("{label} force={force}"));
+            }
+        }
+        match saved {
+            Some(bytes) => std::fs::write(&target, bytes).expect("restore reserved file"),
+            None => {
+                if target.exists() {
+                    std::fs::remove_file(&target).expect("cleanup reserved file");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn init_refuses_reserved_targets_via_env_relative_case_and_parent_aliases() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_cfg, data) = init_fixture_with_token(tmp.path());
+    let before = tree_snapshot_meta(tmp.path());
+
+    let mut env_cmd = solen(tmp.path());
+    env_cmd.env("SOLEN_CONFIG", data.join("master.key"));
+    env_cmd.args([
+        "init",
+        "--non-interactive",
+        "--owner",
+        "10001",
+        "--port",
+        "19456",
+        "--data-dir",
+        data.display().to_string().as_str(),
+        "--force",
+        "--control-token-ref",
+        "control_token",
+    ]);
+    assert_reserved_refusal(env_cmd, tmp.path(), "SOLEN_CONFIG master.key");
+
+    let relative_cfg = Path::new("data").join("..").join("data").join("master.key");
+    let relative_data = Path::new("data").join("..").join("data");
+    let mut rel_cmd = solen(tmp.path());
+    rel_cmd.args(init_args(&relative_cfg, &relative_data, "19456", "10001"));
+    rel_cmd.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(rel_cmd, tmp.path(), "relative .. alias");
+
+    let child_cfg = data.join("master.key").join("config.toml");
+    let mut child_cmd = solen(tmp.path());
+    child_cmd.args(init_args(&child_cfg, &data, "19456", "10001"));
+    child_cmd.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(child_cmd, tmp.path(), "reserved parent");
+
+    let mut dir_cmd = solen(tmp.path());
+    dir_cmd.args(init_args(&data, &data, "19456", "10001"));
+    dir_cmd.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(dir_cmd, tmp.path(), "data_dir target");
+
+    #[cfg(windows)]
+    for name in ["MASTER.KEY", "SOLEN.DB"] {
+        let target = data.join(name);
+        let mut cmd = solen(tmp.path());
+        cmd.args(init_args(&target, &data, "19456", "10001"));
+        cmd.args(["--force", "--control-token-ref", "control_token"]);
+        assert_reserved_refusal(cmd, tmp.path(), name);
+    }
+    assert_eq!(tree_snapshot_meta(tmp.path()), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_refuses_symlinked_reserved_target_without_mutation() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_cfg, data) = init_fixture_with_token(tmp.path());
+    let link = tmp.path().join("data-link");
+    symlink(&data, &link).expect("symlink data dir");
+    let mut cmd = solen(tmp.path());
+    cmd.args(init_args(&link.join("master.key"), &data, "19456", "10001"));
+    cmd.args(["--force", "--control-token-ref", "control_token"]);
+    assert_reserved_refusal(cmd, tmp.path(), "symlink alias");
 }
 
 #[tokio::test]

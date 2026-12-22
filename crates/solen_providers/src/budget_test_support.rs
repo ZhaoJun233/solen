@@ -60,6 +60,7 @@ pub(crate) enum FakeMode {
     StorageFault,
     AlreadyRecorded,
     EnforceDaily,
+    EnforceCumulative,
 }
 
 #[derive(Default)]
@@ -138,6 +139,21 @@ impl FakeBudget {
     pub(crate) fn releases(&self) -> Vec<BudgetReleaseRequest> {
         self.log.lock().expect("log lock").releases.clone()
     }
+
+    /// Tokens currently counted in the window: settled actuals plus full reserved/unsettled rows.
+    pub(crate) fn used_tokens(&self) -> u64 {
+        row_used_tokens(&self.rows.lock().expect("rows lock"))
+    }
+}
+
+fn row_used_tokens(rows: &BTreeMap<String, Row>) -> u64 {
+    rows.values().fold(0_u64, |used, row| {
+        used.saturating_add(match row.status {
+            BudgetAttemptStatus::Reserved | BudgetAttemptStatus::Unsettled => row.reserved_tokens,
+            BudgetAttemptStatus::Settled => row.actual_tokens.unwrap_or(row.reserved_tokens),
+            BudgetAttemptStatus::Released => 0,
+        })
+    })
 }
 
 fn window_snapshot(day: &str, limit: u64, used: u64) -> BudgetWindowSnapshot {
@@ -221,6 +237,40 @@ impl TokenBudgetPort for FakeBudget {
                     component: "budget",
                     detail: "synthetic ledger fault".to_owned(),
                 }),
+                FakeMode::EnforceCumulative => {
+                    let mut rows = self.rows.lock().expect("rows lock");
+                    let used = row_used_tokens(&rows);
+                    if used.saturating_add(request.reserved_tokens) > request.daily_limit_tokens {
+                        Ok(BudgetReserveOutcome::Exhausted {
+                            attempt_id: request.attempt_id.clone(),
+                            requested_tokens: request.reserved_tokens,
+                            window: window_snapshot(
+                                &request.window_utc_day,
+                                request.daily_limit_tokens,
+                                used,
+                            ),
+                        })
+                    } else {
+                        rows.insert(
+                            request.attempt_id.as_str().to_owned(),
+                            Row {
+                                status: BudgetAttemptStatus::Reserved,
+                                reserved_tokens: request.reserved_tokens,
+                                actual_tokens: None,
+                                window_utc_day: request.window_utc_day.clone(),
+                            },
+                        );
+                        Ok(BudgetReserveOutcome::Reserved {
+                            attempt_id: request.attempt_id.clone(),
+                            reserved_tokens: request.reserved_tokens,
+                            window: window_snapshot(
+                                &request.window_utc_day,
+                                request.daily_limit_tokens,
+                                used.saturating_add(request.reserved_tokens),
+                            ),
+                        })
+                    }
+                }
             }
         })
     }

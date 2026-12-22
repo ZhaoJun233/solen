@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use aster_forge_crypto::MasterKey;
 use aster_forge_utils::time::SystemClock;
-use sea_orm::sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+use sea_orm::sqlx::{Connection as _, Row as _, SqliteConnection, sqlite::SqliteConnectOptions};
 use solen_core::config::StorageConfig;
 use solen_core::ports::{SecretStore as _, SecretValue, StorageInspectionStatus};
 use tempfile::TempDir;
@@ -387,4 +387,574 @@ async fn checkpoint_and_close_truncates_wal_and_leaves_no_sidecars() {
             "sidecar {suffix} must be absent or truncated after clean close"
         );
     }
+}
+
+const TEST_WAL_HEADER_BYTES: usize = 32;
+const TEST_WAL_FRAME_HEADER_BYTES: usize = 24;
+
+async fn exec_raw(connection: &mut SqliteConnection, sql: &'static str) {
+    sea_orm::sqlx::raw_sql(sql)
+        .execute(&mut *connection)
+        .await
+        .expect("execute raw sqlite");
+}
+
+async fn commit_schema_version(connection: &mut SqliteConnection, version: &str) {
+    let result = sea_orm::sqlx::query("UPDATE meta SET value = ? WHERE key = 'schema_version'")
+        .bind(version.to_owned())
+        .execute(&mut *connection)
+        .await
+        .expect("commit schema_version update");
+    assert_eq!(result.rows_affected(), 1, "schema_version row must exist");
+}
+
+async fn live_schema_version(connection: &mut SqliteConnection) -> String {
+    let row = sea_orm::sqlx::query("SELECT value FROM meta WHERE key = 'schema_version'")
+        .fetch_one(&mut *connection)
+        .await
+        .expect("read live schema_version");
+    row.try_get(0).expect("schema_version text")
+}
+
+async fn assert_live_integrity_ok(connection: &mut SqliteConnection) {
+    let row = sea_orm::sqlx::query("PRAGMA integrity_check(1);")
+        .fetch_one(&mut *connection)
+        .await
+        .expect("live integrity_check");
+    let verdict: String = row.try_get(0).expect("integrity verdict");
+    assert!(
+        verdict.eq_ignore_ascii_case("ok"),
+        "live integrity_check reported: {verdict}"
+    );
+}
+
+async fn run_wal_checkpoint(
+    connection: &mut SqliteConnection,
+    pragma: &'static str,
+) -> (i64, i64, i64) {
+    let row = sea_orm::sqlx::query(pragma)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("wal_checkpoint");
+    (
+        row.try_get(0).expect("busy"),
+        row.try_get(1).expect("log frames"),
+        row.try_get(2).expect("checkpointed frames"),
+    )
+}
+
+fn wal_frame_size(wal_bytes: &[u8]) -> usize {
+    let page_size_bytes: [u8; 4] = wal_bytes
+        .get(8..12)
+        .expect("WAL header page size")
+        .try_into()
+        .expect("page size is four bytes");
+    let page_size =
+        usize::try_from(u32::from_be_bytes(page_size_bytes)).expect("page size fits usize");
+    page_size
+        .checked_add(TEST_WAL_FRAME_HEADER_BYTES)
+        .expect("frame size fits usize")
+}
+
+fn matching_salt_frame_count(wal_bytes: &[u8], frame_size: usize) -> usize {
+    let salt1_bytes: [u8; 4] = wal_bytes
+        .get(16..20)
+        .expect("WAL header salt-1")
+        .try_into()
+        .expect("salt-1 is four bytes");
+    let salt2_bytes: [u8; 4] = wal_bytes
+        .get(20..24)
+        .expect("WAL header salt-2")
+        .try_into()
+        .expect("salt-2 is four bytes");
+    let header_salt = (
+        u32::from_be_bytes(salt1_bytes),
+        u32::from_be_bytes(salt2_bytes),
+    );
+    let Some(frame_body) = wal_bytes.get(TEST_WAL_HEADER_BYTES..) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for frame in frame_body.chunks_exact(frame_size) {
+        let Some(salt1) = frame
+            .get(8..12)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+        else {
+            break;
+        };
+        let Some(salt2) = frame
+            .get(12..16)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+        else {
+            break;
+        };
+        if (u32::from_be_bytes(salt1), u32::from_be_bytes(salt2)) != header_salt {
+            break;
+        }
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+fn write_wal_case(root: &Path, name: &str, db_bytes: &[u8], wal_bytes: &[u8]) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).expect("create WAL case directory");
+    std::fs::write(dir.join(solen_core::DATABASE_FILENAME), db_bytes).expect("write case database");
+    std::fs::write(dir.join("solen.db-wal"), wal_bytes).expect("write case WAL");
+    dir
+}
+
+async fn assert_corrupt_wal_case(dir: &Path, label: &str) {
+    let snapshot_before = directory_snapshot(dir);
+    let inspection = SolenStorage::inspect_readonly(dir).await;
+    assert_eq!(
+        inspection.status,
+        StorageInspectionStatus::Corrupted,
+        "{label}: {inspection:?}"
+    );
+    assert_eq!(inspection.schema_version, None, "{label}");
+    assert!(!inspection.is_healthy(), "{label}");
+    assert!(inspection.detail.is_some(), "{label}");
+    assert_eq!(
+        directory_snapshot(dir),
+        snapshot_before,
+        "{label}: corrupt WAL inspection must not modify data_dir"
+    );
+}
+
+fn flip_wal_byte(wal: &mut [u8], offset: usize, label: &str) {
+    let byte = wal
+        .get_mut(offset)
+        .unwrap_or_else(|| panic!("{label}: WAL offset {offset} out of range"));
+    *byte = !*byte;
+}
+
+async fn open_live_wal_connection(database_path: &Path) -> SqliteConnection {
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database_path))
+            .await
+            .expect("open raw sqlite");
+    let journal_row = sea_orm::sqlx::query("PRAGMA journal_mode = WAL;")
+        .fetch_one(&mut connection)
+        .await
+        .expect("enable WAL journal mode");
+    let journal_mode: String = journal_row.try_get(0).expect("journal mode text");
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    exec_raw(&mut connection, "PRAGMA wal_autocheckpoint = 0;").await;
+    let (busy, _, _) =
+        run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(TRUNCATE);").await;
+    assert_eq!(busy, 0, "initial TRUNCATE checkpoint must not be busy");
+    connection
+}
+
+async fn assert_inspect_unchanged(
+    data_dir: &Path,
+    expected_status: StorageInspectionStatus,
+    expected_version: Option<u32>,
+    label: &str,
+) {
+    let snapshot_before = directory_snapshot(data_dir);
+    let inspection = SolenStorage::inspect_readonly(data_dir).await;
+    assert_eq!(inspection.status, expected_status, "{label}");
+    assert_eq!(inspection.schema_version, expected_version, "{label}");
+    assert_eq!(
+        directory_snapshot(data_dir),
+        snapshot_before,
+        "{label}: inspection must leave data_dir unchanged"
+    );
+}
+
+async fn assert_initial_wal_generation(connection: &mut SqliteConnection, data_dir: &Path) {
+    let commits = [
+        ("5", StorageInspectionStatus::SchemaVersionTooNew, Some(5)),
+        ("4", StorageInspectionStatus::Healthy, Some(4)),
+        ("3", StorageInspectionStatus::NeedsMigration, Some(3)),
+        ("4", StorageInspectionStatus::Healthy, Some(4)),
+        ("3", StorageInspectionStatus::NeedsMigration, Some(3)),
+        ("4", StorageInspectionStatus::Healthy, Some(4)),
+    ];
+    for (version, expected_status, expected_version) in commits {
+        commit_schema_version(connection, version).await;
+        assert_eq!(live_schema_version(connection).await, version);
+        assert_live_integrity_ok(connection).await;
+        assert_inspect_unchanged(
+            data_dir,
+            expected_status,
+            expected_version,
+            &format!("uncheckpointed version {version}"),
+        )
+        .await;
+    }
+}
+
+async fn assert_reused_commit_state(
+    connection: &mut SqliteConnection,
+    wal_path: &Path,
+    version: &str,
+    expected_matching_frames: usize,
+) -> Vec<u8> {
+    commit_schema_version(connection, version).await;
+    assert_eq!(live_schema_version(connection).await, version);
+    assert_live_integrity_ok(connection).await;
+    let wal = std::fs::read(wal_path).expect("read reused WAL");
+    let frame_size = wal_frame_size(&wal);
+    let six_frame_wal_len = TEST_WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(6).expect("six frames fit usize"))
+        .expect("WAL length fits usize");
+    assert_eq!(
+        wal.len(),
+        six_frame_wal_len,
+        "reused WAL keeps six physical frames"
+    );
+    assert_eq!(
+        matching_salt_frame_count(&wal, frame_size),
+        expected_matching_frames,
+        "unexpected current-generation frame count for schema version {version}"
+    );
+    wal
+}
+
+#[tokio::test]
+async fn inspect_readonly_accepts_restart_reused_wal_generations() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("reused-wal-data");
+    {
+        let storage = open_explicit(&data_dir).await;
+        storage.checkpoint_and_close().await.expect("close");
+    }
+    let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+    let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
+    let mut connection = open_live_wal_connection(&database_path).await;
+    assert_initial_wal_generation(&mut connection, &data_dir).await;
+
+    let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
+    assert_eq!(
+        checkpointed,
+        (0, 6, 6),
+        "RESTART checkpoint must report six checkpointed frames"
+    );
+
+    // First commit after RESTART reuses frame 0 of the six-frame physical WAL file.
+    assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    assert_inspect_unchanged(
+        &data_dir,
+        StorageInspectionStatus::SchemaVersionTooNew,
+        Some(5),
+        "reused frame 0",
+    )
+    .await;
+
+    // Second commit after RESTART writes frame 1 while frames 2..5 stay stale.
+    assert_reused_commit_state(&mut connection, &wal_path, "4", 2).await;
+    assert_inspect_unchanged(
+        &data_dir,
+        StorageInspectionStatus::Healthy,
+        Some(4),
+        "reused frames 0..1",
+    )
+    .await;
+    connection.close().await.expect("close raw sqlite");
+}
+
+#[tokio::test]
+async fn inspect_readonly_rejects_corrupted_current_generation_wal_frames() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("corrupt-reused-wal-data");
+    {
+        let storage = open_explicit(&data_dir).await;
+        storage.checkpoint_and_close().await.expect("close");
+    }
+    let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+    let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
+    let mut connection = open_live_wal_connection(&database_path).await;
+    assert_initial_wal_generation(&mut connection, &data_dir).await;
+    let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
+    assert_eq!(checkpointed, (0, 6, 6));
+
+    // The main database was checkpointed at schema version 4, so a corrupt current-generation
+    // frame must fail closed instead of falling back to that Healthy older checkpoint.
+    let wal_bytes = assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    let db_bytes = std::fs::read(&database_path).expect("read reused main db");
+    let live_snapshot = directory_snapshot(&data_dir);
+    let payload_offset = TEST_WAL_HEADER_BYTES
+        .checked_add(TEST_WAL_FRAME_HEADER_BYTES)
+        .and_then(|offset| offset.checked_add(8))
+        .expect("payload offset within reused WAL");
+    let checksum_offset = TEST_WAL_HEADER_BYTES
+        .checked_add(16)
+        .expect("frame checksum offset within reused WAL");
+
+    let mut tampered_payload = wal_bytes.clone();
+    flip_wal_byte(&mut tampered_payload, payload_offset, "tampered payload");
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-current-payload",
+        &db_bytes,
+        &tampered_payload,
+    );
+    assert_corrupt_wal_case(&dir, "tampered current-generation payload").await;
+
+    let mut tampered_checksum = wal_bytes.clone();
+    flip_wal_byte(&mut tampered_checksum, checksum_offset, "tampered checksum");
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-current-checksum",
+        &db_bytes,
+        &tampered_checksum,
+    );
+    assert_corrupt_wal_case(&dir, "tampered current-generation checksum").await;
+
+    let mut bad_magic = wal_bytes.clone();
+    flip_wal_byte(&mut bad_magic, 0, "corrupt header magic");
+    let dir = write_wal_case(root.path(), "corrupt-header-magic", &db_bytes, &bad_magic);
+    assert_corrupt_wal_case(&dir, "corrupted WAL header magic").await;
+
+    let mut bad_header_checksum = wal_bytes.clone();
+    flip_wal_byte(&mut bad_header_checksum, 24, "corrupt header checksum");
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-header-checksum",
+        &db_bytes,
+        &bad_header_checksum,
+    );
+    assert_corrupt_wal_case(&dir, "corrupted WAL header checksum").await;
+
+    let mut appended_half_frame = wal_bytes.clone();
+    appended_half_frame.extend_from_slice(&[0u8; 12]);
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-half-frame",
+        &db_bytes,
+        &appended_half_frame,
+    );
+    assert_corrupt_wal_case(&dir, "appended truncated half frame").await;
+
+    assert_eq!(
+        directory_snapshot(&data_dir),
+        live_snapshot,
+        "live data_dir must remain untouched by all corruption probes"
+    );
+    connection.close().await.expect("close raw sqlite");
+}
+
+fn test_frame_offset(frame_size: usize, index: usize) -> usize {
+    TEST_WAL_HEADER_BYTES
+        .checked_add(
+            frame_size
+                .checked_mul(index)
+                .expect("frame offset multiplication fits"),
+        )
+        .expect("frame offset fits usize")
+}
+
+#[derive(Clone, Copy)]
+enum TestWalChecksumOrder {
+    LittleEndian,
+    BigEndian,
+}
+
+impl TestWalChecksumOrder {
+    fn from_wal(wal: &[u8]) -> Self {
+        let magic_bytes: [u8; 4] = wal
+            .get(0..4)
+            .expect("WAL magic")
+            .try_into()
+            .expect("magic is four bytes");
+        match u32::from_be_bytes(magic_bytes) {
+            0x377f_0682 => Self::LittleEndian,
+            0x377f_0683 => Self::BigEndian,
+            other => panic!("unexpected WAL magic {other:#x}"),
+        }
+    }
+
+    const fn read_word(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Self::LittleEndian => u32::from_le_bytes(bytes),
+            Self::BigEndian => u32::from_be_bytes(bytes),
+        }
+    }
+}
+
+fn test_wal_checksum(
+    order: TestWalChecksumOrder,
+    data: &[u8],
+    mut s0: u32,
+    mut s1: u32,
+) -> (u32, u32) {
+    for chunk in data.chunks_exact(8) {
+        let x_bytes: [u8; 4] = chunk
+            .get(0..4)
+            .expect("checksum x")
+            .try_into()
+            .expect("x is four bytes");
+        let y_bytes: [u8; 4] = chunk
+            .get(4..8)
+            .expect("checksum y")
+            .try_into()
+            .expect("y is four bytes");
+        let x = order.read_word(x_bytes);
+        let y = order.read_word(y_bytes);
+        s0 = s0.wrapping_add(x).wrapping_add(s1);
+        s1 = s1.wrapping_add(y).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+fn test_frame_checksum(wal: &[u8], frame_size: usize, index: usize) -> (u32, u32) {
+    let start = test_frame_offset(frame_size, index);
+    let checksum_start = start.checked_add(16).expect("checksum start fits");
+    let checksum_end = start.checked_add(24).expect("checksum end fits");
+    let raw = wal
+        .get(checksum_start..checksum_end)
+        .expect("frame checksum bytes");
+    let ck0: [u8; 4] = raw
+        .get(0..4)
+        .expect("ck0")
+        .try_into()
+        .expect("ck0 is four bytes");
+    let ck1: [u8; 4] = raw
+        .get(4..8)
+        .expect("ck1")
+        .try_into()
+        .expect("ck1 is four bytes");
+    (u32::from_be_bytes(ck0), u32::from_be_bytes(ck1))
+}
+
+/// Rewrites `slot_index` as an uncommitted current-generation frame (`db_size == 0`) carrying
+/// the template frame's page number, salt, and payload with a valid running checksum.
+fn test_write_uncommitted_frame(
+    wal: &mut [u8],
+    frame_size: usize,
+    slot_index: usize,
+    template_index: usize,
+    previous_checksum: (u32, u32),
+) {
+    let order = TestWalChecksumOrder::from_wal(wal);
+    let template_start = test_frame_offset(frame_size, template_index);
+    let template_end = template_start
+        .checked_add(frame_size)
+        .expect("template end fits");
+    let template = wal
+        .get(template_start..template_end)
+        .expect("template frame")
+        .to_vec();
+    let slot_start = test_frame_offset(frame_size, slot_index);
+    let slot_end = slot_start.checked_add(frame_size).expect("slot end fits");
+    let slot = wal.get_mut(slot_start..slot_end).expect("slot frame");
+    slot.copy_from_slice(&template);
+    slot.get_mut(4..8)
+        .expect("db_size field")
+        .copy_from_slice(&[0_u8, 0, 0, 0]);
+    let payload: Vec<u8> = slot
+        .get(TEST_WAL_FRAME_HEADER_BYTES..)
+        .expect("frame payload")
+        .to_vec();
+    let (mid0, mid1) = test_wal_checksum(
+        order,
+        slot.get(0..8).expect("frame header prefix"),
+        previous_checksum.0,
+        previous_checksum.1,
+    );
+    let (ck0, ck1) = test_wal_checksum(order, &payload, mid0, mid1);
+    slot.get_mut(16..20)
+        .expect("frame checksum-1")
+        .copy_from_slice(&ck0.to_be_bytes());
+    slot.get_mut(20..24)
+        .expect("frame checksum-2")
+        .copy_from_slice(&ck1.to_be_bytes());
+}
+
+#[tokio::test]
+async fn inspect_readonly_trims_uncommitted_current_frames_before_stale_tail() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("uncommitted-trailing-wal-data");
+    {
+        let storage = open_explicit(&data_dir).await;
+        storage.checkpoint_and_close().await.expect("close");
+    }
+    let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+    let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
+    let mut connection = open_live_wal_connection(&database_path).await;
+    assert_initial_wal_generation(&mut connection, &data_dir).await;
+    let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
+    assert_eq!(checkpointed, (0, 6, 6));
+    let db_bytes = std::fs::read(&database_path).expect("read checkpointed main db");
+
+    // Committed v5 in frame 0, uncommitted current-gen frame in slot 1, old-salt tail in 2..5.
+    let wal_v5 = assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    let frame_size = wal_frame_size(&wal_v5);
+    let frame0_checksum = test_frame_checksum(&wal_v5, frame_size, 0);
+    let mut uncommitted_v5 = wal_v5.clone();
+    test_write_uncommitted_frame(&mut uncommitted_v5, frame_size, 1, 0, frame0_checksum);
+    let dir = write_wal_case(
+        root.path(),
+        "uncommitted-then-stale-v5",
+        &db_bytes,
+        &uncommitted_v5,
+    );
+    assert_inspect_unchanged(
+        &dir,
+        StorageInspectionStatus::SchemaVersionTooNew,
+        Some(5),
+        "committed v5 followed by uncommitted current frame and stale tail",
+    )
+    .await;
+
+    // Committed v4 in frames 0..1, uncommitted current-gen frame in slot 2, old-salt tail in 3..5.
+    let wal_v4 = assert_reused_commit_state(&mut connection, &wal_path, "4", 2).await;
+    let frame1_checksum = test_frame_checksum(&wal_v4, frame_size, 1);
+    let mut uncommitted_v4 = wal_v4.clone();
+    test_write_uncommitted_frame(&mut uncommitted_v4, frame_size, 2, 1, frame1_checksum);
+    let dir = write_wal_case(
+        root.path(),
+        "uncommitted-then-stale-v4",
+        &db_bytes,
+        &uncommitted_v4,
+    );
+    assert_inspect_unchanged(
+        &dir,
+        StorageInspectionStatus::Healthy,
+        Some(4),
+        "committed v4 followed by uncommitted current frame and stale tail",
+    )
+    .await;
+
+    // Bad checksum in the uncommitted current-generation frame must fail closed.
+    let mut corrupt_checksum = uncommitted_v4.clone();
+    let checksum_offset = test_frame_offset(frame_size, 2)
+        .checked_add(16)
+        .expect("checksum offset fits");
+    flip_wal_byte(
+        &mut corrupt_checksum,
+        checksum_offset,
+        "corrupt uncommitted checksum",
+    );
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-uncommitted-checksum",
+        &db_bytes,
+        &corrupt_checksum,
+    );
+    assert_corrupt_wal_case(&dir, "uncommitted frame with bad checksum").await;
+
+    // Tampered payload of the uncommitted current-generation frame must fail closed too.
+    let mut corrupt_payload = uncommitted_v4.clone();
+    let payload_offset = test_frame_offset(frame_size, 2)
+        .checked_add(TEST_WAL_FRAME_HEADER_BYTES)
+        .and_then(|offset| offset.checked_add(8))
+        .expect("payload offset fits");
+    flip_wal_byte(
+        &mut corrupt_payload,
+        payload_offset,
+        "corrupt uncommitted payload",
+    );
+    let dir = write_wal_case(
+        root.path(),
+        "corrupt-uncommitted-payload",
+        &db_bytes,
+        &corrupt_payload,
+    );
+    assert_corrupt_wal_case(&dir, "uncommitted frame with bad payload").await;
+
+    connection.close().await.expect("close raw sqlite");
 }

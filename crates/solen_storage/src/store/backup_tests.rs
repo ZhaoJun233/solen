@@ -1,5 +1,9 @@
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use aster_forge_crypto::MasterKey;
 use aster_forge_utils::time::SystemClock;
@@ -8,7 +12,7 @@ use solen_core::config::StorageConfig;
 use solen_core::ports::{StorageInspectionStatus, StoragePort};
 use tempfile::TempDir;
 
-use super::{FreshBackupGuard, verify_backup_artifact, verify_backup_integrity};
+use super::{TempBackupGuard, verify_backup_artifact, verify_backup_integrity};
 use crate::{
     CURRENT_SCHEMA_VERSION, MasterKeySource, SolenStorage, StorageError, StorageOpenOptions,
 };
@@ -274,7 +278,7 @@ async fn backup_to_preserves_preexisting_destination_on_failure() {
 }
 
 #[test]
-fn fresh_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
+fn temp_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
     let root = TempDir::new().expect("tempdir");
 
     let failed = root.path().join("failed-copy.db");
@@ -283,7 +287,7 @@ fn fresh_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
         path: failed.clone(),
         detail: "synthetic integrity failure".to_owned(),
     };
-    FreshBackupGuard::new(&failed).fail(&mut failure);
+    TempBackupGuard::new(&failed).fail(&mut failure);
     assert!(
         !failed.exists(),
         "explicit failure path must delete the unverified artifact"
@@ -292,7 +296,7 @@ fn fresh_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
     let dropped = root.path().join("aborted-copy.db");
     std::fs::write(&dropped, b"partial").expect("write aborted artifact");
     {
-        let _guard = FreshBackupGuard::new(&dropped);
+        let _guard = TempBackupGuard::new(&dropped);
     }
     assert!(
         !dropped.exists(),
@@ -301,7 +305,7 @@ fn fresh_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
 
     let kept = root.path().join("verified-copy.db");
     std::fs::write(&kept, b"verified").expect("write verified artifact");
-    FreshBackupGuard::new(&kept).disarm();
+    TempBackupGuard::new(&kept).disarm();
     assert!(
         kept.exists(),
         "disarmed guard must keep the verified artifact"
@@ -336,5 +340,251 @@ async fn backup_to_removes_fresh_artifact_when_vacuum_into_fails() {
         "failed VACUUM INTO must not leave a target file"
     );
     assert!(directory_entries(&locked_dir).is_empty());
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    future.as_mut().poll(&mut context)
+}
+
+fn assert_pending<F: Future>(future: &mut Pin<Box<F>>, label: &str) {
+    assert!(
+        matches!(poll_once(future), Poll::Pending),
+        "{label} backup future must reach Pending before publication"
+    );
+}
+
+async fn await_backup<F>(future: Pin<Box<F>>) -> Result<std::path::PathBuf, StorageError>
+where
+    F: Future<Output = Result<std::path::PathBuf, StorageError>>,
+{
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .expect("backup future timed out")
+}
+
+fn assert_no_staging_leftovers(dir: &Path) {
+    let leftovers = directory_entries(dir)
+        .into_iter()
+        .filter(|name| name.starts_with(".solen-backup") || name.contains(".tmp"))
+        .collect::<Vec<_>>();
+    assert!(
+        leftovers.is_empty(),
+        "staging files left behind: {leftovers:?}"
+    );
+}
+
+#[tokio::test]
+async fn backup_to_concurrent_poll_loser_preserves_winner_artifact() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let backup_dir = TempDir::new().expect("backup dir");
+    for round in 0..8 {
+        let target = backup_dir.path().join(format!("shared-target-{round}.db"));
+        let mut winner = Box::pin(storage.backup_to(&target));
+        let mut loser = Box::pin(storage.backup_to(&target));
+        assert_pending(&mut winner, "winner");
+        assert_pending(&mut loser, "loser");
+        let produced = await_backup(winner)
+            .await
+            .expect("first concurrent backup must publish");
+        assert_eq!(produced.file_name(), target.file_name());
+        let error = await_backup(loser)
+            .await
+            .expect_err("second concurrent backup must fail once target is published");
+        assert!(
+            matches!(error, StorageError::InvalidBackupTarget { .. }),
+            "round {round}: unexpected loser error: {error:?}"
+        );
+        assert!(
+            target.is_file(),
+            "round {round}: loser failure must not delete winner artifact"
+        );
+        verify_backup_integrity(&target)
+            .await
+            .expect("winner artifact must remain integrity-verified");
+        assert_no_staging_leftovers(backup_dir.path());
+    }
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
+async fn backup_to_failed_cleanup_preserves_externally_planted_target() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let backup_dir = TempDir::new().expect("backup dir");
+    let source = backup_dir.path().join("external-verified.db");
+    storage
+        .backup_to(&source)
+        .await
+        .expect("create verified external source");
+    for round in 0..8 {
+        let target = backup_dir.path().join(format!("raced-target-{round}.db"));
+        let mut pending = Box::pin(storage.backup_to(&target));
+        assert_pending(&mut pending, "pending backup");
+        std::fs::hard_link(&source, &target).expect("plant external hard link at target");
+        let planted = std::fs::read(&target).expect("read planted target");
+        let error = await_backup(pending)
+            .await
+            .expect_err("backup must fail when an external file occupies target");
+        assert!(
+            matches!(error, StorageError::InvalidBackupTarget { .. }),
+            "round {round}: unexpected error: {error:?}"
+        );
+        assert!(
+            target.is_file(),
+            "round {round}: failed cleanup must not delete planted target"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("reread planted target"),
+            planted,
+            "round {round}: failed cleanup must not modify planted target"
+        );
+        assert!(
+            source.is_file(),
+            "round {round}: external hard-link source must remain"
+        );
+        verify_backup_integrity(&target)
+            .await
+            .expect("planted verified target must stay valid");
+        assert_no_staging_leftovers(backup_dir.path());
+        remove_if_exists(&target);
+    }
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
+async fn concurrent_join_backups_yield_exactly_one_winner_without_leftovers() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let backup_dir = TempDir::new().expect("backup dir");
+    for round in 0..12 {
+        let target = backup_dir.path().join(format!("joined-target-{round}.db"));
+        let (left, right) = tokio::join!(storage.backup_to(&target), storage.backup_to(&target));
+        let (winner_path, loser_error) = match (left, right) {
+            (Ok(path), Err(error)) | (Err(error), Ok(path)) => (path, error),
+            (Ok(_), Ok(_)) => panic!("round {round}: both concurrent backups succeeded"),
+            (Err(_), Err(_)) => panic!("round {round}: both concurrent backups failed"),
+        };
+        assert_eq!(
+            winner_path.file_name(),
+            target.file_name(),
+            "round {round}: winner path must match target"
+        );
+        assert!(
+            matches!(loser_error, StorageError::InvalidBackupTarget { .. }),
+            "round {round}: unexpected loser error: {loser_error:?}"
+        );
+        assert!(
+            target.is_file(),
+            "round {round}: winner artifact must exist"
+        );
+        verify_backup_integrity(&target)
+            .await
+            .expect("winner artifact must pass integrity_check(1)");
+        assert_no_staging_leftovers(backup_dir.path());
+    }
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
+async fn backup_to_cancelled_during_vacuum_cleans_staging_without_touching_target() {
+    use aster_forge_db::ExecuteSql as _;
+
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    storage
+        .writer()
+        .execute_sql(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+             INSERT INTO meta(key, value, updated_unix) \
+             SELECT 'synthetic-probe-' || x, 'synthetic-value-' || x, 0 FROM cnt",
+        )
+        .await
+        .expect("seed synthetic rows to widen the VACUUM window");
+    let backup_dir = TempDir::new().expect("backup dir");
+    let mut cancelled_in_flight = 0_usize;
+
+    for round in 0..4 {
+        let target = backup_dir.path().join(format!("cancelled-{round}.db"));
+        let mut future = Box::pin(storage.backup_to(&target));
+        assert_pending(&mut future, "cancelled backup");
+        let mut observed_staging = false;
+        let mut finished_early = false;
+        for _ in 0..2_000 {
+            if directory_entries(backup_dir.path())
+                .iter()
+                .any(|name| name.starts_with(".solen-backup"))
+            {
+                observed_staging = true;
+                break;
+            }
+            match poll_once(&mut future) {
+                Poll::Pending => {}
+                Poll::Ready(_) => {
+                    finished_early = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if finished_early {
+            remove_if_exists(&target);
+            assert_no_staging_leftovers(backup_dir.path());
+            continue;
+        }
+        assert!(
+            observed_staging,
+            "round {round}: VACUUM INTO staging file must appear before publication"
+        );
+        cancelled_in_flight = cancelled_in_flight.saturating_add(1);
+        // Cancel the in-flight backup future while VACUUM INTO is still writing staging.
+        drop(future);
+        let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let leftovers = directory_entries(backup_dir.path());
+                if !leftovers
+                    .iter()
+                    .any(|name| name.starts_with(".solen-backup") || name.contains(".tmp"))
+                {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !cleaned {
+            let leftovers = directory_entries(backup_dir.path());
+            panic!("round {round}: cancelled backup left staging files: {leftovers:?}");
+        }
+        assert!(
+            !target.exists(),
+            "round {round}: cancelled backup must never publish its target"
+        );
+    }
+
+    assert!(
+        cancelled_in_flight > 0,
+        "at least one round must cancel VACUUM INTO while staging is in flight"
+    );
+    assert_no_staging_leftovers(backup_dir.path());
+
+    // The storage writer pool stays healthy for a subsequent full backup.
+    let follow_target = backup_dir.path().join("after-cancel.db");
+    storage
+        .backup_to(&follow_target)
+        .await
+        .expect("backup after cancellations must succeed");
+    verify_backup_integrity(&follow_target)
+        .await
+        .expect("follow-up backup must pass integrity_check(1)");
+    assert_no_staging_leftovers(backup_dir.path());
     storage.checkpoint_and_close().await.expect("close");
 }
