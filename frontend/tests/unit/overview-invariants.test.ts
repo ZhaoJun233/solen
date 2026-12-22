@@ -26,6 +26,8 @@ const SAMPLE_STATUS: StatusResponse = {
       dropped_turns: 3,
       mailbox_full: 7,
     },
+    rss_kib: null,
+    token_budget: null,
   },
   channels: [
     { kind: 'qq_private', label: 'QQ 机器人' },

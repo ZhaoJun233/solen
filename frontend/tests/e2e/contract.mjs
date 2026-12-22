@@ -23,6 +23,8 @@ const statusBody = {
     reminders_compiled: true,
     reminders_enabled: true,
     backpressure: { mailbox_full: 0, dropped_turns: 0 },
+    rss_kib: null,
+    token_budget: null,
   },
 };
 

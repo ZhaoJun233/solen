@@ -7,6 +7,7 @@ use solen_plugins::{
     SsrfSafeHttpClient, ToolRegistry, ToolRegistryError, connect_mcp_providers_until_shutdown,
 };
 use solen_storage::load_config_file;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -23,8 +24,24 @@ const COOLDOWN: Duration = Duration::from_secs(2);
 pub(super) struct ReloadGate {
     active: Arc<Mutex<()>>,
     last: Mutex<Option<Instant>>,
+    mcp_configured_enabled: Arc<AtomicUsize>,
 }
 impl ReloadGate {
+    pub(super) fn new(mcp_configured_enabled: usize) -> Self {
+        Self {
+            active: Arc::default(),
+            last: Mutex::new(None),
+            mcp_configured_enabled: Arc::new(AtomicUsize::new(mcp_configured_enabled)),
+        }
+    }
+
+    /// Shared counter of enabled MCP servers in the applied configuration; updated only after a
+    /// successful registry swap so online diagnostics never compare live providers to stale config.
+    #[cfg(unix)]
+    pub(super) fn mcp_configured_enabled(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.mcp_configured_enabled)
+    }
+
     pub(super) async fn drain(&self) {
         drop(self.active.lock().await);
     }
@@ -60,10 +77,11 @@ impl ReloadGate {
             }
             *last = Some(Instant::now());
         }
+        let mcp_configured_enabled = Arc::clone(&self.mcp_configured_enabled);
         // A disconnected HTTP client must not strand a candidate or interrupt retirement.
         tokio::spawn(async move {
             let _guard = guard;
-            reload(path, tools, store, shutdown).await
+            reload(path, tools, store, shutdown, mcp_configured_enabled).await
         })
         .await
         .map_err(|_err| internal())?
@@ -80,6 +98,7 @@ async fn reload(
     tools: Arc<ToolRegistry>,
     store: Arc<dyn SecretStore>,
     shutdown: CancellationToken,
+    mcp_configured_enabled: Arc<AtomicUsize>,
 ) -> Result<ReloadResult, Error> {
     let read = tokio::task::spawn_blocking(move || {
         load_config_file(
@@ -97,6 +116,12 @@ async fn reload(
             code: "invalid_request",
             message: "Invalid configuration".into(),
         })?;
+    let enabled_configured = config
+        .tools
+        .mcp_servers
+        .iter()
+        .filter(|server| server.enabled)
+        .count();
     let candidates = connect_mcp_providers_until_shutdown(
         &config.tools.mcp_servers,
         &SsrfSafeHttpClient::new(),
@@ -137,6 +162,7 @@ async fn reload(
             },
             ToolRegistryError::LockPoisoned | ToolRegistryError::GenerationExhausted => internal(),
         })?;
+    mcp_configured_enabled.store(enabled_configured, Ordering::Release);
     Ok(ReloadResult {
         reloaded: true,
         provider_count: tools.provider_count(),

@@ -20,6 +20,9 @@
 mod config_path;
 mod doctor;
 mod init;
+#[cfg(unix)]
+mod local_transport;
+mod online;
 mod rbac;
 mod status;
 #[cfg(test)]
@@ -39,7 +42,7 @@ use aster_forge_utils::time::{SystemClock, TimeSource};
 use clap::{Parser, Subcommand};
 use solen_channels::LocalChannel;
 use solen_core::channel::ChannelKind;
-use solen_core::config::{ConfigError, EnvOverrides, PortPolicy};
+use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig};
 use solen_core::error::SolenError;
 use solen_core::migration::{
     ArchivedPolicy, LegacyMigrationSpec, MigrationMode, UnreadableSecretPolicy,
@@ -95,6 +98,9 @@ pub enum Command {
         /// Single-turn prompt message (enables non-interactive pipe mode).
         #[arg(long)]
         message: Option<String>,
+        /// Offline zero-tool single-process mode (required on non-Linux; Linux defaults to UDS).
+        #[arg(long)]
+        standalone: bool,
     },
     /// Manage AEAD-encrypted secrets stored in `solen.db`.
     Secrets {
@@ -258,6 +264,19 @@ pub enum CliError {
     /// Offline doctor completed with failed checks.
     #[error("doctor found {0} failed check(s)")]
     DoctorFailed(usize),
+    /// Online local chat over UDS is only available on Linux.
+    #[error(
+        "online local chat over the local UDS socket is only supported on Linux; pass --standalone for the offline zero-tool single-process mode"
+    )]
+    OnlineChatUnsupported,
+    /// Local UDS IPC transport or protocol failure.
+    #[error("local IPC failed: {0}")]
+    LocalIpc(String),
+    /// `--standalone` could not acquire the exclusive data directory lock.
+    #[error(
+        "cannot start --standalone offline chat: data directory is locked by a running solend (solen.lock held); stop the running daemon, or on Linux omit --standalone to connect through the local UDS socket"
+    )]
+    StandaloneLocked,
     /// Existing database has no original master key; refuse to generate a replacement.
     #[error(
         "refusing to initialize existing database '{database}': master key '{key_file}' is missing and SOLEN_MASTER_KEY is not set; restore the original master.key or provide SOLEN_MASTER_KEY"
@@ -362,14 +381,21 @@ pub async fn execute_async(
             session,
             model,
             message,
+            standalone,
         } => {
             let resolved = config_path::resolve_config_path(config);
+            let mode = if standalone {
+                ChatMode::Standalone
+            } else {
+                ChatMode::Online
+            };
             run_chat(
                 resolved.as_deref(),
                 env,
                 &session,
                 model,
                 message,
+                mode,
                 input,
                 out,
                 storage_options,
@@ -487,6 +513,12 @@ fn write_report(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatMode {
+    Online,
+    Standalone,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI chat subcommand aggregates parsed flags, IO streams, and testable storage options"
@@ -497,15 +529,73 @@ async fn run_chat(
     session: &str,
     model_alias: Option<String>,
     single_message: Option<String>,
+    mode: ChatMode,
     input: &mut impl BufRead,
     out: &mut impl Write,
     storage_options: StorageOpenOptions,
 ) -> Result<(), CliError> {
-    let loaded = load_config_file(config_path, env, PortPolicy::AllowEphemeral)?;
+    if mode == ChatMode::Standalone {
+        let loaded = load_config_file(config_path, env, PortPolicy::AllowEphemeral)?;
+        return run_chat_standalone(
+            loaded,
+            session,
+            model_alias,
+            single_message,
+            input,
+            out,
+            storage_options,
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    {
+        let loaded = load_config_file(config_path, env, PortPolicy::AllowEphemeral)?;
+        local_transport::run_chat_uds(&loaded, session, model_alias, single_message, input, out)
+            .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            config_path,
+            env,
+            session,
+            model_alias,
+            single_message,
+            input,
+            out,
+            storage_options,
+        );
+        Err(CliError::OnlineChatUnsupported)
+    }
+}
+
+async fn run_chat_standalone(
+    loaded: SolenConfig,
+    session: &str,
+    model_alias: Option<String>,
+    single_message: Option<String>,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    storage_options: StorageOpenOptions,
+) -> Result<(), CliError> {
     let time_source: Arc<dyn TimeSource> = Arc::new(SystemClock);
-    let storage =
-        SolenStorage::open_with_options(&loaded.storage, Arc::clone(&time_source), storage_options)
-            .await?;
+    let storage = match SolenStorage::open_with_options(
+        &loaded.storage,
+        Arc::clone(&time_source),
+        storage_options,
+    )
+    .await
+    {
+        Ok(storage) => storage,
+        Err(StorageError::Lock(solen_storage::LockError::AlreadyLocked { .. })) => {
+            return Err(CliError::StandaloneLocked);
+        }
+        Err(err) => return Err(CliError::Storage(err)),
+    };
+    writeln!(
+        out,
+        "[standalone] offline single-process mode: zero tools enabled (no MCP or built-in tools are loaded or called)"
+    )?;
     let storage_arc = Arc::new(storage.clone());
 
     let mut provider_router = ProviderRouter::from_config(
@@ -543,6 +633,7 @@ async fn run_chat(
         memory: Arc::clone(&storage_arc) as Arc<dyn MemoryRepo>,
         llm: Arc::clone(&providers) as Arc<dyn LlmProviderPort>,
         channels,
+        // Zero-tool offline boundary: no builtin, reminder, or MCP tool is registered or exposed.
         tools: None,
         time_source,
     });
@@ -762,6 +853,12 @@ async fn run_backup(
     storage_options: StorageOpenOptions,
 ) -> Result<(), CliError> {
     let loaded = load_config_file(config_path, env, PortPolicy::AllowEphemeral)?;
+    #[cfg(unix)]
+    if let Some(result) = local_transport::try_online_backup(&loaded, output).await {
+        let path = result?;
+        writeln!(out, "backup ok: {path}")?;
+        return Ok(());
+    }
     let storage =
         SolenStorage::open_with_options(&loaded.storage, Arc::new(SystemClock), storage_options)
             .await?;

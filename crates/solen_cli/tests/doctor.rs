@@ -276,7 +276,7 @@ async fn doctor_offline_preserves_preexisting_sqlite_sidecars_byte_for_byte() {
 }
 
 #[test]
-fn doctor_offline_reports_bad_config_and_requires_explicit_offline_flag() {
+fn doctor_offline_reports_bad_config_and_online_skips_when_daemon_absent() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = tmp.path().join("bad.toml");
     std::fs::write(&cfg, b"[server\nbind_host = \n").expect("write bad config");
@@ -311,12 +311,16 @@ fn doctor_offline_reports_bad_config_and_requires_explicit_offline_flag() {
         .output()
         .expect("init");
     assert!(init.status.success());
-    let missing_flag = solen(tmp.path())
+    let online = solen(tmp.path())
         .args(["doctor", "--config", good.display().to_string().as_str()])
         .output()
-        .expect("doctor without offline");
-    assert!(!missing_flag.status.success());
-    assert!(stderr_text(&missing_flag).contains("--offline"));
+        .expect("doctor online without daemon");
+    assert!(online.status.success(), "{}", stderr_text(&online));
+    assert!(
+        stdout_text(&online).contains("[SKIP] online:"),
+        "{}",
+        stdout_text(&online)
+    );
 }
 
 #[test]

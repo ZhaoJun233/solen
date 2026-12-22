@@ -1,5 +1,6 @@
 //! Webhook readiness, credential validation and supervised Feishu identity refresh.
-use super::{EngineSink, ServerError};
+use super::ServerError;
+use crate::runtime::{EngineSink, require_credential};
 use aster_forge_logging::warn;
 use aster_forge_utils::time::TimeSource;
 use solen_channels::{
@@ -71,7 +72,7 @@ pub(super) async fn assemble(
     .into_iter()
     .flatten()
     {
-        super::require_credential(storage.as_ref(), name, "feishu").await?;
+        require_credential(storage.as_ref(), name, "feishu").await?;
     }
     let count = storage
         .list_rules()

@@ -31,6 +31,12 @@ fn int64() -> Value {
 fn nullable_int64() -> Value {
     json!({"type":["integer","null"],"format":"int64"})
 }
+fn uint64() -> Value {
+    json!({"type":"integer","minimum":0})
+}
+fn nullable_uint64() -> Value {
+    json!({"type":["integer","null"],"minimum":0})
+}
 fn nullable_string() -> Value {
     json!({"type":["string","null"]})
 }
@@ -80,13 +86,35 @@ fn ready() -> Value {
         "components":{"type":"object","additionalProperties":{"type":"boolean"}}
     }))
 }
+fn token_budget() -> Value {
+    let counter = uint64();
+    json!({
+        "type":["object","null"],
+        "description":"Active UTC daily token budget window; null when budgeting is disabled.",
+        "required":[
+            "window_utc_day","daily_limit","used_tokens","reserved_tokens","settled_tokens",
+            "unresolved_tokens","remaining_tokens","active_reserved_attempts",
+            "unresolved_attempts","per_turn_max_tokens","max_output_tokens_per_call"
+        ],
+        "properties":{
+            "window_utc_day":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"UTC calendar day (YYYY-MM-DD) described by this snapshot."},
+            "daily_limit":counter,"used_tokens":counter,"reserved_tokens":counter,
+            "settled_tokens":counter,"unresolved_tokens":counter,"remaining_tokens":counter,
+            "active_reserved_attempts":counter,"unresolved_attempts":counter,
+            "per_turn_max_tokens":nullable_uint64(),
+            "max_output_tokens_per_call":{"type":["integer","null"],"minimum":0,"maximum":4_294_967_295_u64}
+        }
+    })
+}
 fn status() -> Value {
     let counter = json!({"type":"integer","minimum":0});
     let components = json!({"type":"object","additionalProperties":{"type":"boolean"}});
     let runtime = object(json!({
         "active_actors":counter,"channel_count":counter,"provider_count":counter,"tool_count":counter,
         "reminders_compiled":{"type":"boolean"},"reminders_enabled":{"type":"boolean"},
-        "backpressure":object(json!({"dropped_turns":counter,"mailbox_full":counter}))
+        "backpressure":object(json!({"dropped_turns":counter,"mailbox_full":counter})),
+        "rss_kib":{"type":["integer","null"],"minimum":0,"description":"Resident set size in KiB from Linux /proc/self/status VmRSS; null when unavailable."},
+        "token_budget":token_budget()
     }));
     let provider = object(json!({
         "id":{"type":"string"},"kind":{"enum":["openai_compatible","anthropic","gemini"]},

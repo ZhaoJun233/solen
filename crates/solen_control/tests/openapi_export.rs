@@ -2,8 +2,6 @@
 use serde_json::Value;
 use solen_control::openapi::document;
 
-const VERSION: &str = "0.1.0-alpha.1";
-
 fn pointer<'a>(doc: &'a Value, path: &str) -> &'a Value {
     doc.pointer(path).expect("documented pointer")
 }
@@ -48,8 +46,8 @@ fn assert_required_contains(schema: &Value, expected: &[&str]) {
 
 #[test]
 fn exports_deterministic_headless_document_and_writes_requested_snapshot() {
-    let first = document(VERSION);
-    let second = document(VERSION);
+    let first = document();
+    let second = document();
     let first_bytes = serde_json::to_vec(&first).expect("serialize first");
     let second_bytes = serde_json::to_vec(&second).expect("serialize second");
     assert_eq!(
@@ -68,8 +66,12 @@ fn exports_deterministic_headless_document_and_writes_requested_snapshot() {
 
 #[test]
 fn health_and_ready_schemas_are_split_with_required_fields() {
-    let doc = document(VERSION);
+    let doc = document();
     assert_eq!(pointer(&doc, "/openapi"), &Value::from("3.1.0"));
+    assert_eq!(
+        pointer(&doc, "/info/version"),
+        &Value::from(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(
         pointer(&doc, "/paths").as_object().expect("paths").len(),
         13
@@ -113,7 +115,7 @@ fn health_and_ready_schemas_are_split_with_required_fields() {
 
 #[test]
 fn status_schema_declares_required_fields_and_tight_enums() {
-    let doc = document(VERSION);
+    let doc = document();
     let status = response_schema(&doc, "/api/v1/status", "get", "200");
     assert_required_contains(
         status,
@@ -138,6 +140,8 @@ fn status_schema_declares_required_fields_and_tight_enums() {
             "reminders_compiled",
             "reminders_enabled",
             "backpressure",
+            "rss_kib",
+            "token_budget",
         ],
     );
     let backpressure = pointer(status, "/properties/runtime/properties/backpressure");
@@ -172,8 +176,60 @@ fn status_schema_declares_required_fields_and_tight_enums() {
 }
 
 #[test]
+fn status_schema_declares_nullable_rss_and_token_budget_contract() {
+    let doc = document();
+    let status = response_schema(&doc, "/api/v1/status", "get", "200");
+    let rss_kib = pointer(status, "/properties/runtime/properties/rss_kib");
+    assert_eq!(
+        pointer(rss_kib, "/type"),
+        &serde_json::json!(["integer", "null"])
+    );
+    assert_eq!(pointer(rss_kib, "/minimum"), &Value::from(0));
+    let token_budget = pointer(status, "/properties/runtime/properties/token_budget");
+    assert_eq!(
+        pointer(token_budget, "/type"),
+        &serde_json::json!(["object", "null"])
+    );
+    assert_required_contains(
+        token_budget,
+        &[
+            "window_utc_day",
+            "daily_limit",
+            "used_tokens",
+            "reserved_tokens",
+            "settled_tokens",
+            "unresolved_tokens",
+            "remaining_tokens",
+            "active_reserved_attempts",
+            "unresolved_attempts",
+            "per_turn_max_tokens",
+            "max_output_tokens_per_call",
+        ],
+    );
+    assert_eq!(
+        pointer(token_budget, "/properties/window_utc_day/pattern"),
+        &Value::from("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    );
+    assert_eq!(
+        pointer(token_budget, "/properties/per_turn_max_tokens/type"),
+        &serde_json::json!(["integer", "null"])
+    );
+    assert_eq!(
+        pointer(token_budget, "/properties/max_output_tokens_per_call/type"),
+        &serde_json::json!(["integer", "null"])
+    );
+    assert_eq!(
+        pointer(
+            token_budget,
+            "/properties/max_output_tokens_per_call/maximum"
+        ),
+        &Value::from(4_294_967_295_u64)
+    );
+}
+
+#[test]
 fn conversation_schemas_declare_required_nullable_and_optional_pacing() {
-    let doc = document(VERSION);
+    let doc = document();
     let page = response_schema(&doc, "/api/v1/conversations", "get", "200");
     assert_required_contains(page, &["items", "next_cursor"]);
     let cursor = pointer(page, "/properties/next_cursor");
@@ -248,7 +304,7 @@ fn conversation_schemas_declare_required_nullable_and_optional_pacing() {
 
 #[test]
 fn rule_fact_reminder_secret_and_reload_schemas_are_calibrated() {
-    let doc = document(VERSION);
+    let doc = document();
     let rules = response_schema(&doc, "/api/v1/access-rules", "get", "200");
     let rule = pointer(rules, "/properties/items/items");
     assert_required_contains(
@@ -328,7 +384,7 @@ fn rule_fact_reminder_secret_and_reload_schemas_are_calibrated() {
 
 #[test]
 fn reminder_schema_is_minimal_metadata_without_raw_payload_or_creator() {
-    let doc = document(VERSION);
+    let doc = document();
     let reminders = response_schema(&doc, "/api/v1/reminders", "get", "200");
     assert_required_contains(reminders, &["conversation_key_masked", "items"]);
     assert_eq!(
@@ -388,7 +444,7 @@ fn reminder_schema_is_minimal_metadata_without_raw_payload_or_creator() {
 
 #[test]
 fn request_schemas_annotate_patch_and_rule_constraints() {
-    let doc = document(VERSION);
+    let doc = document();
     let patch = request_schema(&doc, "/api/v1/conversations/{key}", "patch");
     assert_eq!(pointer(patch, "/minProperties"), &Value::from(1));
     assert_eq!(pointer(patch, "/additionalProperties"), &Value::from(false));
@@ -443,7 +499,7 @@ fn request_schemas_annotate_patch_and_rule_constraints() {
 
 #[test]
 fn request_schemas_annotate_secret_and_query_parameters() {
-    let doc = document(VERSION);
+    let doc = document();
     let secret = request_schema(&doc, "/api/v1/secrets/{name}", "put");
     assert_eq!(
         pointer(secret, "/properties/value/x-utf8-max-bytes"),

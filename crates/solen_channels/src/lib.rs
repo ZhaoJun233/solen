@@ -20,6 +20,7 @@
 pub mod chunking;
 pub mod endpoint_policy;
 pub mod feishu;
+pub mod local_ipc;
 pub use feishu::{FeishuChannel, FeishuDeps};
 pub mod qq_official;
 pub use qq_official::{QqOfficialChannel, QqOfficialDeps};
@@ -112,6 +113,9 @@ impl ReadinessProbe for ChannelRegistry {
         !self.channels.is_empty()
     }
 }
+
+/// Bounded retention for [`LocalChannel`] delivered-message history.
+const MAX_LOCAL_DELIVERED_HISTORY: usize = 1_024;
 
 /// In-process local channel adapter powering `solen chat` and end-to-end integration tests.
 #[derive(Clone)]
@@ -219,6 +223,15 @@ impl ChannelOutboundPort for LocalChannel {
             }
             let id = self.seq.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut guard) = self.delivered.lock() {
+                // Bound retained history so a long-lived daemon serving UDS turns cannot grow
+                // memory without limit; UDS receipts come from the supervisor, never this buffer.
+                if guard.len() >= MAX_LOCAL_DELIVERED_HISTORY {
+                    let excess = guard
+                        .len()
+                        .saturating_add(1)
+                        .saturating_sub(MAX_LOCAL_DELIVERED_HISTORY);
+                    let _ = guard.drain(..excess);
+                }
                 guard.push(message.clone());
             }
             Ok(Some(format!("local-out-{}-{id}", self.instance_id)))

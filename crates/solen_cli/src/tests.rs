@@ -244,6 +244,7 @@ async fn chat_supports_single_message_pipe_and_interactive_multiturn_modes() {
     let pipe_cli = Cli::try_parse_from([
         "solen",
         "chat",
+        "--standalone",
         "--config",
         cfg_path.to_str().expect("cfg str"),
         "--session",
@@ -261,10 +262,12 @@ async fn chat_supports_single_message_pipe_and_interactive_multiturn_modes() {
     )
     .await
     .expect("pipe chat ok");
-    assert_eq!(
-        String::from_utf8(pipe_out).expect("utf-8").trim(),
-        "cli-reply-2"
+    let pipe_text = String::from_utf8(pipe_out).expect("utf-8");
+    assert!(
+        pipe_text.contains("[standalone] offline single-process mode: zero tools enabled"),
+        "{pipe_text}"
     );
+    assert_eq!(pipe_text.lines().last(), Some("cli-reply-2"));
 
     // 2. Interactive mode continuing the same session across 2 lines then `/exit`.
     let mut repl_in = Cursor::new(b"Second turn\n/exit\n".to_vec());
@@ -272,6 +275,7 @@ async fn chat_supports_single_message_pipe_and_interactive_multiturn_modes() {
     let repl_cli = Cli::try_parse_from([
         "solen",
         "chat",
+        "--standalone",
         "--config",
         cfg_path.to_str().expect("cfg str"),
         "--session",
@@ -288,10 +292,9 @@ async fn chat_supports_single_message_pipe_and_interactive_multiturn_modes() {
     .await
     .expect("interactive chat ok");
     // Re-reads Turn 1 from SQLite -> system + 2 history + current = 4 messages!
-    assert_eq!(
-        String::from_utf8(repl_out).expect("utf-8").trim(),
-        "cli-reply-4"
-    );
+    let repl_text = String::from_utf8(repl_out).expect("utf-8");
+    assert!(repl_text.contains("[standalone]"));
+    assert_eq!(repl_text.lines().last(), Some("cli-reply-4"));
 
     server.abort();
 }

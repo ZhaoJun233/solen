@@ -1,9 +1,10 @@
-//! `solen doctor --offline`: strictly read-only diagnostics.
+//! `solen doctor`: offline read-only diagnostics plus optional online probes delegated to the
+//! running daemon over the protected UDS socket.
 //!
-//! Guarantees: zero network IO, zero subprocesses, and zero filesystem writes (no directory
-//! creation, no lock acquisition, no migration; the database is only opened read-only immutable).
-//! Missing or unreadable optional artifacts are reported as warnings; validation failures and
-//! insecure permissions fail the command.
+//! `--offline` guarantees zero network IO, zero subprocesses, and zero filesystem writes (no
+//! directory creation, no lock acquisition, no migration; the database is only opened read-only
+//! immutable). Missing or unreadable optional artifacts are reported as warnings; validation
+//! failures and insecure permissions fail the command.
 
 use std::io::Write;
 use std::path::Path;
@@ -18,6 +19,7 @@ use solen_storage::{
 
 use crate::CliError;
 use crate::config_path::resolve_config_path;
+use crate::online::OnlineStatus;
 use crate::status::OutputFormat;
 
 /// Arguments for `solen doctor`.
@@ -26,12 +28,40 @@ pub struct DoctorArgs {
     /// Optional path to `config.toml` (or `SOLEN_CONFIG`).
     #[arg(long, env = "SOLEN_CONFIG")]
     pub(crate) config: Option<std::path::PathBuf>,
-    /// Run strictly offline diagnostics without touching the network or filesystem.
+    /// Run strictly offline diagnostics without touching the network or filesystem (skip online probes).
     #[arg(long)]
     pub(crate) offline: bool,
     /// Output encoding.
     #[arg(long, value_enum, default_value = "text")]
     pub(crate) format: OutputFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoctorMode {
+    Offline,
+    Online,
+}
+
+impl DoctorMode {
+    const fn json_label(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Online => "online",
+        }
+    }
+
+    const fn text_label(self) -> &'static str {
+        self.json_label()
+    }
+}
+
+fn map_online_status(status: OnlineStatus) -> CheckStatus {
+    match status {
+        OnlineStatus::Pass => CheckStatus::Pass,
+        OnlineStatus::Warn => CheckStatus::Warn,
+        OnlineStatus::Fail => CheckStatus::Fail,
+        OnlineStatus::Skipped => CheckStatus::Skipped,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +96,7 @@ impl CheckStatus {
 struct Check {
     name: String,
     status: CheckStatus,
-    code: &'static str,
+    code: String,
     detail: String,
 }
 
@@ -74,34 +104,33 @@ impl Check {
     fn new(
         name: impl Into<String>,
         status: CheckStatus,
-        code: &'static str,
+        code: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
         Self {
             name: name.into(),
             status,
-            code,
+            code: code.into(),
             detail: detail.into(),
         }
     }
 }
 
-/// Runs offline diagnostics with explicit streams.
+/// Runs offline (and unless `--offline`, online) diagnostics with explicit streams.
 ///
 /// # Errors
-/// Returns [`CliError::DoctorFailed`] when any check fails, or [`CliError::InvalidInput`] when
-/// invoked without `--offline`.
+/// Returns [`CliError::DoctorFailed`] when any check fails.
 pub(crate) async fn run_doctor(
     args: DoctorArgs,
     env: &EnvOverrides,
     out: &mut impl Write,
     storage_options: &StorageOpenOptions,
 ) -> Result<(), CliError> {
-    if !args.offline {
-        return Err(CliError::InvalidInput(
-            "online doctor is not available yet; run `solen doctor --offline`".to_owned(),
-        ));
-    }
+    let mode = if args.offline {
+        DoctorMode::Offline
+    } else {
+        DoctorMode::Online
+    };
     let config_path = resolve_config_path(args.config);
     let mut checks = Vec::new();
     let loaded =
@@ -114,7 +143,15 @@ pub(crate) async fn run_doctor(
                     "config_invalid",
                     describe_config_error(&error),
                 ));
-                return finish_report(out, args.format, config_path.as_deref(), &checks);
+                if mode == DoctorMode::Online {
+                    checks.push(Check::new(
+                        "online",
+                        CheckStatus::Skipped,
+                        "online_config_invalid",
+                        "online checks skipped because configuration could not be loaded",
+                    ));
+                }
+                return finish_report(out, args.format, config_path.as_deref(), &checks, mode);
             }
         };
     checks.push(Check::new(
@@ -139,7 +176,21 @@ pub(crate) async fn run_doctor(
     );
     check_storage_readonly(&loaded, &mut checks).await;
     check_mcp_stdio(&loaded, &mut checks);
-    finish_report(out, args.format, config_path.as_deref(), &checks)
+    if mode == DoctorMode::Online {
+        #[cfg(unix)]
+        let online = crate::online::collect_online_checks(&loaded).await;
+        #[cfg(not(unix))]
+        let online = crate::online::unsupported_online_checks();
+        for check in online {
+            checks.push(Check::new(
+                check.name,
+                map_online_status(check.status),
+                check.code,
+                check.detail,
+            ));
+        }
+    }
+    finish_report(out, args.format, config_path.as_deref(), &checks, mode)
 }
 
 fn config_source_label(path: Option<&Path>) -> String {
@@ -606,6 +657,7 @@ fn finish_report(
     format: OutputFormat,
     config_path: Option<&Path>,
     checks: &[Check],
+    mode: DoctorMode,
 ) -> Result<(), CliError> {
     let mut passed: usize = 0;
     let mut warned: usize = 0;
@@ -627,13 +679,13 @@ fn finish_report(
                     serde_json::json!({
                         "name": check.name,
                         "status": check.status.json_label(),
-                        "code": check.code,
+                        "code": check.code.as_str(),
                         "detail": check.detail,
                     })
                 })
                 .collect();
             let report = serde_json::json!({
-                "mode": "offline",
+                "mode": mode.json_label(),
                 "config": config_source_label(config_path),
                 "checks": items,
                 "summary": {"pass": passed, "warn": warned, "fail": failed, "skipped": skipped},
@@ -644,7 +696,8 @@ fn finish_report(
         OutputFormat::Text => {
             writeln!(
                 out,
-                "doctor (offline) config={}",
+                "doctor ({}) config={}",
+                mode.text_label(),
                 config_source_label(config_path)
             )?;
             for check in checks {
@@ -696,12 +749,12 @@ mod tests {
             .expect("open storage")
     }
 
-    async fn storage_check(config: &SolenConfig) -> (CheckStatus, &'static str) {
+    async fn storage_check(config: &SolenConfig) -> (CheckStatus, String) {
         let mut checks = Vec::new();
         check_storage_readonly(config, &mut checks).await;
         let check = checks.first().expect("single storage check");
         assert_eq!(checks.len(), 1);
-        (check.status, check.code)
+        (check.status, check.code.clone())
     }
 
     #[tokio::test]
@@ -711,7 +764,7 @@ mod tests {
         config.storage.data_dir = dir.path().join("data");
         assert_eq!(
             storage_check(&config).await,
-            (CheckStatus::Warn, "storage_uninitialized")
+            (CheckStatus::Warn, "storage_uninitialized".to_owned())
         );
         assert!(
             !config.storage.data_dir.exists(),
@@ -724,7 +777,7 @@ mod tests {
         let healthy_bytes = std::fs::read(&db).expect("read healthy db");
         assert_eq!(
             storage_check(&config).await,
-            (CheckStatus::Pass, "storage_healthy")
+            (CheckStatus::Pass, "storage_healthy".to_owned())
         );
         assert_eq!(
             std::fs::read(&db).expect("reread healthy db"),
@@ -741,7 +794,7 @@ mod tests {
         storage.checkpoint_and_close().await.expect("close v3");
         assert_eq!(
             storage_check(&config).await,
-            (CheckStatus::Fail, "storage_needs_migration")
+            (CheckStatus::Fail, "storage_needs_migration".to_owned())
         );
 
         let storage = open(&config).await;
@@ -753,13 +806,13 @@ mod tests {
         storage.checkpoint_and_close().await.expect("close v5");
         assert_eq!(
             storage_check(&config).await,
-            (CheckStatus::Fail, "storage_schema_too_new")
+            (CheckStatus::Fail, "storage_schema_too_new".to_owned())
         );
 
         std::fs::write(&db, b"this is not a valid sqlite database").expect("corrupt db");
         assert_eq!(
             storage_check(&config).await,
-            (CheckStatus::Fail, "storage_corrupted")
+            (CheckStatus::Fail, "storage_corrupted".to_owned())
         );
     }
 

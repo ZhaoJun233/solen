@@ -205,8 +205,10 @@ fn request_schema(op: Operation) -> Value {
     json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
 /// Generate a document without inheriting authentication on public probes.
+///
+/// `info.version` is bound to the workspace package version so release bumps propagate automatically.
 #[must_use]
-pub fn document(version: &str) -> Value {
+pub fn document() -> Value {
     let mut paths = std::collections::BTreeMap::<&str, Map<String, Value>>::new();
     for route in ROUTE_MANIFEST {
         let mut operation = Map::new();
@@ -237,7 +239,7 @@ pub fn document(version: &str) -> Value {
         );
     }
     json!({
-        "openapi":"3.1.0","info":{"title":"Solen control API","version":version},"paths":paths,
+        "openapi":"3.1.0","info":{"title":"Solen control API","version":env!("CARGO_PKG_VERSION")},"paths":paths,
         "components":{
             "securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer"}},
             "responses":{"ControlError":responses::error()}

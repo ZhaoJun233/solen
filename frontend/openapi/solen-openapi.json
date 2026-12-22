@@ -1699,6 +1699,88 @@
                         "reminders_enabled": {
                           "type": "boolean"
                         },
+                        "rss_kib": {
+                          "description": "Resident set size in KiB from Linux /proc/self/status VmRSS; null when unavailable.",
+                          "minimum": 0,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "token_budget": {
+                          "description": "Active UTC daily token budget window; null when budgeting is disabled.",
+                          "properties": {
+                            "active_reserved_attempts": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "daily_limit": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "max_output_tokens_per_call": {
+                              "maximum": 4294967295,
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "per_turn_max_tokens": {
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "remaining_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "reserved_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "settled_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "unresolved_attempts": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "unresolved_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "used_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "window_utc_day": {
+                              "description": "UTC calendar day (YYYY-MM-DD) described by this snapshot.",
+                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "window_utc_day",
+                            "daily_limit",
+                            "used_tokens",
+                            "reserved_tokens",
+                            "settled_tokens",
+                            "unresolved_tokens",
+                            "remaining_tokens",
+                            "active_reserved_attempts",
+                            "unresolved_attempts",
+                            "per_turn_max_tokens",
+                            "max_output_tokens_per_call"
+                          ],
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
                         "tool_count": {
                           "minimum": 0,
                           "type": "integer"
@@ -1711,6 +1793,8 @@
                         "provider_count",
                         "reminders_compiled",
                         "reminders_enabled",
+                        "rss_kib",
+                        "token_budget",
                         "tool_count"
                       ],
                       "type": "object"

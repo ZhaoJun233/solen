@@ -1,8 +1,10 @@
 use crate::reload::ReloadGate;
+use crate::runtime_metrics::{current_rss_kib, project_token_budget};
+use aster_forge_utils::time::TimeSource;
 use sha2::{Digest, Sha256};
 use solen_core::{
     channel::ConversationKey,
-    config::{ServerConfig, valid_control_token},
+    config::{BudgetConfig, ServerConfig, valid_control_token},
     policy::{RuleValidationError, validate_access_rule, validate_official_tools},
     ports::{
         AccessRule, AccessRuleRepo, BackpressureStatus, BotControlPort, ChannelStatus,
@@ -53,6 +55,8 @@ pub(super) struct ControlFacade {
     pub config_path: Option<PathBuf>,
     pub reload: Arc<ReloadGate>,
     pub shutdown: CancellationToken,
+    pub budget: BudgetConfig,
+    pub time_source: Arc<dyn TimeSource>,
 }
 const NO_CONVERSATION: Error = Error::NotFound {
     code: "conversation_not_found",
@@ -103,6 +107,14 @@ impl ControlAdminPort for ControlFacade {
                 })
                 .collect::<Vec<_>>();
             counts.provider_count = providers.len();
+            let rss_kib = current_rss_kib();
+            let token_budget = project_token_budget(
+                &self.budget,
+                self.time_source.as_ref(),
+                self.storage.as_ref(),
+            )
+            .await
+            .map_err(Error::Domain)?;
             Ok(ControlStatus {
                 runtime: ControlRuntime {
                     counts,
@@ -112,8 +124,8 @@ impl ControlAdminPort for ControlFacade {
                         dropped_turns,
                         mailbox_full: dropped_turns.saturating_add(metrics.evicted_low_priority),
                     },
-                    rss_kib: None,
-                    token_budget: None,
+                    rss_kib,
+                    token_budget,
                 },
                 channels: self
                     .channels
@@ -298,5 +310,130 @@ impl ControlAdminPort for ControlFacade {
             drop((key, id, now));
             Err(DISABLED)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use aster_forge_crypto::MasterKey;
+    use aster_forge_utils::time::{SystemClock, TimeSource};
+    use solen_core::config::BudgetConfig;
+    use solen_core::ports::{
+        BudgetAttemptId, BudgetReserveRequest, ControlAdminPort, TokenBudgetPort,
+    };
+    use solen_engine::EngineRuntime;
+    use solen_plugins::ToolRegistry;
+    use solen_providers::ProviderRouter;
+    use solen_storage::{MasterKeySource, SolenStorage, StorageOpenOptions};
+    use tokio_util::sync::CancellationToken;
+
+    use super::ControlFacade;
+    use crate::reload::ReloadGate;
+
+    fn options() -> StorageOpenOptions {
+        StorageOpenOptions {
+            master_key: MasterKeySource::Explicit(
+                MasterKey::new("solen-control-test-master-key-10001-abcdef0123456789")
+                    .expect("valid master key"),
+            ),
+            ..StorageOpenOptions::default()
+        }
+    }
+
+    fn facade(storage: Arc<SolenStorage>, budget: BudgetConfig) -> ControlFacade {
+        ControlFacade {
+            storage,
+            engine: Arc::new(EngineRuntime::new()),
+            tools: Arc::new(ToolRegistry::empty()),
+            providers: Arc::new(ProviderRouter::new()),
+            channels: Vec::new(),
+            control_key: None,
+            reminders_enabled: false,
+            config_path: None,
+            reload: Arc::new(ReloadGate::default()),
+            shutdown: CancellationToken::new(),
+            budget,
+            time_source: Arc::new(SystemClock),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_projects_null_rss_when_unavailable_and_disabled_budget_as_null() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = solen_core::config::SolenConfig::default();
+        config.storage.data_dir = tmp.path().join("data");
+        let storage =
+            SolenStorage::open_with_options(&config.storage, Arc::new(SystemClock), options())
+                .await
+                .expect("open storage");
+        let storage_arc = Arc::new(storage.clone());
+        let control = facade(Arc::clone(&storage_arc), BudgetConfig::default());
+        let status = control.status().await.expect("status");
+        assert_eq!(status.runtime.token_budget, None);
+        assert_eq!(
+            status.runtime.rss_kib,
+            crate::runtime_metrics::current_rss_kib()
+        );
+        if !cfg!(target_os = "linux") {
+            assert_eq!(status.runtime.rss_kib, None);
+        }
+        drop(control);
+        drop(storage_arc);
+        storage.checkpoint_and_close().await.expect("close storage");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test reads the synthetic SystemClock directly"
+    )]
+    async fn status_projects_enabled_budget_window_and_reserved_attempt_tokens() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = solen_core::config::SolenConfig::default();
+        config.storage.data_dir = tmp.path().join("data");
+        let storage =
+            SolenStorage::open_with_options(&config.storage, Arc::new(SystemClock), options())
+                .await
+                .expect("open storage");
+        let budget = BudgetConfig {
+            daily_token_budget: Some(1_000),
+            per_call_max_output_tokens: Some(128),
+            per_turn_max_tokens: Some(500),
+            ..BudgetConfig::default()
+        };
+        let today = SystemClock.now().format("%Y-%m-%d").to_string();
+        storage
+            .reserve_attempt(&BudgetReserveRequest {
+                attempt_id: BudgetAttemptId::new("control-attempt-10001"),
+                window_utc_day: today.clone(),
+                reserved_tokens: 120,
+                daily_limit_tokens: 1_000,
+                provider_id: "synthetic-provider".to_owned(),
+                model: "synthetic-model".to_owned(),
+                trace_id: None,
+                now_unix: SystemClock.now().timestamp(),
+            })
+            .await
+            .expect("reserve");
+        let storage_arc = Arc::new(storage.clone());
+        let control = facade(Arc::clone(&storage_arc), budget);
+        let status = control.status().await.expect("status");
+        let projected = status.runtime.token_budget.expect("budget present");
+        assert_eq!(projected.window_utc_day, today);
+        assert_eq!(projected.daily_limit, 1_000);
+        assert_eq!(projected.used_tokens, 120);
+        assert_eq!(projected.reserved_tokens, 120);
+        assert_eq!(projected.settled_tokens, 0);
+        assert_eq!(projected.unresolved_tokens, 0);
+        assert_eq!(projected.remaining_tokens, 880);
+        assert_eq!(projected.active_reserved_attempts, 1);
+        assert_eq!(projected.unresolved_attempts, 0);
+        assert_eq!(projected.per_turn_max_tokens, Some(500));
+        assert_eq!(projected.max_output_tokens_per_call, Some(128));
+        drop(control);
+        drop(storage_arc);
+        storage.checkpoint_and_close().await.expect("close storage");
     }
 }

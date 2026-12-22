@@ -10,6 +10,7 @@ import {
   type ConversationPatchRequest,
   type ConversationRecord,
   type ConversationsListResponse,
+  type ControlTokenBudget,
   type HealthResponse,
   type OpenApiDocumentResponse,
   type ReadyResponse,
@@ -42,6 +43,61 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isFiniteInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value);
+}
+
+function isSafeNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+const UTC_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function requireSafeNonNegativeInt(raw: unknown, field: string): number {
+  if (!isSafeNonNegativeInt(raw)) {
+    failContract(`status.runtime.token_budget.${field} 必须是非负安全整数`);
+  }
+  return raw;
+}
+
+function parseOptionalBudgetLimit(raw: unknown, field: string): number | null {
+  if (raw === null) {
+    return null;
+  }
+  return requireSafeNonNegativeInt(raw, field);
+}
+
+function parseControlTokenBudget(raw: unknown): ControlTokenBudget | null {
+  if (raw === null) {
+    return null;
+  }
+  if (!isRecord(raw)) {
+    failContract('status.runtime.token_budget 必须是对象或 null');
+  }
+  if (typeof raw.window_utc_day !== 'string' || !UTC_DAY_PATTERN.test(raw.window_utc_day)) {
+    failContract('status.runtime.token_budget.window_utc_day 必须是 YYYY-MM-DD');
+  }
+  const maxOutputTokensPerCall = parseOptionalBudgetLimit(
+    raw.max_output_tokens_per_call,
+    'max_output_tokens_per_call',
+  );
+  if (maxOutputTokensPerCall !== null && maxOutputTokensPerCall > MAX_U32) {
+    failContract(`status.runtime.token_budget.max_output_tokens_per_call 不能超过 ${MAX_U32}`);
+  }
+  return {
+    window_utc_day: raw.window_utc_day,
+    daily_limit: requireSafeNonNegativeInt(raw.daily_limit, 'daily_limit'),
+    used_tokens: requireSafeNonNegativeInt(raw.used_tokens, 'used_tokens'),
+    reserved_tokens: requireSafeNonNegativeInt(raw.reserved_tokens, 'reserved_tokens'),
+    settled_tokens: requireSafeNonNegativeInt(raw.settled_tokens, 'settled_tokens'),
+    unresolved_tokens: requireSafeNonNegativeInt(raw.unresolved_tokens, 'unresolved_tokens'),
+    remaining_tokens: requireSafeNonNegativeInt(raw.remaining_tokens, 'remaining_tokens'),
+    active_reserved_attempts: requireSafeNonNegativeInt(
+      raw.active_reserved_attempts,
+      'active_reserved_attempts',
+    ),
+    unresolved_attempts: requireSafeNonNegativeInt(raw.unresolved_attempts, 'unresolved_attempts'),
+    per_turn_max_tokens: parseOptionalBudgetLimit(raw.per_turn_max_tokens, 'per_turn_max_tokens'),
+    max_output_tokens_per_call: maxOutputTokensPerCall,
+  };
 }
 
 export function failContract(detail: string): never {
@@ -141,6 +197,22 @@ export function validateStatusResponse(raw: unknown): StatusResponse {
     failContract('status.runtime 数值或布尔字段缺失');
   }
 
+  const rssRaw = rt.rss_kib;
+  let rssKib: number | null;
+  if (rssRaw === null) {
+    rssKib = null;
+  } else if (isSafeNonNegativeInt(rssRaw)) {
+    rssKib = rssRaw;
+  } else {
+    failContract('status.runtime.rss_kib 缺失或类型非法');
+  }
+
+  const budgetRaw = rt.token_budget;
+  if (budgetRaw === undefined) {
+    failContract('status.runtime.token_budget 缺失');
+  }
+  const tokenBudget = parseControlTokenBudget(budgetRaw);
+
   if (!Array.isArray(raw.channels) || !Array.isArray(raw.providers)) {
     failContract('status.channels 或 providers 必须是数组');
   }
@@ -196,6 +268,8 @@ export function validateStatusResponse(raw: unknown): StatusResponse {
         dropped_turns: bp.dropped_turns,
         mailbox_full: bp.mailbox_full,
       },
+      rss_kib: rssKib,
+      token_budget: tokenBudget,
     },
     channels,
     providers,

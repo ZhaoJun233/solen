@@ -30,6 +30,8 @@ const SYNTHETIC_STATUS = {
     reminders_compiled: true,
     reminders_enabled: true,
     backpressure: { dropped_turns: 0, mailbox_full: 0 },
+    rss_kib: null,
+    token_budget: null,
   },
   channels: [{ kind: 'qq_private', label: 'QQ 机器人' }],
   providers: [

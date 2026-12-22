@@ -31,6 +31,8 @@ const STATUS_DTO = {
     reminders_compiled: true,
     reminders_enabled: false,
     backpressure: { dropped_turns: 0, mailbox_full: 0 },
+    rss_kib: null,
+    token_budget: null,
   },
   channels: [],
   providers: [],

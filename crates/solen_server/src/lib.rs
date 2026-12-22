@@ -19,67 +19,49 @@
 )]
 
 mod control;
+#[cfg(unix)]
+mod doctor_probe;
+mod logging_config;
 mod provider_wiring;
 mod reload;
+mod runtime;
+mod runtime_metrics;
 mod shutdown_join;
 mod startup_audit;
+#[cfg(unix)]
+mod uds;
 mod webhooks;
-use control::{AuthSnapshot, ControlFacade};
-use reload::ReloadGate;
-use solen_core::ports::MetricsAuthMode;
-use std::{
-    collections::BTreeMap, future::Future, io, net::SocketAddr, path::Path, pin::Pin, sync::Arc,
-    time::Duration,
-};
 
-use aster_forge_logging::{
-    LevelFilter, LogFormat as ForgeLogFormat, Logging, LoggingConfig, OutputConfig, Retention,
-    Rotation, StartupNotes, info,
-};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aster_forge_logging::{Logging, StartupNotes, info};
 use aster_forge_metrics::MetricsProvider;
 use aster_forge_panic::{PanicHookConfig, install_panic_hook};
-use aster_forge_runtime::{
-    AsterRuntime, AsterRuntimeError, RuntimeComponentKind, RuntimeServiceComponent,
-    try_runtime_component_with_shutdown,
-};
+use aster_forge_runtime::AsterRuntimeError;
 use aster_forge_utils::time::{SystemClock, TimeSource};
-use solen_channels::{
-    ChannelRouter, FeishuChannel, ImageFetcher, LocalChannel, OneBotChannelDeps, OneBotV11Channel,
-    QqOfficialChannel, QqOfficialDeps, media::GlobalMediaBudget,
-};
-use solen_control::{ControlPlaneState, ReadinessState, build_router};
-use solen_core::channel::ChannelKind;
-use solen_core::config::{
-    ConfigError, LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings,
-    OneBotConnectionMode, PortPolicy, SolenConfig,
-};
+use solen_channels::{ChannelRouter, LocalChannel, OneBotV11Channel};
+use solen_control::{ControlPlaneState, ReadinessState};
+use solen_core::config::{ConfigError, SolenConfig};
 use solen_core::error::SolenError;
-#[cfg(feature = "reminders")]
-use solen_core::ports::ReminderStorePort;
-use solen_core::ports::{
-    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, InboundDispatchPort,
-    LlmProviderPort, MemoryRepo, ReadinessProbe, ReverseWsIngressPort, SecretStore,
-    ToolRegistryPort,
-};
+use solen_engine::EngineRuntime;
 #[cfg(feature = "reminders")]
 use solen_engine::ReminderDispatcher;
-use solen_engine::{
-    EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig, ReplyPacingDefaults,
-};
-use solen_plugins::{
-    BuiltinToolDeps, PluginHostBuildError, SsrfSafeHttpClient, ToolRegistry, build_tool_registry,
-};
-use solen_providers::{ProviderBuildError, ProviderRouter};
+use solen_plugins::{PluginHostBuildError, ToolRegistry};
+use solen_providers::ProviderBuildError;
 use solen_storage::{
     ConfigLoadError, SolenStorage, StorageError, StorageOpenOptions, env_overrides_from_process,
     load_config_file,
 };
 use thiserror::Error;
-use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-type HttpServiceFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+pub use logging_config::to_forge_logging_config;
+use runtime::HttpServiceFuture;
 
 /// Errors returned while preparing or running `solend`.
 #[derive(Debug, Error)]
@@ -114,56 +96,19 @@ pub enum ServerError {
     /// `AsterRuntime` lifecycle execution failed.
     #[error("runtime lifecycle error: {0}")]
     Runtime(#[from] AsterRuntimeError),
-}
-
-// The engine owns the outbound channel map, so the return edge must not keep it alive.
-struct EngineSink(std::sync::OnceLock<std::sync::Weak<EngineRuntime>>);
-
-impl EngineSink {
-    fn engine(&self) -> Option<Arc<EngineRuntime>> {
-        self.0.get()?.upgrade()
-    }
-}
-
-impl InboundDispatchPort for EngineSink {
-    fn admit_webhook(
-        &self,
-        request: solen_core::ports::WebhookAdmissionRequest,
-    ) -> solen_core::ports::BoxFuture<
-        '_,
-        Result<solen_core::ports::InboundAdmissionOutcome, solen_core::error::SolenError>,
-    > {
-        Box::pin(async move {
-            let Some(engine) = self.engine() else {
-                return Ok(solen_core::ports::InboundAdmissionOutcome::Closing);
-            };
-            engine.admit_webhook(request).await
-        })
-    }
-
-    fn dispatch(
-        &self,
-        message: solen_core::ports::InboundMessage,
-    ) -> solen_core::ports::BoxFuture<'_, Result<(), solen_core::error::SolenError>> {
-        Box::pin(async move {
-            let engine = self
-                .engine()
-                .ok_or(solen_core::error::SolenError::Cancelled {
-                    component: "server",
-                })?;
-            engine.dispatch(message).await
-        })
-    }
+    /// Local UDS IPC directory/socket setup or security validation failed.
+    #[error("local IPC setup failed: {0}")]
+    LocalIpc(String),
 }
 
 /// Prepared `solend` runtime bound to a TCP socket with live storage, providers, tools, and engine.
 pub struct PreparedServer {
     local_addr: SocketAddr,
-    runtime: AsterRuntime<HttpServiceFuture>,
+    runtime: aster_forge_runtime::AsterRuntime<HttpServiceFuture>,
     shutdown_token: CancellationToken,
     metrics: MetricsProvider,
     control_state: ControlPlaneState,
-    reload: Arc<ReloadGate>,
+    reload: Arc<reload::ReloadGate>,
     storage: SolenStorage,
     engine: Arc<EngineRuntime>,
     tool_registry: Arc<ToolRegistry>,
@@ -178,6 +123,8 @@ pub struct PreparedServer {
     channel_router: ChannelRouter,
     local_channel: LocalChannel,
     shutdown_grace: Duration,
+    #[cfg(unix)]
+    local_ipc: Option<uds::LocalIpcRuntime>,
 }
 
 impl PreparedServer {
@@ -234,9 +181,9 @@ impl PreparedServer {
         self.reminder_dispatcher.as_ref()
     }
 
-    /// Runs `AsterRuntime` until termination signal or cancellation, then stops the reminder
-    /// dispatcher, drains engine actors, shuts down MCP sessions/subprocesses, checkpoints `SQLite`
-    /// WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
+    /// Runs `AsterRuntime` until termination signal or cancellation, then stops UDS IPC, the
+    /// reminder dispatcher, drains engine actors, shuts down MCP sessions/subprocesses, checkpoints
+    /// `SQLite` WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
     ///
     /// # Errors
     /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, checkpoint, or metrics shutdown fails.
@@ -246,13 +193,17 @@ impl PreparedServer {
         let run_result = self.runtime.run().await;
         let shutdown_started = tokio::time::Instant::now();
         self.shutdown_token.cancel();
+        #[cfg(unix)]
+        if let Some(local_ipc) = self.local_ipc {
+            local_ipc.stop().await;
+        }
         control_state.mark_ready(ReadinessState::NotReady);
         // Release webhook adapters stuck in first-permission reads before draining leases.
         self.engine.cancel_admission();
         control_state.drain_channel_ingress().await;
         self.reload.drain().await;
 
-        // Shutdown order: HTTP -> OneBot forward -> reminders/pruner -> engine -> tools -> WAL -> metrics.
+        // Shutdown order: HTTP -> UDS -> OneBot forward -> reminders/pruner -> engine -> tools -> WAL -> metrics.
         if let Some(handle) = refresh {
             shutdown_join::observe_join(handle.await, "bot_refresh");
         }
@@ -302,68 +253,6 @@ impl PreparedServer {
     }
 }
 
-/// Converts pure Layer 0 [`LoggingSettings`] into concrete `aster_forge_logging::LoggingConfig`.
-#[must_use]
-pub fn to_forge_logging_config(settings: &LoggingSettings) -> LoggingConfig {
-    let level = map_log_level(settings.level);
-    let targets = settings
-        .targets
-        .iter()
-        .map(|(target, lvl)| (target.clone(), map_log_level(*lvl)))
-        .collect();
-    let outputs = settings.outputs.iter().map(map_log_output).collect();
-    LoggingConfig {
-        level,
-        targets,
-        outputs,
-    }
-}
-
-const fn map_log_level(level: LogLevel) -> LevelFilter {
-    match level {
-        LogLevel::Off => LevelFilter::Off,
-        LogLevel::Error => LevelFilter::Error,
-        LogLevel::Warn => LevelFilter::Warn,
-        LogLevel::Info => LevelFilter::Info,
-        LogLevel::Debug => LevelFilter::Debug,
-        LogLevel::Trace => LevelFilter::Trace,
-    }
-}
-
-const fn map_log_format(format: LogFormat) -> ForgeLogFormat {
-    match format {
-        LogFormat::Text => ForgeLogFormat::Text,
-        LogFormat::Json => ForgeLogFormat::Json,
-    }
-}
-
-const fn map_log_rotation(rotation: LogRotation) -> Rotation {
-    match rotation {
-        LogRotation::Never => Rotation::Never,
-        LogRotation::Hourly => Rotation::Hourly,
-        LogRotation::Daily => Rotation::Daily,
-    }
-}
-
-fn map_log_output(output: &LogOutputConfig) -> OutputConfig {
-    match output {
-        LogOutputConfig::Console { format } => OutputConfig::Console {
-            format: map_log_format(*format),
-        },
-        LogOutputConfig::File {
-            path,
-            format,
-            rotation,
-            retention,
-        } => OutputConfig::File {
-            path: path.clone(),
-            format: map_log_format(*format),
-            rotation: map_log_rotation(*rotation),
-            retention: retention.map(Retention::Files),
-        },
-    }
-}
-
 /// Prepares all subsystems with default storage options, binds the HTTP listener, and constructs `AsterRuntime`.
 ///
 /// # Errors
@@ -397,12 +286,12 @@ pub async fn prepare_server_with_config_path(
     storage_options: StorageOpenOptions,
     config_path: Option<&Path>,
 ) -> Result<PreparedServer, ServerError> {
-    prepare(
+    runtime::prepare(
         config,
         time_source,
         storage_options,
         config_path,
-        Synthetic::default(),
+        runtime::Synthetic::default(),
     )
     .await
 }
@@ -415,23 +304,17 @@ pub async fn prepare_server_with_synthetic_feishu(
     storage_options: StorageOpenOptions,
     api: Arc<dyn solen_channels::feishu::SyntheticApi>,
 ) -> Result<PreparedServer, ServerError> {
-    prepare(
+    runtime::prepare(
         config,
         time_source,
         storage_options,
         None,
-        Synthetic {
+        runtime::Synthetic {
             feishu: Some(api),
-            ..Synthetic::default()
+            ..runtime::Synthetic::default()
         },
     )
     .await
-}
-
-#[derive(Default)]
-struct Synthetic {
-    feishu: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
-    qq: Option<Arc<dyn solen_channels::qq_official::SyntheticApi>>,
 }
 
 /// Exercise the real webhook and actor pipeline with an in-process QQ service.
@@ -442,536 +325,17 @@ pub async fn prepare_server_with_synthetic_qq(
     storage_options: StorageOpenOptions,
     api: Arc<dyn solen_channels::qq_official::SyntheticApi>,
 ) -> Result<PreparedServer, ServerError> {
-    prepare(
+    runtime::prepare(
         config,
         time_source,
         storage_options,
         None,
-        Synthetic {
+        runtime::Synthetic {
             qq: Some(api),
-            ..Synthetic::default()
+            ..runtime::Synthetic::default()
         },
     )
     .await
-}
-
-async fn prepare(
-    config: &SolenConfig,
-    time_source: Arc<dyn TimeSource>,
-    storage_options: StorageOpenOptions,
-    config_path: Option<&Path>,
-    synthetic: Synthetic,
-) -> Result<PreparedServer, ServerError> {
-    config.validate_with_policy(PortPolicy::AllowEphemeral)?;
-    #[cfg(feature = "web-ui")]
-    validate_web_ui_mounts(config)?;
-    let storage =
-        SolenStorage::open_with_options(&config.storage, Arc::clone(&time_source), storage_options)
-            .await?;
-    let storage_arc = Arc::new(storage.clone());
-
-    let (router, metrics) =
-        provider_wiring::build_router_and_metrics(config, &storage_arc, Arc::clone(&time_source))?;
-    let providers = Arc::new(router);
-    let Adapters {
-        local_channel,
-        channel_router,
-        onebot_channel,
-        hooks,
-        sink,
-    } = assemble_channels(config, &storage_arc, &time_source, synthetic).await?;
-    let tool_registry = prepare_tools(config, &storage_arc, time_source.clone()).await?;
-
-    let outbound_map = channel_router.channel_map();
-    let engine = Arc::new(build_engine_runtime(
-        config,
-        &storage_arc,
-        &providers,
-        &tool_registry,
-        outbound_map.clone(),
-        Arc::clone(&time_source),
-    ));
-    bind_channels(&engine, sink, onebot_channel.as_ref(), &hooks, config);
-    let reload = Arc::new(ReloadGate::default());
-    let facade = ControlFacade {
-        storage: storage_arc.clone(),
-        engine: engine.clone(),
-        tools: tool_registry.clone(),
-        providers,
-        channels: channel_router.descriptors(),
-        control_key: config
-            .server
-            .control_token_ref
-            .clone()
-            .filter(|name| !name.starts_with("${")),
-        reminders_enabled: cfg!(feature = "reminders") && config.tools.reminders.enabled,
-        config_path: config_path.map(Path::to_owned),
-        reload: reload.clone(),
-        shutdown: CancellationToken::new(),
-    };
-    let (local_addr, runtime, shutdown_token, metrics, control_state) = match setup_http_plane(
-        config,
-        facade,
-        &channel_router,
-        onebot_channel.as_ref(),
-        &hooks,
-        time_source.clone(),
-        metrics,
-    )
-    .await
-    {
-        Ok(parts) => parts,
-        Err(err) => {
-            tool_registry.shutdown().await;
-            engine.shutdown(Duration::from_secs(1)).await;
-            return Err(err);
-        }
-    };
-
-    if let Some(binding) = hooks.qq {
-        binding.activate(&shutdown_token);
-    }
-    let bot_refresh = if let Some(binding) = hooks.feishu {
-        binding.start(&shutdown_token).await
-    } else {
-        None
-    };
-    let onebot_forward_task = spawn_onebot_forward_if_enabled(config, onebot_channel.as_ref());
-    let pruner = provider_wiring::start_pruner(config, &storage_arc, &time_source, &shutdown_token);
-
-    #[cfg(feature = "reminders")]
-    let reminders = spawn_optional_reminders(config, &storage_arc, outbound_map, time_source);
-
-    Ok(PreparedServer {
-        local_addr,
-        runtime,
-        shutdown_token,
-        metrics,
-        control_state,
-        reload,
-        storage,
-        engine,
-        tool_registry,
-        #[cfg(feature = "reminders")]
-        reminder_dispatcher: reminders.dispatcher,
-        #[cfg(feature = "reminders")]
-        reminder_task: reminders.task,
-        bot_refresh,
-        onebot_channel,
-        onebot_forward_task,
-        budget_pruner: pruner,
-        channel_router,
-        local_channel,
-        shutdown_grace: Duration::from_secs(config.engine.shutdown_grace_secs.max(1)),
-    })
-}
-
-#[cfg(feature = "web-ui")]
-fn validate_web_ui_mounts(config: &SolenConfig) -> Result<(), ConfigError> {
-    for path in [
-        config.channels.feishu.webhook_path.as_str(),
-        config.channels.qq_official.webhook_path.as_str(),
-        config.channels.onebot_v11.reverse_ws_path.as_str(),
-    ] {
-        if solen_control::web_ui_mount_conflict(path) {
-            return Err(ConfigError::InvalidChannelSetting {
-                detail: "channel mount path conflicts with embedded web UI".to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
-async fn require_credential(
-    store: &dyn SecretStore,
-    name: &str,
-    component: &'static str,
-) -> Result<(), ServerError> {
-    if name.is_empty()
-        || store.resolve(name).await?.is_none_or(|s| {
-            s.expose().trim().is_empty() || s.expose().chars().any(char::is_control)
-        })
-    {
-        return Err(SolenError::PolicyDenied {
-            component,
-            reason: "credential_unavailable",
-        }
-        .into());
-    }
-    Ok(())
-}
-struct Webhooks {
-    feishu: Option<Arc<webhooks::Binding<FeishuChannel>>>,
-    qq: Option<Arc<webhooks::Binding<QqOfficialChannel>>>,
-}
-struct Adapters {
-    local_channel: LocalChannel,
-    channel_router: ChannelRouter,
-    onebot_channel: Option<Arc<OneBotV11Channel>>,
-    hooks: Webhooks,
-    sink: Arc<EngineSink>,
-}
-async fn assemble_channels(
-    config: &SolenConfig,
-    storage_arc: &Arc<SolenStorage>,
-    time_source: &Arc<dyn TimeSource>,
-    synthetic: Synthetic,
-) -> Result<Adapters, ServerError> {
-    let local_channel = LocalChannel::new();
-    let (mut channel_router, onebot_channel) =
-        build_channel_router(config, &local_channel, storage_arc, time_source.clone())?;
-    let sink = Arc::new(EngineSink(std::sync::OnceLock::new()));
-    let budget = GlobalMediaBudget::default();
-    let feishu = webhooks::assemble(
-        &config.channels.feishu,
-        storage_arc,
-        time_source.clone(),
-        sink.clone(),
-        &mut channel_router,
-        budget.clone(),
-        synthetic.feishu,
-    )
-    .await?;
-    let q = &config.channels.qq_official;
-    let qq = if q.enabled {
-        require_credential(
-            storage_arc.as_ref(),
-            q.client_secret_ref.as_deref().unwrap_or_default(),
-            "qq_official",
-        )
-        .await?;
-        let mut channel = QqOfficialChannel::new(
-            q.clone(),
-            QqOfficialDeps {
-                secrets: storage_arc.clone(),
-                clock: time_source.clone(),
-                ingress: sink.clone(),
-                images: Arc::new(ImageFetcher::new()),
-                budget,
-                revocations: storage_arc.clone(),
-            },
-        )?;
-        if let Some(api) = synthetic.qq {
-            channel.use_synthetic_api(api);
-        }
-        let channel = Arc::new(channel);
-        channel_router.register_outbound("QQ Official", channel.clone(), None);
-        channel_router.register_webhook(channel.clone());
-        Some(Arc::new(webhooks::Binding::new(channel, sink.clone())))
-    } else {
-        None
-    };
-    let hooks = Webhooks { feishu, qq };
-
-    Ok(Adapters {
-        local_channel,
-        channel_router,
-        onebot_channel,
-        hooks,
-        sink,
-    })
-}
-
-fn bind_channels(
-    engine: &Arc<EngineRuntime>,
-    sink: Arc<EngineSink>,
-    onebot_channel: Option<&Arc<OneBotV11Channel>>,
-    hooks: &Webhooks,
-    config: &SolenConfig,
-) {
-    sink.0.get_or_init(|| Arc::downgrade(engine));
-    if let Some(onebot) = onebot_channel {
-        onebot.set_inbound_sink(sink);
-    }
-    if let Some(adapter) = &hooks.qq {
-        engine.register_enricher(
-            adapter.channel.clone(),
-            Duration::from_millis(config.channels.qq_official.enrichment_timeout_ms),
-        );
-    }
-    if let Some(adapter) = &hooks.feishu {
-        engine.register_enricher(
-            adapter.channel.clone(),
-            Duration::from_millis(config.channels.feishu.enrichment_timeout_ms),
-        );
-    }
-}
-
-async fn prepare_tools(
-    config: &SolenConfig,
-    storage: &Arc<SolenStorage>,
-    time_source: Arc<dyn TimeSource>,
-) -> Result<Arc<ToolRegistry>, ServerError> {
-    let deps = BuiltinToolDeps {
-        http: SsrfSafeHttpClient::new(),
-        secret_store: Some(storage.clone()),
-        memory_repo: Some(storage.clone()),
-        #[cfg(feature = "reminders")]
-        reminder_store: Some(storage.clone()),
-        time_source,
-    };
-    Ok(Arc::new(build_tool_registry(&config.tools, deps).await?))
-}
-
-fn build_readiness_probes(
-    storage: &Arc<SolenStorage>,
-    providers: &Arc<ProviderRouter>,
-    router_probe: Arc<ChannelRouter>,
-    tool_registry: &Arc<ToolRegistry>,
-    engine: &EngineRuntime,
-    onebot_channel: Option<&Arc<OneBotV11Channel>>,
-) -> Vec<Arc<dyn ReadinessProbe>> {
-    let mut probes: Vec<Arc<dyn ReadinessProbe>> = vec![
-        Arc::clone(storage) as Arc<dyn ReadinessProbe>,
-        Arc::clone(providers) as Arc<dyn ReadinessProbe>,
-        router_probe as Arc<dyn ReadinessProbe>,
-        Arc::clone(tool_registry) as Arc<dyn ReadinessProbe>,
-        Arc::new(engine.clone()) as Arc<dyn ReadinessProbe>,
-    ];
-    if let Some(onebot) = onebot_channel {
-        probes.push(Arc::clone(onebot) as Arc<dyn ReadinessProbe>);
-    }
-    probes
-}
-
-fn spawn_onebot_forward_if_enabled(
-    config: &SolenConfig,
-    onebot_channel: Option<&Arc<OneBotV11Channel>>,
-) -> Option<(CancellationToken, JoinHandle<()>)> {
-    if config.channels.onebot_v11.mode != OneBotConnectionMode::ForwardWs {
-        return None;
-    }
-    let onebot = onebot_channel?;
-    let ob_cancel = CancellationToken::new();
-    let ob_handle = Arc::clone(onebot).spawn_forward_ws(ob_cancel.clone());
-    Some((ob_cancel, ob_handle))
-}
-
-fn build_channel_router(
-    config: &SolenConfig,
-    local_channel: &LocalChannel,
-    storage: &Arc<SolenStorage>,
-    time_source: Arc<dyn TimeSource>,
-) -> Result<(ChannelRouter, Option<Arc<OneBotV11Channel>>), ServerError> {
-    let mut router = ChannelRouter::new();
-    router.register_outbound(
-        "Synthetic Local Channel",
-        Arc::new(local_channel.clone()) as Arc<dyn ChannelOutboundPort>,
-        None,
-    );
-    let onebot = if config.channels.onebot_v11.enabled {
-        let adapter = Arc::new(OneBotV11Channel::new(
-            config.channels.onebot_v11.clone(),
-            OneBotChannelDeps {
-                secret_store: Some(Arc::clone(storage) as Arc<dyn SecretStore>),
-                time_source,
-                inbound_sink: None,
-                image_fetcher: None,
-            },
-        )?);
-        router.register_outbound(
-            "OneBot v11 Channel",
-            Arc::clone(&adapter) as Arc<dyn ChannelOutboundPort>,
-            None,
-        );
-        Some(adapter)
-    } else {
-        None
-    };
-    Ok((router, onebot))
-}
-
-async fn setup_http_plane(
-    config: &SolenConfig,
-    facade: ControlFacade,
-    channels: &ChannelRouter,
-    onebot_channel: Option<&Arc<OneBotV11Channel>>,
-    hooks: &Webhooks,
-    time_source: Arc<dyn TimeSource>,
-    metrics: MetricsProvider,
-) -> Result<
-    (
-        SocketAddr,
-        AsterRuntime<HttpServiceFuture>,
-        CancellationToken,
-        MetricsProvider,
-        ControlPlaneState,
-    ),
-    ServerError,
-> {
-    let mut probes = build_readiness_probes(
-        &facade.storage,
-        &facade.providers,
-        Arc::new(channels.clone()),
-        &facade.tools,
-        &facade.engine,
-        onebot_channel,
-    );
-    if let Some(binding) = &hooks.qq {
-        probes.push(binding.clone());
-    }
-    if let Some(binding) = &hooks.feishu {
-        probes.push(binding.clone());
-    }
-    let auth = AuthSnapshot::resolve(&config.server, facade.storage.as_ref()).await;
-    startup_audit::emit_startup_warnings(config, &auth);
-    let mode = if config.server.metrics_require_auth {
-        MetricsAuthMode::RequireBearer
-    } else {
-        MetricsAuthMode::Public
-    };
-    let mut state = ControlPlaneState::with_probes(env!("CARGO_PKG_VERSION"), time_source, probes)
-        .with_control_auth(Arc::new(auth), mode, config.server.max_api_body_bytes);
-    if let Some(port) = onebot_channel
-        .filter(|_| config.channels.onebot_v11.mode == OneBotConnectionMode::ReverseWs)
-    {
-        state = state.with_reverse_ws(port.clone() as Arc<dyn ReverseWsIngressPort>);
-    }
-    if let Some(binding) = &hooks.qq {
-        state = state.with_webhook(binding.channel.clone())?;
-    }
-    if let Some(binding) = &hooks.feishu {
-        state = state.with_webhook(binding.channel.clone())?;
-    }
-    let listener = bind_tcp_listener(config.server.socket_addr()?)?;
-    let local_addr = listener.local_addr()?;
-    let (runtime, shutdown_token, control_state) =
-        build_http_runtime(listener, state, facade, metrics.clone())?;
-    Ok((local_addr, runtime, shutdown_token, metrics, control_state))
-}
-
-fn build_engine_runtime(
-    config: &SolenConfig,
-    storage: &Arc<SolenStorage>,
-    providers: &Arc<ProviderRouter>,
-    tool_registry: &Arc<ToolRegistry>,
-    channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
-    time_source: Arc<dyn TimeSource>,
-) -> EngineRuntime {
-    let guard = Arc::new(IngressGuard::new(
-        IngressGuardConfig {
-            max_inflight_turns: config.engine.max_inflight_turns,
-            rate_limit_burst: config.engine.rate_limit_burst,
-            rate_limit_refill_per_sec: config.engine.rate_limit_refill_per_sec,
-            ..IngressGuardConfig::default()
-        },
-        Arc::clone(storage) as Arc<dyn AccessRuleRepo>,
-        Arc::clone(storage) as Arc<dyn DedupRepo>,
-    ));
-    let engine_ports = Arc::new(EnginePorts {
-        conversations: Arc::clone(storage) as Arc<dyn ConversationRepo>,
-        memory: Arc::clone(storage) as Arc<dyn MemoryRepo>,
-        llm: Arc::clone(providers) as Arc<dyn LlmProviderPort>,
-        channels,
-        tools: Some(Arc::clone(tool_registry) as Arc<dyn ToolRegistryPort>),
-        time_source,
-    });
-    let pacing = ReplyPacingDefaults::from_engine_settings(&config.engine);
-    let engine = EngineRuntime::with_ports(config.engine.clone(), pacing, guard, engine_ports)
-        .with_per_turn_max_tokens(config.budget.per_turn_max_tokens);
-    let reaper_interval_secs = u64::try_from(
-        config
-            .engine
-            .actor_idle_evict_secs
-            .saturating_div(2)
-            .clamp(1, 60),
-    )
-    .unwrap_or(60);
-    engine.start_idle_reaper(Duration::from_secs(reaper_interval_secs));
-    engine.start_dedup_pruner(
-        Duration::from_secs(config.engine.inbound_dedup_prune_interval_secs.max(1)),
-        config.engine.inbound_dedup_ttl_secs,
-    );
-    engine
-}
-
-#[cfg(feature = "reminders")]
-struct SpawnedReminders {
-    dispatcher: Option<Arc<ReminderDispatcher>>,
-    task: Option<(CancellationToken, JoinHandle<()>)>,
-}
-
-#[cfg(feature = "reminders")]
-fn spawn_optional_reminders(
-    config: &SolenConfig,
-    storage: &Arc<SolenStorage>,
-    outbound_map: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
-    time_source: Arc<dyn TimeSource>,
-) -> SpawnedReminders {
-    if !config.tools.reminders.enabled {
-        return SpawnedReminders {
-            dispatcher: None,
-            task: None,
-        };
-    }
-    let dispatcher = Arc::new(ReminderDispatcher::new(
-        Arc::clone(storage) as Arc<dyn ReminderStorePort>,
-        outbound_map,
-        Some(Arc::clone(storage) as Arc<dyn ConversationRepo>),
-        time_source,
-        Duration::from_secs(config.tools.reminders.poll_interval_secs.max(1)),
-    ));
-    let rem_cancel = CancellationToken::new();
-    let rem_handle = Arc::clone(&dispatcher).spawn(rem_cancel.clone());
-    SpawnedReminders {
-        dispatcher: Some(dispatcher),
-        task: Some((rem_cancel, rem_handle)),
-    }
-}
-
-fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
-    let std_listener = std::net::TcpListener::bind(address)?;
-    std_listener.set_nonblocking(true)?;
-    TcpListener::from_std(std_listener)
-}
-
-fn build_http_runtime(
-    listener: TcpListener,
-    state: ControlPlaneState,
-    mut facade: ControlFacade,
-    metrics: MetricsProvider,
-) -> Result<
-    (
-        AsterRuntime<HttpServiceFuture>,
-        CancellationToken,
-        ControlPlaneState,
-    ),
-    ServerError,
-> {
-    let builder = AsterRuntime::builder();
-    let shutdown_token = builder.shutdown_token().clone();
-    facade.shutdown = shutdown_token.clone();
-    let control_state = state
-        .with_shutdown_token(shutdown_token.clone())
-        .with_control_admin(Arc::new(facade));
-    let router = build_router(control_state.clone(), metrics);
-    let ready_flag = control_state.clone();
-    let runtime = builder
-        .component(try_runtime_component_with_shutdown(
-            move |shutdown: CancellationToken| -> io::Result<RuntimeServiceComponent<HttpServiceFuture>> {
-                let stop = shutdown.clone();
-                let service: HttpServiceFuture = Box::pin(async move {
-                    axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(async move {
-                        stop.cancelled().await;
-                        ready_flag.stop_channel_ingress();
-                    })
-                    .await
-                });
-                Ok(RuntimeServiceComponent::new(
-                    "http",
-                    RuntimeComponentKind::Core,
-                    service,
-                    shutdown,
-                    || async {},
-                ))
-            },
-        ))?
-        .build()?;
-    Ok((runtime, shutdown_token, control_state))
 }
 
 /// Process entrypoint installing `AsterForge` panic & logging hooks and running `solend`.
@@ -986,7 +350,11 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
     ));
 
     let env = env_overrides_from_process();
-    let config = load_config_file(config_path, &env, PortPolicy::RequireExplicitPort)?;
+    let config = load_config_file(
+        config_path,
+        &env,
+        solen_core::config::PortPolicy::RequireExplicitPort,
+    )?;
     drop(env);
     let forge_logging = to_forge_logging_config(&config.logging);
     forge_logging
@@ -1011,48 +379,4 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
     let bound = server.local_addr();
     info!(listen_addr = %bound, version = env!("CARGO_PKG_VERSION"), "solend started");
     server.run().await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::to_forge_logging_config;
-    use aster_forge_logging::{LevelFilter, OutputConfig};
-    use solen_core::config::{LogFormat, LogLevel, LogOutputConfig, LogRotation, LoggingSettings};
-    use std::num::NonZeroU32;
-    use std::path::PathBuf;
-
-    #[test]
-    fn maps_pure_logging_settings_to_forge_logging_config() {
-        let mut settings = LoggingSettings {
-            level: LogLevel::Debug,
-            outputs: vec![
-                LogOutputConfig::Console {
-                    format: LogFormat::Text,
-                },
-                LogOutputConfig::File {
-                    path: PathBuf::from("logs/solen.log"),
-                    format: LogFormat::Json,
-                    rotation: LogRotation::Hourly,
-                    retention: NonZeroU32::new(7),
-                },
-            ],
-            ..LoggingSettings::default()
-        };
-        settings
-            .targets
-            .insert("solen_engine".to_owned(), LogLevel::Trace);
-
-        let mapped = to_forge_logging_config(&settings);
-        assert_eq!(mapped.level, LevelFilter::Debug);
-        assert_eq!(
-            mapped.targets.get("solen_engine"),
-            Some(&LevelFilter::Trace)
-        );
-        assert_eq!(mapped.outputs.len(), 2);
-        assert!(matches!(
-            mapped.outputs.get(1),
-            Some(OutputConfig::File { .. })
-        ));
-        assert!(mapped.validate().is_ok());
-    }
 }

@@ -9,9 +9,7 @@ use aster_forge_http::{
     HttpClient, HttpClientBuildError, HttpTransportError, HttpTransportKind, ResponseBodyError,
     read_reqwest_body_limited,
 };
-use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION, PROXY_AUTHORIZATION,
-};
+use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, USER_AGENT};
 use http::{HeaderMap, Method, StatusCode};
 use solen_core::error::SolenError;
 use solen_core::net_policy::{
@@ -266,6 +264,94 @@ pub struct SsrfResponse {
     pub body: Vec<u8>,
 }
 
+/// One already SSRF-validated HTTP hop observed by a test-only transport double.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SsrfTestHop {
+    /// HTTP method for this hop.
+    pub method: Method,
+    /// Validated target URL for this hop.
+    pub url: Url,
+    /// Headers that would be sent on this hop (cross-origin secrets already stripped).
+    pub headers: HeaderMap,
+    /// Optional request body bytes.
+    pub body: Option<Vec<u8>>,
+}
+
+/// Scripted reply returned by a test-only transport double.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SsrfTestHopReply {
+    /// HTTP status code.
+    pub status: StatusCode,
+    /// Response headers.
+    pub headers: HeaderMap,
+    /// Complete response body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Test-only hop transport double installed via [`SsrfSafeHttpClient::with_test_transport`].
+///
+/// The client validates scheme, credentials, DNS, and every resolved IP before invoking this
+/// transport, so a double can script replies without ever relaxing SSRF policy or touching the
+/// network. Production code never installs one and no environment/configuration switch exists.
+#[doc(hidden)]
+pub trait TestHttpTransport: Send + Sync {
+    /// Returns the scripted reply for one already validated hop.
+    fn send_hop(&self, hop: SsrfTestHop) -> BoxFuture<'_, Result<SsrfTestHopReply, SsrfError>>;
+}
+
+enum HopResponse {
+    Real(reqwest::Response),
+    Synthetic {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    },
+}
+
+impl HopResponse {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Real(response) => response.status(),
+            Self::Synthetic { status, .. } => *status,
+        }
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            Self::Real(response) => response.headers(),
+            Self::Synthetic { headers, .. } => headers,
+        }
+    }
+}
+
+/// Unified streaming response returned by the internal MCP HTTP exchange path.
+pub(crate) struct SsrfStreamingResponse {
+    inner: HopResponse,
+}
+
+impl SsrfStreamingResponse {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.inner.status()
+    }
+
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        self.inner.headers()
+    }
+
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Vec<u8>>, SsrfError> {
+        match &mut self.inner {
+            HopResponse::Real(response) => response
+                .chunk()
+                .await
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+                .map_err(|err| SsrfError::Transport(HttpTransportError::from(err))),
+            HopResponse::Synthetic { body, .. } => Ok(body.take()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopbackPolicy {
     Deny,
@@ -281,6 +367,7 @@ pub struct SsrfSafeHttpClient {
     max_redirects: usize,
     user_agent: String,
     loopback_policy: LoopbackPolicy,
+    test_transport: Option<Arc<dyn TestHttpTransport>>,
 }
 
 impl std::fmt::Debug for SsrfSafeHttpClient {
@@ -308,7 +395,19 @@ impl SsrfSafeHttpClient {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             user_agent: concat!("solen/", env!("CARGO_PKG_VERSION")).to_owned(),
             loopback_policy: LoopbackPolicy::Deny,
+            test_transport: None,
         }
+    }
+
+    /// Installs a deterministic in-memory hop transport for offline SSRF/redirect/E2E tests.
+    ///
+    /// Every hop still runs full URL, DNS, and all-IP CIDR validation before this transport is
+    /// called; production code never installs one and no config/env switch exposes it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_transport(mut self, transport: Arc<dyn TestHttpTransport>) -> Self {
+        self.test_transport = Some(transport);
+        self
     }
 
     /// Overrides the DNS resolver (useful for deterministic DNS-pinning tests).
@@ -344,6 +443,29 @@ impl SsrfSafeHttpClient {
         request: SsrfRequest,
         cancel: Option<&dyn CancelTokenPort>,
     ) -> Result<(reqwest::Response, Url), SsrfError> {
+        match self.send_response(request, cancel).await? {
+            (HopResponse::Real(response), final_url) => Ok((response, final_url)),
+            (HopResponse::Synthetic { .. }, _) => Err(SsrfError::InvalidUrl {
+                detail: "test transport cannot produce a streaming reqwest response".to_owned(),
+            }),
+        }
+    }
+
+    /// Executes the validated hop loop and returns a transport-agnostic streaming response.
+    pub(crate) async fn send_streaming_response(
+        &self,
+        request: SsrfRequest,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<SsrfStreamingResponse, SsrfError> {
+        let (inner, _final_url) = self.send_response(request, cancel).await?;
+        Ok(SsrfStreamingResponse { inner })
+    }
+
+    async fn send_response(
+        &self,
+        request: SsrfRequest,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<(HopResponse, Url), SsrfError> {
         let mut current_url = parse_and_validate_url(&request.url)?;
         let mut method = request.method;
         let mut headers = request.headers;
@@ -352,25 +474,16 @@ impl SsrfSafeHttpClient {
 
         for hop in 0..=self.max_redirects {
             check_cancelled(cancel)?;
-            let pinned_client = self
-                .build_pinned_client(&current_url, timeout, cancel)
+            let response = self
+                .execute_hop(
+                    &current_url,
+                    &method,
+                    &headers,
+                    body.as_deref(),
+                    timeout,
+                    cancel,
+                )
                 .await?;
-
-            let mut req_builder = pinned_client
-                .request(method.clone(), current_url.as_str())
-                .timeout(timeout)
-                .headers(headers.clone());
-            if let Some(payload) = &body {
-                req_builder = req_builder.body(payload.clone());
-            }
-
-            let response = race_cancel(cancel, async {
-                req_builder
-                    .send()
-                    .await
-                    .map_err(|err| SsrfError::Transport(HttpTransportError::from(err)))
-            })
-            .await?;
 
             let status = response.status();
             if is_redirect_status(status) {
@@ -405,6 +518,48 @@ impl SsrfSafeHttpClient {
         })
     }
 
+    async fn execute_hop(
+        &self,
+        url: &Url,
+        method: &Method,
+        headers: &HeaderMap,
+        body: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<HopResponse, SsrfError> {
+        // Validate scheme/credentials/DNS/all-IP CIDR and pin addresses before any transport call.
+        let pinned_client = self.build_pinned_client(url, timeout, cancel).await?;
+        if let Some(transport) = &self.test_transport {
+            let hop = SsrfTestHop {
+                method: method.clone(),
+                url: url.clone(),
+                headers: headers.clone(),
+                body: body.map(<[u8]>::to_vec),
+            };
+            let reply = race_cancel(cancel, transport.send_hop(hop)).await?;
+            return Ok(HopResponse::Synthetic {
+                status: reply.status,
+                headers: reply.headers,
+                body: Some(reply.body),
+            });
+        }
+        let mut req_builder = pinned_client
+            .request(method.clone(), url.as_str())
+            .timeout(timeout)
+            .headers(headers.clone());
+        if let Some(payload) = body {
+            req_builder = req_builder.body(payload.to_vec());
+        }
+        let response = race_cancel(cancel, async {
+            req_builder
+                .send()
+                .await
+                .map_err(|err| SsrfError::Transport(HttpTransportError::from(err)))
+        })
+        .await?;
+        Ok(HopResponse::Real(response))
+    }
+
     /// Executes an SSRF-guarded HTTP request and buffers the response body up to `max_body_bytes`.
     ///
     /// # Errors
@@ -415,18 +570,33 @@ impl SsrfSafeHttpClient {
         max_body_bytes: usize,
         cancel: Option<&dyn CancelTokenPort>,
     ) -> Result<SsrfResponse, SsrfError> {
-        let (response, final_url) = self.send_streaming(request, cancel).await?;
+        let (response, final_url) = self.send_response(request, cancel).await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let body = race_cancel(cancel, async {
-            read_reqwest_body_limited(response, max_body_bytes)
-                .await
-                .map_err(|err| match err {
-                    ResponseBodyError::TooLarge { limit } => SsrfError::BodyTooLarge { limit },
-                    ResponseBodyError::Read(transport) => SsrfError::Transport(transport),
+        let body = match response {
+            HopResponse::Real(response) => {
+                race_cancel(cancel, async {
+                    read_reqwest_body_limited(response, max_body_bytes)
+                        .await
+                        .map_err(|err| match err {
+                            ResponseBodyError::TooLarge { limit } => {
+                                SsrfError::BodyTooLarge { limit }
+                            }
+                            ResponseBodyError::Read(transport) => SsrfError::Transport(transport),
+                        })
                 })
-        })
-        .await?;
+                .await?
+            }
+            HopResponse::Synthetic { body, .. } => {
+                let bytes = body.unwrap_or_default();
+                if bytes.len() > max_body_bytes {
+                    return Err(SsrfError::BodyTooLarge {
+                        limit: max_body_bytes,
+                    });
+                }
+                bytes
+            }
+        };
         Ok(SsrfResponse {
             status,
             headers,
@@ -549,10 +719,13 @@ fn same_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
+/// Cross-origin redirects keep only non-sensitive content-negotiation headers.
+///
+/// `Authorization`, `Cookie`, `Proxy-Authorization`, `Mcp-Session-Id`, and any custom auth header
+/// are dropped Fail-Closed: a different scheme/host/port target must never receive credentials
+/// or session identifiers.
 fn strip_sensitive_headers(headers: &mut HeaderMap) {
-    headers.remove(AUTHORIZATION);
-    headers.remove(COOKIE);
-    headers.remove(PROXY_AUTHORIZATION);
+    headers.retain(|name, _| *name == ACCEPT || *name == CONTENT_TYPE || *name == USER_AGENT);
 }
 
 fn check_cancelled(cancel: Option<&dyn CancelTokenPort>) -> Result<(), SsrfError> {
@@ -579,280 +752,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::sync::{Arc, Mutex};
-
-    use axum::Router;
-    use axum::extract::State;
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use axum::response::Response;
-    use axum::routing::get;
-    use tokio::net::TcpListener;
-
-    use super::{DnsResolver, SsrfError, SsrfRequest, SsrfSafeHttpClient, validate_public_ip};
-    use solen_core::ports::BoxFuture;
-
-    struct StaticDns(Vec<SocketAddr>);
-
-    impl DnsResolver for StaticDns {
-        fn resolve<'a>(
-            &'a self,
-            _host: &'a str,
-            _port: u16,
-        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, SsrfError>> {
-            let addrs = self.0.clone();
-            Box::pin(async move { Ok(addrs) })
-        }
-    }
-
-    #[test]
-    fn blocks_comprehensive_ipv4_and_ipv6_non_public_cidr_matrix() {
-        let blocked_ips = [
-            // IPv4 unspecified, private, CGNAT, loopback, cloud IMDS, multicast, reserved
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(127, 255, 255, 254)),
-            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)),
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::BROADCAST),
-            // IPv6 unspecified, loopback, ULA, link-local, multicast, NAT64, IPv4-mapped private
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V6("fc00::1".parse().expect("fc00")),
-            IpAddr::V6("fd12:3456:789a::1".parse().expect("fd00")),
-            IpAddr::V6("fe80::1".parse().expect("fe80")),
-            IpAddr::V6("ff02::1".parse().expect("ff02")),
-            IpAddr::V6("::ffff:127.0.0.1".parse().expect("v4-mapped loopback")),
-            IpAddr::V6("::ffff:169.254.169.254".parse().expect("v4-mapped imds")),
-            IpAddr::V6("::ffff:10.0.0.1".parse().expect("v4-mapped rfc1918")),
-            IpAddr::V6("64:ff9b::127.0.0.1".parse().expect("nat64")),
-        ];
-        for ip in blocked_ips {
-            assert!(
-                matches!(
-                    validate_public_ip(ip),
-                    Err(SsrfError::NonPublicIpBlocked { .. })
-                ),
-                "expected {ip} to be blocked"
-            );
-        }
-
-        let public_ips = [
-            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-            IpAddr::V6("2606:4700:4700::1111".parse().expect("public v6")),
-            IpAddr::V6("::ffff:93.184.216.34".parse().expect("v4-mapped public")),
-        ];
-        for ip in public_ips {
-            assert!(
-                validate_public_ip(ip).is_ok(),
-                "expected public IP {ip} to be allowed"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn blocks_dns_returning_mixed_public_and_private_ips_and_disallowed_schemes() {
-        // If DNS returns both a public IP and a private IP, ALL-IP validation must fail closed.
-        let mixed_dns = Arc::new(StaticDns(vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 443),
-        ]));
-        let client = SsrfSafeHttpClient::new().with_dns_resolver(mixed_dns);
-        let err = client
-            .send_buffered(
-                SsrfRequest::get("https://dual-homed.example.com/"),
-                4096,
-                None,
-            )
-            .await
-            .expect_err("mixed public+private DNS must be blocked");
-        assert!(matches!(err, SsrfError::NonPublicIpBlocked { .. }));
-
-        // Production client blocks loopback literal directly.
-        let loopback_err = SsrfSafeHttpClient::new()
-            .send_buffered(SsrfRequest::get("http://127.0.0.1:80/secret"), 4096, None)
-            .await
-            .expect_err("loopback blocked in production");
-        assert!(matches!(loopback_err, SsrfError::NonPublicIpBlocked { .. }));
-
-        // Non-http(s) scheme and embedded credentials rejected.
-        let file_err = SsrfSafeHttpClient::new()
-            .send_buffered(SsrfRequest::get("file:///etc/passwd"), 4096, None)
-            .await
-            .expect_err("file scheme rejected");
-        assert!(matches!(file_err, SsrfError::DisallowedScheme { .. }));
-
-        let cred_err = SsrfSafeHttpClient::new()
-            .send_buffered(
-                SsrfRequest::get("https://user:pass@example.com/"),
-                4096,
-                None,
-            )
-            .await
-            .expect_err("embedded creds rejected");
-        assert!(matches!(cred_err, SsrfError::EmbeddedCredentialsForbidden));
-    }
-
-    #[derive(Default)]
-    struct HeaderCapture {
-        seen_auth: Mutex<Option<String>>,
-        seen_cookie: Mutex<Option<String>>,
-    }
-
-    async fn spawn_redirect_pair() -> (
-        SocketAddr,
-        Arc<HeaderCapture>,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let capture = Arc::new(HeaderCapture::default());
-        let target_app = Router::new()
-            .route(
-                "/dest",
-                get(
-                    |State(cap): State<Arc<HeaderCapture>>, headers: HeaderMap| async move {
-                        *cap.seen_auth.lock().expect("lock") = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        *cap.seen_cookie.lock().expect("lock") = headers
-                            .get("cookie")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        "arrived"
-                    },
-                ),
-            )
-            .with_state(Arc::clone(&capture));
-        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-        let target_addr = target_listener.local_addr().expect("target addr");
-        let target_task = tokio::spawn(async move {
-            drop(axum::serve(target_listener, target_app).await);
-        });
-
-        let redirect_to = format!("http://{target_addr}/dest");
-        let origin_app = Router::new()
-            .route(
-                "/start",
-                get(move || {
-                    let loc = redirect_to.clone();
-                    async move {
-                        Response::builder()
-                            .status(StatusCode::FOUND)
-                            .header("location", loc)
-                            .body(axum::body::Body::empty())
-                            .expect("redirect")
-                    }
-                }),
-            )
-            .route(
-                "/to-file",
-                get(|| async {
-                    Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header("location", "file:///etc/passwd")
-                        .body(axum::body::Body::empty())
-                        .expect("file redirect")
-                }),
-            );
-        let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-        let origin_addr = origin_listener.local_addr().expect("origin addr");
-        let origin_task = tokio::spawn(async move {
-            drop(axum::serve(origin_listener, origin_app).await);
-        });
-        (origin_addr, capture, origin_task, target_task)
-    }
-
-    #[tokio::test]
-    async fn cross_origin_redirect_strips_auth_and_cookie_headers_and_blocks_scheme_downgrade() {
-        let (origin_addr, target_capture, origin_task, target_task) = spawn_redirect_pair().await;
-
-        let client = SsrfSafeHttpClient::new().with_allow_loopback_for_test();
-        let mut req = SsrfRequest::get(format!("http://{origin_addr}/start"));
-        req.headers.insert(
-            http::header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer sk-synthetic-redirect-secret"),
-        );
-        req.headers.insert(
-            http::header::COOKIE,
-            HeaderValue::from_static("session=synthetic-cookie"),
-        );
-        let resp = client
-            .send_buffered(req, 4096, None)
-            .await
-            .expect("cross-origin redirect succeeds");
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(resp.body, b"arrived");
-        assert!(target_capture.seen_auth.lock().expect("lock").is_none());
-        assert!(target_capture.seen_cookie.lock().expect("lock").is_none());
-
-        let bad_scheme = client
-            .send_buffered(
-                SsrfRequest::get(format!("http://{origin_addr}/to-file")),
-                4096,
-                None,
-            )
-            .await
-            .expect_err("redirect to file:// must fail");
-        assert!(matches!(bad_scheme, SsrfError::DisallowedScheme { .. }));
-
-        let https_url = url::Url::parse("https://secure.example.com/a").expect("https");
-        let mut down_headers = HeaderMap::new();
-        down_headers.insert(
-            http::header::LOCATION,
-            HeaderValue::from_static("http://secure.example.com/b"),
-        );
-        let down_err = super::resolve_redirect_url(&https_url, &down_headers)
-            .expect_err("https -> http downgrade must be blocked");
-        assert!(matches!(down_err, SsrfError::DowngradeRedirectBlocked));
-
-        origin_task.abort();
-        target_task.abort();
-    }
-
-    #[tokio::test]
-    async fn http_transport_timeout_maps_to_timeout_instead_of_transient() {
-        use std::time::Duration;
-
-        use aster_forge_http::HttpTransportKind;
-        use solen_core::error::{ErrorKind, SolenError};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
-        let addr = listener.local_addr().expect("stall addr");
-        let stall = tokio::spawn(async move {
-            let (_socket, _peer) = listener.accept().await.expect("accept stalled client");
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-        let client = SsrfSafeHttpClient::new().with_allow_loopback_for_test();
-        let mut req = SsrfRequest::get(format!("http://{addr}/stall"));
-        req.timeout = Duration::from_millis(200);
-        let err = client
-            .send_streaming(req, None)
-            .await
-            .expect_err("stalled loopback response must time out");
-        let SsrfError::Transport(transport) = &err else {
-            panic!("expected transport timeout, got {err:?}");
-        };
-        assert_eq!(transport.kind(), HttpTransportKind::Timeout);
-        let mapped = err.into_solen_error("mcp_http");
-        assert_eq!(mapped.kind(), ErrorKind::Timeout);
-        assert!(matches!(
-            mapped,
-            SolenError::Timeout {
-                component: "ssrf_http"
-            }
-        ));
-        stall.abort();
-    }
-}
+mod tests;

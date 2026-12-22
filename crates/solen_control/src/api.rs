@@ -68,7 +68,7 @@ async fn handle(
         .await
         .map_err(|_err| ApiError::permanent(Status::PAYLOAD_TOO_LARGE, "payload_too_large"))?;
     if route.operation == Operation::Document {
-        return Ok(Json(openapi::document(state.version)).into_response());
+        return Ok(Json(openapi::document()).into_response());
     }
     let admin = state.admin.as_deref().ok_or_else(|| {
         ApiError::new(

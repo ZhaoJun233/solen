@@ -877,6 +877,23 @@ export interface operations {
                             provider_count: number;
                             reminders_compiled: boolean;
                             reminders_enabled: boolean;
+                            /** @description Resident set size in KiB from Linux /proc/self/status VmRSS; null when unavailable. */
+                            rss_kib: number | null;
+                            /** @description Active UTC daily token budget window; null when budgeting is disabled. */
+                            token_budget: {
+                                active_reserved_attempts: number;
+                                daily_limit: number;
+                                max_output_tokens_per_call: number | null;
+                                per_turn_max_tokens: number | null;
+                                remaining_tokens: number;
+                                reserved_tokens: number;
+                                settled_tokens: number;
+                                unresolved_attempts: number;
+                                unresolved_tokens: number;
+                                used_tokens: number;
+                                /** @description UTC calendar day (YYYY-MM-DD) described by this snapshot. */
+                                window_utc_day: string;
+                            } | null;
                             tool_count: number;
                         };
                         /** @constant */

@@ -174,20 +174,20 @@ async fn exercise_pure_ws(mode: OneBotConnectionMode) {
 
 #[tokio::test]
 async fn forward_ws_pure_quote_parallel_dispatch_and_immediate_reopen() {
-    tokio::time::timeout(
+    Box::pin(tokio::time::timeout(
         Duration::from_secs(25),
         exercise_pure_ws(OneBotConnectionMode::ForwardWs),
-    )
+    ))
     .await
     .expect("forward lifecycle");
 }
 
 #[tokio::test]
 async fn reverse_ws_pure_quote_parallel_dispatch_and_immediate_reopen() {
-    tokio::time::timeout(
+    Box::pin(tokio::time::timeout(
         Duration::from_secs(25),
         exercise_pure_ws(OneBotConnectionMode::ReverseWs),
-    )
+    ))
     .await
     .expect("reverse lifecycle");
 }

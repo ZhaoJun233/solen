@@ -43,6 +43,7 @@ export type ProviderKind = StatusResponse['providers'][number]['kind'];
 export type CircuitState = StatusResponse['providers'][number]['circuit_state'];
 export type ProviderStatus = StatusResponse['providers'][number];
 export type ChannelStatus = StatusResponse['channels'][number];
+export type ControlTokenBudget = NonNullable<StatusResponse['runtime']['token_budget']>;
 
 export interface ApiErrorInfo {
   status: number;
