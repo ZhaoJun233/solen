@@ -65,6 +65,17 @@ impl Drop for SessionKillOnDrop<'_> {
 }
 
 impl StdioSession {
+    /// Returns `Ok(true)` while the child process is running; an exited child is reaped.
+    pub(super) fn is_running(&mut self) -> std::io::Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    /// Test-only: signals the child without clearing the session slot to simulate a crash.
+    #[cfg(test)]
+    pub(super) fn kill_child_for_test(&mut self) {
+        drop(self.child.start_kill());
+    }
+
     pub(super) async fn terminate_tree(mut self) {
         drop(self.stdin.take());
         if let Err(err) = Box::into_pin(self.child.kill()).await {

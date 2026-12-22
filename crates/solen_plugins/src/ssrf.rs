@@ -265,6 +265,7 @@ pub struct SsrfResponse {
 }
 
 /// One already SSRF-validated HTTP hop observed by a test-only transport double.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct SsrfTestHop {
@@ -279,6 +280,7 @@ pub struct SsrfTestHop {
 }
 
 /// Scripted reply returned by a test-only transport double.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct SsrfTestHopReply {
@@ -294,15 +296,25 @@ pub struct SsrfTestHopReply {
 ///
 /// The client validates scheme, credentials, DNS, and every resolved IP before invoking this
 /// transport, so a double can script replies without ever relaxing SSRF policy or touching the
-/// network. Production code never installs one and no environment/configuration switch exists.
+/// network. Compiled only under `cfg(test)` or the default-off `test-support` feature; absent
+/// from every release build.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub trait TestHttpTransport: Send + Sync {
+    /// Returns whether this transport handles the already-validated target URL.
+    ///
+    /// Defaults to `true`; routed doubles return `false` for unmatched origins so the real
+    /// transport path runs unchanged.
+    fn handles(&self, _url: &Url) -> bool {
+        true
+    }
     /// Returns the scripted reply for one already validated hop.
     fn send_hop(&self, hop: SsrfTestHop) -> BoxFuture<'_, Result<SsrfTestHopReply, SsrfError>>;
 }
 
 enum HopResponse {
     Real(reqwest::Response),
+    #[cfg(any(test, feature = "test-support"))]
     Synthetic {
         status: StatusCode,
         headers: HeaderMap,
@@ -314,6 +326,7 @@ impl HopResponse {
     fn status(&self) -> StatusCode {
         match self {
             Self::Real(response) => response.status(),
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic { status, .. } => *status,
         }
     }
@@ -321,6 +334,7 @@ impl HopResponse {
     fn headers(&self) -> &HeaderMap {
         match self {
             Self::Real(response) => response.headers(),
+            #[cfg(any(test, feature = "test-support"))]
             Self::Synthetic { headers, .. } => headers,
         }
     }
@@ -347,6 +361,7 @@ impl SsrfStreamingResponse {
                 .await
                 .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
                 .map_err(|err| SsrfError::Transport(HttpTransportError::from(err))),
+            #[cfg(any(test, feature = "test-support"))]
             HopResponse::Synthetic { body, .. } => Ok(body.take()),
         }
     }
@@ -367,6 +382,7 @@ pub struct SsrfSafeHttpClient {
     max_redirects: usize,
     user_agent: String,
     loopback_policy: LoopbackPolicy,
+    #[cfg(any(test, feature = "test-support"))]
     test_transport: Option<Arc<dyn TestHttpTransport>>,
 }
 
@@ -395,6 +411,11 @@ impl SsrfSafeHttpClient {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             user_agent: concat!("solen/", env!("CARGO_PKG_VERSION")).to_owned(),
             loopback_policy: LoopbackPolicy::Deny,
+            // `test-support` (dev-dependencies only) attaches the origin-routed test transport;
+            // origins without a registered route fall through to the real transport path.
+            #[cfg(feature = "test-support")]
+            test_transport: Some(crate::test_support::router()),
+            #[cfg(all(test, not(feature = "test-support")))]
             test_transport: None,
         }
     }
@@ -403,6 +424,7 @@ impl SsrfSafeHttpClient {
     ///
     /// Every hop still runs full URL, DNS, and all-IP CIDR validation before this transport is
     /// called; production code never installs one and no config/env switch exposes it.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[must_use]
     pub fn with_test_transport(mut self, transport: Arc<dyn TestHttpTransport>) -> Self {
@@ -445,6 +467,7 @@ impl SsrfSafeHttpClient {
     ) -> Result<(reqwest::Response, Url), SsrfError> {
         match self.send_response(request, cancel).await? {
             (HopResponse::Real(response), final_url) => Ok((response, final_url)),
+            #[cfg(any(test, feature = "test-support"))]
             (HopResponse::Synthetic { .. }, _) => Err(SsrfError::InvalidUrl {
                 detail: "test transport cannot produce a streaming reqwest response".to_owned(),
             }),
@@ -529,7 +552,8 @@ impl SsrfSafeHttpClient {
     ) -> Result<HopResponse, SsrfError> {
         // Validate scheme/credentials/DNS/all-IP CIDR and pin addresses before any transport call.
         let pinned_client = self.build_pinned_client(url, timeout, cancel).await?;
-        if let Some(transport) = &self.test_transport {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(transport) = self.test_transport.as_ref().filter(|t| t.handles(url)) {
             let hop = SsrfTestHop {
                 method: method.clone(),
                 url: url.clone(),
@@ -587,6 +611,7 @@ impl SsrfSafeHttpClient {
                 })
                 .await?
             }
+            #[cfg(any(test, feature = "test-support"))]
             HopResponse::Synthetic { body, .. } => {
                 let bytes = body.unwrap_or_default();
                 if bytes.len() > max_body_bytes {

@@ -128,20 +128,20 @@ async fn idle_session_locks_are_pruned_from_the_session_map() {
     let server = start_server(&tmp, addr).await;
     let state = server.direct_state(LocalIpcLimits::default());
 
-    let first = state.session_lock("local:alpha").expect("session a");
+    let first = state.session_slot("local:alpha").expect("session a");
     assert_eq!(state.tracked_session_count(), 1);
     drop(first);
-    let second = state.session_lock("local:beta").expect("session b");
+    let second = state.session_slot("local:beta").expect("session b");
     assert_eq!(
         state.tracked_session_count(),
         1,
         "idle session lock must be pruned once no handle holds it"
     );
-    let alpha = state.session_lock("local:alpha").expect("session a again");
+    let alpha = state.session_slot("local:alpha").expect("session a again");
     assert_eq!(state.tracked_session_count(), 2);
     drop(second);
     drop(alpha);
-    let _gamma = state.session_lock("local:gamma").expect("session c");
+    let _gamma = state.session_slot("local:gamma").expect("session c");
     assert_eq!(state.tracked_session_count(), 1);
 
     server.stop().await;

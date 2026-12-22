@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use solen_core::channel::ConversationKey;
 use solen_core::config::ToolsConfig;
-use solen_core::error::SolenError;
+use solen_core::error::{ErrorKind, SolenError};
 use solen_core::policy::{
     PrincipalRole, RbacAuditRecord, RbacAuditStage, ToolAccessDecision, ToolAccessRequest,
     ToolMutability, ToolVerification, evaluate_tool_access,
@@ -26,6 +26,32 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_TOOLS_PER_PROVIDER: usize = 64;
 /// Maximum allowed model-facing description length per tool in UTF-8 characters.
 pub const MAX_TOOL_DESCRIPTION_CHARS: usize = 400;
+/// Wall-clock ceiling for one read-only MCP liveness probe.
+pub const MCP_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Outcome of one read-only liveness probe against an active MCP provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHealthProbe {
+    /// Provider identifier (`mcp.<id>`).
+    pub provider_id: String,
+    /// Whether the provider answered within the probe bound.
+    pub healthy: bool,
+    /// Stable machine-readable outcome (`ok` when healthy).
+    pub code: String,
+    /// Redacted detail without secrets or raw endpoints.
+    pub detail: String,
+    /// Measured probe latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+/// Aggregated read-only liveness probe across all active MCP providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHealthReport {
+    /// Per-provider outcomes in active registration order.
+    pub probes: Vec<McpHealthProbe>,
+    /// Total wall-clock probe duration in milliseconds.
+    pub total_latency_ms: u64,
+}
 
 /// Errors raised while constructing or hot-reloading [`ToolRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -177,6 +203,75 @@ impl ToolRegistry {
     #[must_use]
     pub fn mcp_provider_count(&self) -> usize {
         self.state.read().map_or(0, |guard| guard.mcp.len())
+    }
+
+    /// Runs a bounded read-only liveness probe against every active MCP provider.
+    ///
+    /// Probes never mutate provider state or invoke tools; each is bounded by
+    /// [`MCP_HEALTH_PROBE_TIMEOUT`] and reports its measured `latency_ms`.
+    pub async fn probe_mcp_health(&self) -> McpHealthReport {
+        let providers: Vec<Arc<dyn ToolProvider>> = self
+            .state
+            .read()
+            .map_or_else(|_| Vec::new(), |guard| guard.mcp.clone());
+        let total_started = Instant::now();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(MCP_HEALTH_PROBE_TIMEOUT)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut probes = Vec::with_capacity(providers.len());
+        for (index, provider) in providers.into_iter().enumerate() {
+            tasks.spawn(async move {
+                let probe_started = Instant::now();
+                let outcome = tokio::time::timeout_at(deadline, provider.probe_health()).await;
+                let latency_ms = elapsed_millis(probe_started);
+                let (healthy, code, detail) = match outcome {
+                    Ok(Ok(())) => (true, "ok", "read-only liveness probe healthy".to_owned()),
+                    Ok(Err(err)) => (
+                        false,
+                        probe_error_code(err.kind()),
+                        format!("read-only liveness probe failed ({})", err.kind().as_str()),
+                    ),
+                    Err(_timeout) => (
+                        false,
+                        "probe_timeout",
+                        format!(
+                            "read-only liveness probe exceeded {} ms",
+                            MCP_HEALTH_PROBE_TIMEOUT.as_millis()
+                        ),
+                    ),
+                };
+                (
+                    index,
+                    McpHealthProbe {
+                        provider_id: provider.provider_id().to_owned(),
+                        healthy,
+                        code: code.to_owned(),
+                        detail,
+                        latency_ms,
+                    },
+                )
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            probes.push(result.unwrap_or_else(|_| {
+                (
+                    usize::MAX,
+                    McpHealthProbe {
+                        provider_id: String::new(),
+                        healthy: false,
+                        code: "probe_error".to_owned(),
+                        detail: "MCP probe task failed".to_owned(),
+                        latency_ms: elapsed_millis(total_started),
+                    },
+                )
+            }));
+        }
+        probes.sort_by_key(|(index, _)| *index);
+        McpHealthReport {
+            probes: probes.into_iter().map(|(_, probe)| probe).collect(),
+            total_latency_ms: elapsed_millis(total_started),
+        }
     }
 
     /// Atomically replaces the active MCP provider set while preserving built-in providers, then
@@ -489,6 +584,21 @@ fn execution_denial(
             reason,
         },
         audit,
+    }
+}
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+const fn probe_error_code(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Timeout => "probe_timeout",
+        ErrorKind::PolicyDenied => "probe_blocked",
+        ErrorKind::Transient => "probe_unreachable",
+        ErrorKind::Permanent => "probe_failed",
+        ErrorKind::Cancelled => "probe_cancelled",
+        ErrorKind::Internal => "probe_error",
     }
 }
 

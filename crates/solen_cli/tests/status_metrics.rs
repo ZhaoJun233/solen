@@ -227,3 +227,72 @@ async fn status_projects_rss_and_full_token_budget_window_fields() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn status_projects_exact_mixed_reserved_and_unresolved_tokens() {
+    let app = Router::new().route(
+        "/api/v1/status",
+        get(move |headers: HeaderMap| async move {
+            if require_token(&headers).is_err() {
+                return (StatusCode::UNAUTHORIZED, Json(json!(null)));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "service": "solen",
+                    "version": "0.1.0-alpha.1",
+                    "timestamp_unix": 1_700_000_000,
+                    "ready": true,
+                    "components": {"engine": true, "storage": true},
+                    "runtime": {
+                        "active_actors": 1,
+                        "rss_kib": 2048,
+                        "token_budget": {
+                            "window_utc_day": "2026-12-21",
+                            "daily_limit": 5000,
+                            "used_tokens": 1100,
+                            "reserved_tokens": 1000,
+                            "settled_tokens": 0,
+                            "unresolved_tokens": 100,
+                            "remaining_tokens": 3900,
+                            "active_reserved_attempts": 1,
+                            "unresolved_attempts": 1,
+                            "per_turn_max_tokens": 500,
+                            "max_output_tokens_per_call": 256
+                        }
+                    },
+                    "providers": [],
+                    "channels": []
+                })),
+            )
+        }),
+    );
+    let (port, task) = serve(app).await;
+    let text = run_status(port, &[]).await;
+    assert_eq!(text.status.code(), Some(0));
+    let rendered = String::from_utf8_lossy(&text.stdout);
+    for expected in [
+        "reserved=1000",
+        "unresolved=100",
+        "used=1100",
+        "remaining=3900",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing {expected:?} in {rendered}"
+        );
+    }
+
+    let json_out = run_status(port, &["--format", "json"]).await;
+    assert_eq!(json_out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("status json");
+    assert_eq!(
+        parsed.pointer("/runtime/token_budget/reserved_tokens"),
+        Some(&json!(1000))
+    );
+    assert_eq!(
+        parsed.pointer("/runtime/token_budget/unresolved_tokens"),
+        Some(&json!(100))
+    );
+    task.abort();
+}

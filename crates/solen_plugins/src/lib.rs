@@ -32,6 +32,9 @@ mod registry_audit_tests;
 pub mod ssrf;
 #[cfg(test)]
 mod ssrf_redirect_tests;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;
 
 use std::sync::Arc;
 
@@ -50,9 +53,10 @@ pub use registry::{
 pub use solen_core::ports::MAX_TOOL_OUTPUT_BYTES;
 pub use ssrf::{
     DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DnsResolver, SsrfError, SsrfRequest,
-    SsrfResponse, SsrfSafeHttpClient, SsrfTestHop, SsrfTestHopReply, TestHttpTransport,
-    TokioDnsResolver, validate_public_ip,
+    SsrfResponse, SsrfSafeHttpClient, TokioDnsResolver, validate_public_ip,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use ssrf::{SsrfTestHop, SsrfTestHopReply, TestHttpTransport};
 
 /// Supported tool extension backends behind Layer 0 [`solen_core::ports::ToolProvider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

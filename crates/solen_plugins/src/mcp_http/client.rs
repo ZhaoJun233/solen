@@ -234,10 +234,11 @@ impl McpHttpProvider {
             .await
             .map_err(|err| err.into_solen_error("mcp_http"))?;
 
-        if let Some(sid) = response
-            .headers()
-            .get(HEADER_MCP_SESSION_ID)
-            .and_then(|v| v.to_str().ok())
+        if method == "initialize"
+            && let Some(sid) = response
+                .headers()
+                .get(HEADER_MCP_SESSION_ID)
+                .and_then(|v| v.to_str().ok())
             && !sid.trim().is_empty()
             && let Ok(mut guard) = self.session_id.lock()
         {
@@ -381,6 +382,14 @@ impl ToolProvider for McpHttpProvider {
                 )
                 .await?;
             Ok(parse_mcp_tool_output(&result, ctx.max_output_bytes))
+        })
+    }
+
+    fn probe_health(&self) -> BoxFuture<'_, Result<(), SolenError>> {
+        Box::pin(async move {
+            // MCP `ping` is a read-only liveness exchange with no tool or session mutation.
+            let _result = self.rpc_call_with_cancel("ping", json!({}), None).await?;
+            Ok(())
         })
     }
 

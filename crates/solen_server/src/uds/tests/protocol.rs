@@ -3,15 +3,20 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use solen_channels::local_ipc::{
+    FrameReadOutcome, decode_response_body, encode_request_frame, read_bounded_frame,
+};
 use solen_core::ports::{
     LocalIpcBackupRequest, LocalIpcChatCode, LocalIpcChatRequest, LocalIpcRequest,
     LocalIpcResponse, OnlineDoctorProbeRequest, OnlineDoctorStatus,
 };
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::UnixStream;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::super::LocalIpcLimits;
 use super::super::chat::handle_chat;
+use super::super::{LocalIpcLimits, MAX_QUEUED_PER_SESSION};
 use super::support::{
     ManagedServer, MockMode, MockState, chat_request, ipc_request, raw_request, spawn_mock_llm,
     start_server,
@@ -298,6 +303,15 @@ async fn backpressure_rejects_when_concurrency_and_queue_are_full() {
     server
         .allow_session("local:bp", solen_core::policy::PrincipalRole::Owner)
         .await;
+    server
+        .allow_session("local:bp-queued", solen_core::policy::PrincipalRole::Owner)
+        .await;
+    server
+        .allow_session(
+            "local:bp-overflow",
+            solen_core::policy::PrincipalRole::Owner,
+        )
+        .await;
     let state = server.direct_state(LocalIpcLimits {
         max_concurrent_turns: 1,
         max_queued_requests: 1,
@@ -323,7 +337,7 @@ async fn backpressure_rejects_when_concurrency_and_queue_are_full() {
     let turn_two = tokio::spawn(async move {
         handle_chat(
             &state_two,
-            direct_chat_request("local:bp", "queued"),
+            direct_chat_request("local:bp-queued", "queued"),
             token_two_task,
             "trace-two".to_owned(),
         )
@@ -332,7 +346,7 @@ async fn backpressure_rejects_when_concurrency_and_queue_are_full() {
     wait_gate_counts(&state, (1, 1)).await;
     let overflow = handle_chat(
         &state,
-        direct_chat_request("local:bp", "overflow"),
+        direct_chat_request("local:bp-overflow", "overflow"),
         CancellationToken::new(),
         "trace-three".to_owned(),
     )
@@ -468,5 +482,239 @@ async fn backup_and_doctor_over_uds_commit_verified_artifacts_without_billed_llm
         Some(OnlineDoctorStatus::Skipped)
     );
     assert_eq!(mock.request_count(), 0);
+    stop_with_mock(server, mock_handle).await;
+}
+
+async fn wait_mock_requests(mock: &Arc<MockState>, expected: usize) {
+    let started = tokio::time::Instant::now();
+    while mock.request_count() < expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "mock request count {} did not reach {expected}",
+            mock.request_count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_session_queue_available(
+    state: &Arc<super::super::LocalIpcState>,
+    key: &str,
+    expected: usize,
+) {
+    let started = tokio::time::Instant::now();
+    while state.session_queue_available(key) != Some(expected) {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "session queue permits {:?} did not reach {expected}",
+            state.session_queue_available(key)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn slow_session_queue_does_not_block_independent_session_slots() {
+    let release = Arc::new(Notify::new());
+    let (addr, mock_handle, mock) = spawn_mock_llm(MockMode::BlockMatching {
+        block_prefix: "slow:".to_owned(),
+        release: Arc::clone(&release),
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = start_server(&tmp, addr).await;
+    server
+        .allow_session("local:slow", solen_core::policy::PrincipalRole::Owner)
+        .await;
+    server
+        .allow_session("local:fast", solen_core::policy::PrincipalRole::Owner)
+        .await;
+    let state = server.direct_state(LocalIpcLimits {
+        max_concurrent_turns: 2,
+        max_queued_requests: 4,
+        turn_timeout_ms: 5_000,
+        ..LocalIpcLimits::default()
+    });
+    let mut slow_tokens = Vec::new();
+    let mut slow_tasks = Vec::new();
+    for index in 0..4 {
+        let token = CancellationToken::new();
+        let task_state = Arc::clone(&state);
+        let task_token = token.clone();
+        slow_tokens.push(token);
+        slow_tasks.push(tokio::spawn(async move {
+            handle_chat(
+                &task_state,
+                direct_chat_request("local:slow", &format!("slow:{index}")),
+                task_token,
+                format!("trace-slow-{index}"),
+            )
+            .await
+        }));
+    }
+    // First slow turn is active; the other three wait on the session lock without gate permits.
+    wait_session_queue_available(
+        &state,
+        "local:slow",
+        MAX_QUEUED_PER_SESSION.saturating_add(1).saturating_sub(4),
+    )
+    .await;
+    wait_gate_counts(&state, (1, 0)).await;
+    wait_mock_requests(&mock, 1).await;
+    assert_eq!(mock.request_count(), 1);
+
+    let fast = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle_chat(
+            &state,
+            direct_chat_request("local:fast", "fast-now"),
+            CancellationToken::new(),
+            "trace-fast".to_owned(),
+        ),
+    )
+    .await
+    .expect("independent session must not be head-of-line blocked");
+    let fast_chat = expect_chat(fast);
+    assert_eq!(fast_chat.code, LocalIpcChatCode::Replied);
+    assert_eq!(fast_chat.reply.as_deref(), Some("echo:fast-now"));
+    assert!(
+        mock.max_active() >= 2,
+        "fast session must share the 2-slot gate with the blocked slow turn; peak={}",
+        mock.max_active()
+    );
+
+    for token in &slow_tokens {
+        token.cancel();
+    }
+    release.notify_waiters();
+    for task in slow_tasks {
+        let response = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("slow task timeout")
+            .expect("slow task join");
+        let chat = expect_chat(response);
+        assert!(
+            matches!(
+                chat.code,
+                LocalIpcChatCode::Cancelled | LocalIpcChatCode::Replied
+            ),
+            "unexpected slow turn code {:?}",
+            chat.code
+        );
+    }
+    wait_gate_counts(&state, (0, 0)).await;
+    assert_eq!(
+        state.session_queue_available("local:slow"),
+        Some(MAX_QUEUED_PER_SESSION.saturating_add(1))
+    );
+    stop_with_mock(server, mock_handle).await;
+}
+
+#[tokio::test]
+async fn per_session_queue_depth_is_bounded() {
+    let (addr, mock_handle, _mock) = spawn_mock_llm(MockMode::Echo {
+        delay: Duration::ZERO,
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = start_server(&tmp, addr).await;
+    let state = server.direct_state(LocalIpcLimits::default());
+    let slot = state.session_slot("local:bounded").expect("session slot");
+    let mut held = Vec::new();
+    for _ in 0..MAX_QUEUED_PER_SESSION.saturating_add(1) {
+        held.push(
+            Arc::clone(&slot.queue)
+                .try_acquire_owned()
+                .expect("bounded session permit"),
+        );
+    }
+    assert!(
+        Arc::clone(&slot.queue).try_acquire_owned().is_err(),
+        "session queue overflow must be rejected"
+    );
+    drop(held);
+    drop(slot);
+    stop_with_mock(server, mock_handle).await;
+}
+
+#[tokio::test]
+async fn half_closed_newline_frame_still_receives_response() {
+    let (addr, mock_handle, mock) = spawn_mock_llm(MockMode::Echo {
+        delay: Duration::from_millis(150),
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = start_server(&tmp, addr).await;
+    server
+        .allow_session("local:half", solen_core::policy::PrincipalRole::Owner)
+        .await;
+    let request = chat_request("local:half", "half-close");
+    let frame = encode_request_frame(&request).expect("encode request");
+    let mut stream = UnixStream::connect(&server.socket)
+        .await
+        .expect("connect half-close client");
+    stream.write_all(&frame).await.expect("write request frame");
+    stream.shutdown().await.expect("half-close write half");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_bounded_frame(&mut stream, 262_144),
+    )
+    .await
+    .expect("half-closed client response timeout")
+    .expect("read response frame");
+    let FrameReadOutcome::Frame { body, .. } = outcome else {
+        panic!("expected response frame");
+    };
+    let response = decode_response_body(&body).expect("decode response");
+    let chat = expect_chat(response);
+    assert_eq!(chat.code, LocalIpcChatCode::Replied);
+    assert_eq!(chat.reply.as_deref(), Some("echo:half-close"));
+    assert_eq!(mock.request_count(), 1);
+    stop_with_mock(server, mock_handle).await;
+}
+
+#[tokio::test]
+async fn full_peer_close_cancels_active_turn_for_newline_eof_and_half_closed_frames() {
+    let (addr, mock_handle, mock) = spawn_mock_llm(MockMode::Slow).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server = start_server(&tmp, addr).await;
+    server
+        .allow_session("local:drop", solen_core::policy::PrincipalRole::Owner)
+        .await;
+    let request = chat_request("local:drop", "cancel-me");
+    let frame = encode_request_frame(&request).expect("encode request");
+    let body_without_newline = frame.strip_suffix(b"\n").expect("newline-terminated frame");
+    for mode in ["newline", "eof", "newline-half-close"] {
+        let mut stream = UnixStream::connect(&server.socket)
+            .await
+            .expect("connect disconnect client");
+        match mode {
+            "newline" => {
+                stream.write_all(&frame).await.expect("write newline frame");
+            }
+            "eof" => {
+                stream
+                    .write_all(body_without_newline)
+                    .await
+                    .expect("write eof frame");
+                stream.shutdown().await.expect("half-close eof frame");
+            }
+            _ => {
+                stream.write_all(&frame).await.expect("write newline frame");
+                stream.shutdown().await.expect("half-close newline frame");
+            }
+        }
+        let started = tokio::time::Instant::now();
+        while mock.active() != 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "mode {mode}: mock handler never became active"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(stream);
+        wait_active_zero(&mock).await;
+    }
+    assert_eq!(mock.request_count(), 3);
     stop_with_mock(server, mock_handle).await;
 }

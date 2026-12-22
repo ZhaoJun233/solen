@@ -3,9 +3,10 @@
 //! - stdio lifecycle (runs in both default and `--no-default-features` variants): real child script,
 //!   startup discovery, tool invocation, hot reload replacement, timeout -> `SolenError::Timeout`,
 //!   and process-tree cleanup.
-//! - HTTP + stdio dual transport (default feature variant): test-visible in-memory HTTP transport
-//!   double injected at assembly plus real production-path SSRF rejection for loopback/private/IMDS
-//!   MCP HTTP endpoints.
+//! - HTTP + stdio dual transport (runs in both default and `--no-default-features` variants):
+//!   origin-routed in-memory HTTP transport through `solen_server` assembly and the control-plane
+//!   `POST /api/v1/tools/reload-mcp` hot reload, live read-only health probes, plus real
+//!   production-path SSRF rejection for loopback/private/IMDS MCP HTTP endpoints.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -237,35 +238,8 @@ fn toml_string(raw: &str) -> String {
     out
 }
 
-fn write_stdio_config_file(path: &Path, server: &McpServerConfig) {
-    let McpTransportConfig::Stdio {
-        command,
-        args,
-        env_allowlist,
-        timeout_ms,
-        max_frame_bytes,
-        ..
-    } = &server.transport
-    else {
-        panic!("stdio transport required");
-    };
-    let allowed = server
-        .allowed_tools
-        .iter()
-        .map(|name| toml_string(name.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let args_toml = args
-        .iter()
-        .map(|arg| toml_string(arg))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut env_toml = String::new();
-    for (key, value) in env_allowlist {
-        writeln!(env_toml, "{} = {}", toml_string(key), toml_string(value))
-            .expect("write env toml");
-    }
-    let content = format!(
+fn write_mcp_config_file(path: &Path, servers: &[&McpServerConfig]) {
+    let mut content = String::from(
         "[tools]\n\
          default_timeout_ms = 15000\n\
          max_timeout_ms = 60000\n\
@@ -276,26 +250,63 @@ fn write_stdio_config_file(path: &Path, server: &McpServerConfig) {
          [tools.builtin.memory_write]\n\
          enabled = false\n\
          [tools.reminders]\n\
-         enabled = false\n\
-         [[tools.mcp_servers]]\n\
-         id = {id}\n\
-         enabled = true\n\
-         allowed_tools = [{allowed}]\n\
-         read_only_tools = [{allowed}]\n\
-         [tools.mcp_servers.transport]\n\
-         kind = \"stdio\"\n\
-         command = {command}\n\
-         args = [{args_toml}]\n\
-         timeout_ms = {timeout_ms}\n\
-         max_frame_bytes = {max_frame_bytes}\n\
-         [tools.mcp_servers.transport.env_allowlist]\n\
-         {env_toml}",
-        id = toml_string(&server.id),
-        command = toml_string(command),
-        timeout_ms = timeout_ms.unwrap_or(15_000),
-        max_frame_bytes = max_frame_bytes.unwrap_or(64 * 1024),
+         enabled = false\n",
     );
-    std::fs::write(path, content).expect("write stdio config file");
+    for server in servers {
+        let allowed = server
+            .allowed_tools
+            .iter()
+            .map(|name| toml_string(name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            content,
+            "[[tools.mcp_servers]]\nid = {id}\nenabled = true\nallowed_tools = [{allowed}]\nread_only_tools = [{allowed}]",
+            id = toml_string(&server.id),
+        )
+        .expect("write mcp server header");
+        match &server.transport {
+            McpTransportConfig::Stdio {
+                command,
+                args,
+                env_allowlist,
+                timeout_ms,
+                max_frame_bytes,
+                ..
+            } => {
+                let args_toml = args
+                    .iter()
+                    .map(|arg| toml_string(arg))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut env_toml = String::new();
+                for (key, value) in env_allowlist {
+                    writeln!(env_toml, "{} = {}", toml_string(key), toml_string(value))
+                        .expect("write env toml");
+                }
+                writeln!(
+                    content,
+                    "[tools.mcp_servers.transport]\nkind = \"stdio\"\ncommand = {command}\nargs = [{args_toml}]\ntimeout_ms = {timeout_ms}\nmax_frame_bytes = {max_frame_bytes}\n[tools.mcp_servers.transport.env_allowlist]\n{env_toml}",
+                    command = toml_string(command),
+                    timeout_ms = timeout_ms.unwrap_or(15_000),
+                    max_frame_bytes = max_frame_bytes.unwrap_or(64 * 1024),
+                )
+                .expect("write stdio transport");
+            }
+            McpTransportConfig::StreamableHttp {
+                url, timeout_ms, ..
+            } => {
+                writeln!(
+                    content,
+                    "[tools.mcp_servers.transport]\nkind = \"streamable_http\"\nurl = {url}\ntimeout_ms = {timeout_ms}",
+                    url = toml_string(url),
+                    timeout_ms = timeout_ms.unwrap_or(15_000),
+                )
+                .expect("write http transport");
+            }
+        }
+    }
+    std::fs::write(path, content).expect("write mcp config file");
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -445,7 +456,7 @@ async fn stdio_mcp_server_assembly_lifecycle_discovery_reload_and_cleanup() {
         &["stdio.alpha", "stdio.echo"],
         &pid_file,
     );
-    write_stdio_config_file(&config_path, &alpha);
+    write_mcp_config_file(&config_path, &[&alpha]);
 
     let mut config = SolenConfig::default();
     config.storage.data_dir = tmp.path().join("data");
@@ -486,7 +497,7 @@ async fn stdio_mcp_server_assembly_lifecycle_discovery_reload_and_cleanup() {
         &["stdio.beta", "stdio.echo"],
         &pid_file,
     );
-    write_stdio_config_file(&config_path, &beta);
+    write_mcp_config_file(&config_path, &[&beta]);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -597,14 +608,11 @@ async fn stdio_mcp_timeout_maps_to_solen_timeout_and_kills_process_tree() {
     assert_pid_dead(respawned_pid, "respawned stdio child after shutdown").await;
 }
 
-/// HTTP + stdio dual-transport coverage is isolated to the default feature set (`reminders` is the
-/// `solen_server` default) so `--no-default-features` builds and tests stay clean.
-#[cfg(feature = "reminders")]
 mod http_dual_transport {
-    use std::net::{IpAddr, SocketAddr};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use aster_forge_utils::time::SystemClock;
     use http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -613,32 +621,20 @@ mod http_dual_transport {
     use solen_core::config::{McpServerConfig, McpTransportConfig, SolenConfig};
     use solen_core::error::SolenError;
     use solen_core::ports::{BoxFuture, ToolName};
+    use solen_plugins::test_support::{clear_origin_transports, register_origin_transport};
     use solen_plugins::{
-        BuiltinToolDeps, DnsResolver, PluginHostBuildError, SsrfError, SsrfSafeHttpClient,
-        SsrfTestHop, SsrfTestHopReply, TestHttpTransport, build_tool_registry,
-        connect_mcp_providers_until_shutdown,
+        PluginHostBuildError, SsrfError, SsrfTestHop, SsrfTestHopReply, TestHttpTransport,
     };
-    use solen_server::{ServerError, prepare_server_with_storage_options};
+    use solen_server::{
+        ServerError, prepare_server_with_config_path, prepare_server_with_storage_options,
+    };
     use tempfile::TempDir;
-    use tokio_util::sync::CancellationToken;
 
     use super::{
-        assert_pid_dead, assert_tool_set, invoke_registry_tool, python_executable, snapshot_for,
-        stdio_server_config, storage_options, tools_config, wait_for_pids_in_file,
+        CONTROL_TOKEN, assert_pid_dead, assert_tool_set, invoke_registry_tool, python_executable,
+        request_reload, snapshot_for, stdio_server_config, storage_options, tools_config,
+        wait_for_pids_in_file, write_mcp_config_file,
     };
-
-    struct PublicDns;
-
-    impl DnsResolver for PublicDns {
-        fn resolve<'a>(
-            &'a self,
-            _host: &'a str,
-            port: u16,
-        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, SsrfError>> {
-            let ip: IpAddr = "93.184.216.34".parse().expect("public ip");
-            Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) })
-        }
-    }
 
     fn fake_reply(status: StatusCode, headers: &[(&str, &str)], body: &str) -> SsrfTestHopReply {
         let mut map = HeaderMap::new();
@@ -660,6 +656,7 @@ mod http_dual_transport {
         session_id: String,
         requests: AtomicUsize,
         deletes: AtomicUsize,
+        healthy: AtomicBool,
     }
 
     impl SyntheticMcpHttp {
@@ -669,6 +666,7 @@ mod http_dual_transport {
                 session_id: session_id.to_owned(),
                 requests: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
+                healthy: AtomicBool::new(true),
             })
         }
 
@@ -678,6 +676,9 @@ mod http_dual_transport {
                 return fake_reply(StatusCode::OK, &[], "");
             }
             self.requests.fetch_add(1, Ordering::AcqRel);
+            if !self.healthy.load(Ordering::Acquire) {
+                return fake_reply(StatusCode::SERVICE_UNAVAILABLE, &[], "");
+            }
             let Some(request) = hop
                 .body
                 .as_deref()
@@ -756,12 +757,6 @@ mod http_dual_transport {
         }
     }
 
-    fn synthetic_http_client(transport: &Arc<SyntheticMcpHttp>) -> SsrfSafeHttpClient {
-        SsrfSafeHttpClient::new()
-            .with_dns_resolver(Arc::new(PublicDns))
-            .with_test_transport(Arc::clone(transport) as Arc<dyn TestHttpTransport>)
-    }
-
     fn stdio_fixture() -> (TempDir, PathBuf, String, PathBuf) {
         let tmp = TempDir::new().expect("tempdir");
         let script = tmp.path().join("dual_stdio_mcp.py");
@@ -771,40 +766,75 @@ mod http_dual_transport {
         (tmp, script, python, pid_file)
     }
 
-    #[tokio::test]
-    async fn dual_transport_assembly_discovers_calls_and_hot_reloads_offline() {
-        let (_tmp, script, python, pid_file) = stdio_fixture();
+    const HTTP_V1: &str = "https://93.184.216.34/mcp";
+    const HTTP_V2: &str = "https://93.184.216.34:8443/mcp";
 
-        let http_v1 = SyntheticMcpHttp::new(&["http.echo"], "sess-10001");
-        let client_v1 = synthetic_http_client(&http_v1);
-        let tools = tools_config(
-            vec![
-                http_server_config("dual_http", "https://mcp.example.com/mcp", &["http.echo"]),
-                stdio_server_config(
-                    "dual_stdio",
-                    &python,
-                    &script,
-                    "alpha",
-                    5_000,
-                    &["stdio.alpha", "stdio.echo"],
-                    &pid_file,
-                ),
-            ],
-            15_000,
-            60_000,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors one dual-transport config file variant"
+    )]
+    fn write_dual_tools(
+        config_path: &Path,
+        python: &str,
+        script: &Path,
+        pid_file: &Path,
+        variant: &str,
+        http_url: &str,
+        http_tool: &str,
+        stdio_tools: &[&str],
+    ) -> solen_core::config::ToolsConfig {
+        let http_cfg = http_server_config("dual_http", http_url, &[http_tool]);
+        let stdio_cfg = stdio_server_config(
+            "dual_stdio",
+            python,
+            script,
+            variant,
+            5_000,
+            stdio_tools,
+            pid_file,
         );
-        let registry = build_tool_registry(
-            &tools,
-            BuiltinToolDeps {
-                http: client_v1,
-                secret_store: None,
-                memory_repo: None,
-                reminder_store: None,
-                time_source: Arc::new(SystemClock),
-            },
+        write_mcp_config_file(config_path, &[&http_cfg, &stdio_cfg]);
+        tools_config(vec![http_cfg, stdio_cfg], 15_000, 60_000)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end dual-transport startup, control-plane reload, live probe, and cleanup"
+    )]
+    async fn dual_transport_assembly_discovers_calls_and_hot_reloads_offline() {
+        let (tmp, script, python, pid_file) = stdio_fixture();
+        let http_v1 = SyntheticMcpHttp::new(&["http.echo"], "sess-10001");
+        let http_v2 = SyntheticMcpHttp::new(&["http.beta"], "sess-20002");
+        register_origin_transport(HTTP_V1, Arc::clone(&http_v1) as Arc<dyn TestHttpTransport>)
+            .expect("route v1");
+        register_origin_transport(HTTP_V2, Arc::clone(&http_v2) as Arc<dyn TestHttpTransport>)
+            .expect("route v2");
+
+        let config_path = tmp.path().join("dual_config.toml");
+        let initial_tools = write_dual_tools(
+            &config_path,
+            &python,
+            &script,
+            &pid_file,
+            "alpha",
+            HTTP_V1,
+            "http.echo",
+            &["stdio.alpha", "stdio.echo"],
+        );
+        let mut config = SolenConfig::default();
+        config.storage.data_dir = tmp.path().join("data");
+        config.server.port = 0;
+        config.tools = initial_tools;
+        let server = prepare_server_with_config_path(
+            &config,
+            Arc::new(SystemClock),
+            storage_options(Some(CONTROL_TOKEN)),
+            Some(&config_path),
         )
         .await
-        .expect("assemble HTTP + stdio MCP registry");
+        .expect("assemble HTTP + stdio MCP server");
+        let registry = server.tool_registry().clone();
         assert_eq!(registry.mcp_provider_count(), 2);
         assert_tool_set(
             &registry,
@@ -822,33 +852,34 @@ mod http_dual_transport {
         );
         let first_pids = wait_for_pids_in_file(&pid_file, 1).await;
         let first_stdio_pid = first_pids.first().copied().expect("first stdio pid");
+        let healthy = registry.probe_mcp_health().await;
+        assert_eq!(healthy.probes.len(), 2);
+        assert!(
+            healthy.probes.iter().all(|probe| probe.healthy),
+            "initial live probe must be healthy: {healthy:?}"
+        );
 
-        let http_v2 = SyntheticMcpHttp::new(&["http.beta"], "sess-20002");
-        let client_v2 = synthetic_http_client(&http_v2);
-        let new_providers = connect_mcp_providers_until_shutdown(
-            &[
-                http_server_config("dual_http", "https://mcp.example.com/mcp", &["http.beta"]),
-                stdio_server_config(
-                    "dual_stdio",
-                    &python,
-                    &script,
-                    "beta",
-                    5_000,
-                    &["stdio.beta", "stdio.echo"],
-                    &pid_file,
-                ),
-            ],
-            &client_v2,
-            None,
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("connect reload candidates");
-        assert_eq!(new_providers.len(), 2);
-        registry
-            .reload_mcp_providers(new_providers)
-            .await
-            .expect("atomic hot reload switches both transports");
+        let base = format!("http://{}/api/v1", server.local_addr());
+        let shutdown = server.shutdown_token();
+        let server_task = tokio::spawn(server.run());
+        let _beta_tools = write_dual_tools(
+            &config_path,
+            &python,
+            &script,
+            &pid_file,
+            "beta",
+            HTTP_V2,
+            "http.beta",
+            &["stdio.beta", "stdio.echo"],
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("client");
+        let reload_body = request_reload(&base, &client).await;
+        assert_eq!(reload_body.get("reloaded"), Some(&json!(true)));
+        assert_eq!(reload_body.get("mcp_servers_active"), Some(&json!(2)));
         assert_eq!(http_v1.deletes.load(Ordering::Acquire), 1);
         assert_pid_dead(first_stdio_pid, "retired dual stdio child").await;
         let pids_after_reload = wait_for_pids_in_file(&pid_file, 2).await;
@@ -871,9 +902,26 @@ mod http_dual_transport {
         );
         assert!(http_v2.requests.load(Ordering::Acquire) > 0);
 
-        registry.shutdown().await;
+        http_v2.healthy.store(false, Ordering::Release);
+        let unhealthy = registry.probe_mcp_health().await;
+        assert!(
+            unhealthy
+                .probes
+                .iter()
+                .any(|probe| !probe.healthy && probe.code == "probe_unreachable"),
+            "unhealthy HTTP MCP must be detected: {unhealthy:?}"
+        );
+        http_v2.healthy.store(true, Ordering::Release);
+
+        shutdown.cancel();
+        let run_result = tokio::time::timeout(Duration::from_secs(8), server_task)
+            .await
+            .expect("shutdown within 8s")
+            .expect("join server task");
+        assert!(run_result.is_ok(), "clean shutdown failed: {run_result:?}");
         assert_eq!(http_v2.deletes.load(Ordering::Acquire), 1);
         assert_pid_dead(second_stdio_pid, "reloaded dual stdio child").await;
+        clear_origin_transports();
     }
 
     #[tokio::test]

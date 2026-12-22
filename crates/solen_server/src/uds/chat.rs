@@ -77,32 +77,58 @@ pub(super) async fn handle_chat(
     run_engine_turn(state, inbound, turn_cancel, trace_id, deadline).await
 }
 
+/// Holds one session's serialization guard and bounded queue slot for a whole turn.
+struct SessionLockGuard {
+    _queue_permit: tokio::sync::OwnedSemaphorePermit,
+    _serial_guard: tokio::sync::OwnedMutexGuard<()>,
+    // Keep the map entry live until the lock and permit have both been released.
+    _slot: std::sync::Arc<super::SessionSlot>,
+}
+
 async fn acquire_turn_slots<'a>(
     state: &'a LocalIpcState,
     key: &ConversationKey,
     turn_cancel: &CancellationToken,
     trace_id: &str,
     deadline: tokio::time::Instant,
-) -> Result<(GatePermit<'a>, tokio::sync::OwnedMutexGuard<()>), LocalIpcResponse> {
+) -> Result<(GatePermit<'a>, SessionLockGuard), LocalIpcResponse> {
+    // Serialize per session before taking a global slot so queued turns of one slow session
+    // never hold global concurrency permits needed by other sessions (RFC 0004 §2.2.6).
+    let Ok(slot) = state.session_slot(key.as_str()) else {
+        return Err(chat_response(
+            LocalIpcChatCode::InternalError,
+            trace_id.to_owned(),
+            Some("internal_error"),
+            Some("session lock state unavailable"),
+        ));
+    };
+    // Bounded per-session waiter depth prevents one session from piling up connections.
+    let Ok(queue_permit) = std::sync::Arc::clone(&slot.queue).try_acquire_owned() else {
+        return Err(chat_response(
+            LocalIpcChatCode::Backpressure,
+            trace_id.to_owned(),
+            Some("session_queue_full"),
+            None,
+        ));
+    };
+    let serial = std::sync::Arc::clone(&slot.serial);
+    let serial_guard = tokio::select! {
+        biased;
+        () = turn_cancel.cancelled() => {
+            return Err(cancelled_response(trace_id));
+        }
+        result = tokio::time::timeout_at(deadline, serial.lock_owned()) => match result {
+            Err(_elapsed) => return Err(timeout_response(trace_id)),
+            Ok(guard) => guard,
+        }
+    };
     let permit = tokio::select! {
         biased;
         () = turn_cancel.cancelled() => {
-            return Err(chat_response(
-                LocalIpcChatCode::Cancelled,
-                trace_id.to_owned(),
-                Some("cancelled"),
-                None,
-            ));
+            return Err(cancelled_response(trace_id));
         }
         result = tokio::time::timeout_at(deadline, state.gate.acquire()) => match result {
-            Err(_elapsed) => {
-                return Err(chat_response(
-                    LocalIpcChatCode::Timeout,
-                    trace_id.to_owned(),
-                    Some("turn_timeout"),
-                    None,
-                ));
-            }
+            Err(_elapsed) => return Err(timeout_response(trace_id)),
             Ok(Err(())) => {
                 return Err(chat_response(
                     LocalIpcChatCode::Backpressure,
@@ -114,37 +140,32 @@ async fn acquire_turn_slots<'a>(
             Ok(Ok(permit)) => permit,
         }
     };
-    let Ok(session_lock) = state.session_lock(key.as_str()) else {
-        return Err(chat_response(
-            LocalIpcChatCode::InternalError,
-            trace_id.to_owned(),
-            Some("internal_error"),
-            Some("session lock state unavailable"),
-        ));
-    };
-    let session_guard = tokio::select! {
-        biased;
-        () = turn_cancel.cancelled() => {
-            return Err(chat_response(
-                LocalIpcChatCode::Cancelled,
-                trace_id.to_owned(),
-                Some("cancelled"),
-                None,
-            ));
-        }
-        result = tokio::time::timeout_at(deadline, session_lock.lock_owned()) => match result {
-            Err(_elapsed) => {
-                return Err(chat_response(
-                    LocalIpcChatCode::Timeout,
-                    trace_id.to_owned(),
-                    Some("turn_timeout"),
-                    None,
-                ));
-            }
-            Ok(guard) => guard,
-        }
-    };
-    Ok((permit, session_guard))
+    Ok((
+        permit,
+        SessionLockGuard {
+            _slot: slot,
+            _queue_permit: queue_permit,
+            _serial_guard: serial_guard,
+        },
+    ))
+}
+
+fn cancelled_response(trace_id: &str) -> LocalIpcResponse {
+    chat_response(
+        LocalIpcChatCode::Cancelled,
+        trace_id.to_owned(),
+        Some("cancelled"),
+        None,
+    )
+}
+
+fn timeout_response(trace_id: &str) -> LocalIpcResponse {
+    chat_response(
+        LocalIpcChatCode::Timeout,
+        trace_id.to_owned(),
+        Some("turn_timeout"),
+        None,
+    )
 }
 
 async fn run_engine_turn(

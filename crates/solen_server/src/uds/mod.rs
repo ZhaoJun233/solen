@@ -27,7 +27,7 @@ use solen_channels::local_ipc::{
 use solen_core::config::SolenConfig;
 use solen_core::ports::{
     LOCAL_IPC_MAX_CONCURRENT_TURNS, LOCAL_IPC_MAX_QUEUED_REQUESTS, LOCAL_IPC_MAX_REQUEST_BYTES,
-    LOCAL_IPC_RUN_DIR_MODE, LOCAL_IPC_SOCKET_MODE, LOCAL_IPC_TURN_TIMEOUT_MS,
+    LOCAL_IPC_RUN_DIR_MODE, LOCAL_IPC_SOCKET_MODE, LOCAL_IPC_TURN_TIMEOUT_MS, LocalIpcChatRequest,
     LocalIpcErrorResponse, LocalIpcRequest, LocalIpcResponse, OnlineDoctorProbePort,
     local_ipc_run_dir, local_ipc_socket_path,
 };
@@ -35,8 +35,8 @@ use solen_engine::EngineRuntime;
 use solen_plugins::ToolRegistry;
 use solen_providers::ProviderRouter;
 use solen_storage::SolenStorage;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::OwnedReadHalf;
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -49,6 +49,10 @@ use crate::doctor_probe::ServerDoctorProbe;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Deadline for receiving one complete request frame before the connection is closed.
 const REQUEST_READ_TIMEOUT_MS: u64 = 10_000;
+/// Maximum queued chat requests waiting behind one active turn of the same session.
+const MAX_QUEUED_PER_SESSION: usize = 8;
+/// Interval for confirming whether a half-closed peer also closed its read half.
+const PEER_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Gate/session/timeout limits for one local IPC server instance.
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +81,12 @@ impl Default for LocalIpcLimits {
     }
 }
 
+/// Per-session serialization lock plus bounded waiter semaphore.
+pub(super) struct SessionSlot {
+    serial: Arc<AsyncMutex<()>>,
+    queue: Arc<Semaphore>,
+}
+
 /// Shared live state used by every accepted UDS connection.
 pub(crate) struct LocalIpcState {
     pub(super) storage: Arc<SolenStorage>,
@@ -84,7 +94,7 @@ pub(crate) struct LocalIpcState {
     pub(super) config: Arc<SolenConfig>,
     pub(super) doctor: Arc<dyn OnlineDoctorProbePort>,
     pub(super) gate: TurnGate,
-    pub(super) sessions: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     pub(super) connections: Arc<Semaphore>,
     pub(super) event_seq: AtomicU64,
     pub(super) limits: LocalIpcLimits,
@@ -146,17 +156,30 @@ impl LocalIpcState {
         format!("uds-{}-{seq}", std::process::id())
     }
 
-    pub(super) fn session_lock(&self, conversation_key: &str) -> Result<Arc<AsyncMutex<()>>, ()> {
+    pub(super) fn session_slot(&self, conversation_key: &str) -> Result<Arc<SessionSlot>, ()> {
         let Ok(mut sessions) = self.sessions.lock() else {
             return Err(());
         };
         // Only live guards hold a second strong reference; prune idle per-session locks so
         // unbounded distinct session ids cannot grow daemon memory forever.
-        sessions.retain(|_, lock| Arc::strong_count(lock) > 1);
-        let lock = sessions
+        sessions.retain(|_, slot| Arc::strong_count(slot) > 1);
+        let slot = sessions
             .entry(conversation_key.to_owned())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())));
-        Ok(Arc::clone(lock))
+            .or_insert_with(|| {
+                Arc::new(SessionSlot {
+                    serial: Arc::new(AsyncMutex::new(())),
+                    queue: Arc::new(Semaphore::new(MAX_QUEUED_PER_SESSION.saturating_add(1))),
+                })
+            });
+        Ok(Arc::clone(slot))
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_queue_available(&self, conversation_key: &str) -> Option<usize> {
+        let sessions = self.sessions.lock().ok()?;
+        sessions
+            .get(conversation_key)
+            .map(|slot| slot.queue.available_permits())
     }
 }
 
@@ -586,7 +609,8 @@ async fn handle_connection(
         );
         return;
     }
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(writer);
     let trace_id = state.next_trace_id();
     let read_deadline = Duration::from_millis(state.limits.request_read_timeout_ms.max(1));
     let frame = tokio::select! {
@@ -611,7 +635,7 @@ async fn handle_connection(
         Ok(FrameReadOutcome::EmptyEof) => return,
         Ok(FrameReadOutcome::TooLarge) => {
             write_error(
-                &mut writer,
+                &writer,
                 "request_too_large",
                 "request frame exceeds the byte limit",
                 trace_id,
@@ -629,7 +653,7 @@ async fn handle_connection(
                 LocalIpcWireError::Encode(_) | LocalIpcWireError::InvalidJson => "invalid_request",
             };
             write_error(
-                &mut writer,
+                &writer,
                 code,
                 "request frame is not a valid local IPC request",
                 trace_id,
@@ -641,21 +665,21 @@ async fn handle_connection(
     let response_trace = trace_id.clone();
     let response = match request {
         LocalIpcRequest::Chat(req) => {
-            let turn_cancel = cancel.child_token();
-            let watcher = if eof_terminated {
-                None
+            let frame_end = if eof_terminated {
+                FrameEnd::Eof
             } else {
-                let watch_token = turn_cancel.clone();
-                let watch_cancel = cancel.clone();
-                Some(tokio::spawn(async move {
-                    watch_peer_disconnect(reader, watch_token, watch_cancel).await;
-                }))
+                FrameEnd::Newline
             };
-            let response = chat::handle_chat(&state, req, turn_cancel, trace_id).await;
-            if let Some(handle) = watcher {
-                handle.abort();
-            }
-            response
+            handle_chat_frame(
+                &state,
+                req,
+                reader,
+                Arc::clone(&writer),
+                cancel,
+                frame_end,
+                trace_id,
+            )
+            .await
         }
         LocalIpcRequest::Backup(req) => {
             drop(reader);
@@ -666,40 +690,91 @@ async fn handle_connection(
             ops::handle_doctor(&state, req, trace_id).await
         }
     };
-    write_response(&mut writer, response, &response_trace).await;
+    write_response(&writer, response, &response_trace).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameEnd {
+    Newline,
+    Eof,
+}
+
+async fn handle_chat_frame(
+    state: &LocalIpcState,
+    req: LocalIpcChatRequest,
+    reader: OwnedReadHalf,
+    writer: Arc<OwnedWriteHalf>,
+    cancel: CancellationToken,
+    frame_end: FrameEnd,
+    trace_id: String,
+) -> LocalIpcResponse {
+    let turn_cancel = cancel.child_token();
+    // Scope both futures to the connection, including abort and unwind paths.
+    let watcher = watch_peer_disconnect(reader, writer, turn_cancel.clone(), cancel, frame_end);
+    let turn = chat::handle_chat(state, req, turn_cancel, trace_id);
+    tokio::pin!(turn);
+    tokio::select! {
+        response = &mut turn => response,
+        () = watcher => turn.await,
+    }
 }
 
 async fn watch_peer_disconnect(
     mut reader: OwnedReadHalf,
+    writer: Arc<OwnedWriteHalf>,
     turn_cancel: CancellationToken,
     connection_cancel: CancellationToken,
+    frame_end: FrameEnd,
 ) {
-    let mut buffer = [0_u8; 256];
-    loop {
-        tokio::select! {
-            biased;
-            () = connection_cancel.cancelled() => return,
-            read = reader.read(&mut buffer) => match read {
-                Ok(0) => {
-                    turn_cancel.cancel();
-                    return;
-                }
-                Ok(_bytes) => {}
-                Err(_err) => {
-                    turn_cancel.cancel();
-                    return;
+    if frame_end == FrameEnd::Newline {
+        let mut buffer = [0_u8; 256];
+        loop {
+            tokio::select! {
+                biased;
+                () = connection_cancel.cancelled() => return,
+                read = reader.read(&mut buffer) => match read {
+                    Ok(0) => break,
+                    Ok(_bytes) => {}
+                    Err(_err) => {
+                        turn_cancel.cancel();
+                        return;
+                    }
                 }
             }
         }
     }
+    // A FIN only proves the write half closed; clients may call `shutdown(SHUT_WR)` and wait for
+    // the response. On AF_UNIX STREAM a zero-byte write succeeds while the peer still holds its
+    // read half and fails with EPIPE once the whole connection is gone, so poll that safely.
+    loop {
+        if peer_fully_closed(&writer) {
+            turn_cancel.cancel();
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = connection_cancel.cancelled() => return,
+            () = tokio::time::sleep(PEER_DISCONNECT_POLL_INTERVAL) => {}
+        }
+    }
 }
 
-async fn write_error(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    code: &str,
-    detail: &str,
-    trace_id: String,
-) {
+fn peer_fully_closed(writer: &OwnedWriteHalf) -> bool {
+    match writer.try_write(&[]) {
+        Ok(_bytes) => false,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_err) => true,
+    }
+}
+
+async fn write_error(writer: &OwnedWriteHalf, code: &str, detail: &str, trace_id: String) {
     let response = LocalIpcResponse::Error(LocalIpcErrorResponse {
         code: code.to_owned(),
         detail: detail.to_owned(),
@@ -708,11 +783,7 @@ async fn write_error(
     write_response(writer, response, &trace_id).await;
 }
 
-async fn write_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    response: LocalIpcResponse,
-    trace_id: &str,
-) {
+async fn write_response(writer: &OwnedWriteHalf, response: LocalIpcResponse, trace_id: &str) {
     let encoded = encode_response_frame(&response).or_else(|_err| {
         let fallback = LocalIpcResponse::Error(LocalIpcErrorResponse {
             code: "response_too_large".to_owned(),
@@ -724,10 +795,30 @@ async fn write_response(
     let Ok(frame) = encoded else {
         return;
     };
-    let write = async {
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
-        Ok::<(), io::Error>(())
-    };
-    drop(tokio::time::timeout(Duration::from_secs(5), write).await);
+    drop(tokio::time::timeout(Duration::from_secs(5), write_all(writer, &frame)).await);
+}
+
+async fn write_all(writer: &OwnedWriteHalf, frame: &[u8]) -> io::Result<()> {
+    let mut remaining = frame;
+    while !remaining.is_empty() {
+        writer.writable().await?;
+        match writer.try_write(remaining) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "local IPC socket accepted zero bytes",
+                ));
+            }
+            Ok(written) => {
+                remaining = remaining.get(written..).unwrap_or_default();
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }

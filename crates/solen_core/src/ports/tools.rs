@@ -222,6 +222,13 @@ pub trait ToolProvider: Send + Sync {
             self.call(ctx, tool_name, arguments).await
         })
     }
+    /// Performs a bounded, read-only liveness probe without mutating provider state.
+    ///
+    /// The default assumes stateless providers are healthy; transport-backed providers override
+    /// it. Callers enforce their own outer wall-clock bound around this future.
+    fn probe_health(&self) -> BoxFuture<'_, Result<(), SolenError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Releases transport sessions or child process trees during hot-reload or daemon shutdown.
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})

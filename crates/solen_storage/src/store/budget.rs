@@ -18,7 +18,8 @@ const SELECT_ATTEMPT_SQL: &str = "SELECT window_utc_day, status, reserved_tokens
      FROM token_budget_attempts WHERE attempt_id = ?";
 const WINDOW_AGGREGATE_SQL: &str = "SELECT \
      COALESCE(SUM(CASE WHEN status = 'settled' THEN COALESCE(actual_tokens, reserved_tokens) ELSE 0 END), 0), \
-     COALESCE(SUM(CASE WHEN status IN ('reserved', 'unresolved') THEN reserved_tokens ELSE 0 END), 0), \
+     COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_tokens ELSE 0 END), 0), \
+     COALESCE(SUM(CASE WHEN status = 'unresolved' THEN reserved_tokens ELSE 0 END), 0), \
      COALESCE(SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END), 0), \
      COALESCE(SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END), 0), \
      COALESCE(SUM(CASE WHEN status = 'released' THEN 1 ELSE 0 END), 0), \
@@ -164,7 +165,8 @@ impl TokenBudgetPort for SolenStorage {
 #[derive(Default)]
 struct WindowAggregate {
     settled_tokens: u64,
-    outstanding_tokens: u64,
+    reserved_tokens: u64,
+    unresolved_tokens: u64,
     reserved_attempts: u64,
     settled_attempts: u64,
     released_attempts: u64,
@@ -172,8 +174,13 @@ struct WindowAggregate {
 }
 
 impl WindowAggregate {
+    const fn outstanding_tokens(&self) -> u64 {
+        self.reserved_tokens.saturating_add(self.unresolved_tokens)
+    }
+
     const fn used_tokens(&self) -> u64 {
-        self.settled_tokens.saturating_add(self.outstanding_tokens)
+        self.settled_tokens
+            .saturating_add(self.outstanding_tokens())
     }
 }
 
@@ -187,7 +194,9 @@ fn build_snapshot(
         window_utc_day: window_utc_day.to_owned(),
         daily_limit_tokens,
         settled_tokens: aggregate.settled_tokens,
-        outstanding_tokens: aggregate.outstanding_tokens,
+        outstanding_tokens: aggregate.outstanding_tokens(),
+        reserved_tokens: aggregate.reserved_tokens,
+        unresolved_tokens: aggregate.unresolved_tokens,
         used_tokens,
         remaining_tokens: daily_limit_tokens.saturating_sub(used_tokens),
         reserved_attempts: aggregate.reserved_attempts,
@@ -290,24 +299,28 @@ fn decode_window_aggregate(row: &QueryResult) -> Result<WindowAggregate, DbError
             row.try_get_by_index(0).map_err(driver_db_err)?,
             "negative settled token sum",
         )?,
-        outstanding_tokens: non_negative_u64(
+        reserved_tokens: non_negative_u64(
             row.try_get_by_index(1).map_err(driver_db_err)?,
-            "negative outstanding token sum",
+            "negative reserved token sum",
+        )?,
+        unresolved_tokens: non_negative_u64(
+            row.try_get_by_index(2).map_err(driver_db_err)?,
+            "negative unresolved token sum",
         )?,
         reserved_attempts: non_negative_u64(
-            row.try_get_by_index(2).map_err(driver_db_err)?,
+            row.try_get_by_index(3).map_err(driver_db_err)?,
             "negative reserved attempt count",
         )?,
         settled_attempts: non_negative_u64(
-            row.try_get_by_index(3).map_err(driver_db_err)?,
+            row.try_get_by_index(4).map_err(driver_db_err)?,
             "negative settled attempt count",
         )?,
         released_attempts: non_negative_u64(
-            row.try_get_by_index(4).map_err(driver_db_err)?,
+            row.try_get_by_index(5).map_err(driver_db_err)?,
             "negative released attempt count",
         )?,
         unsettled_attempts: non_negative_u64(
-            row.try_get_by_index(5).map_err(driver_db_err)?,
+            row.try_get_by_index(6).map_err(driver_db_err)?,
             "negative unsettled attempt count",
         )?,
     };

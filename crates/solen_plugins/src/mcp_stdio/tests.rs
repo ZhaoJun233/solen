@@ -134,6 +134,31 @@ while True:
 }
 
 #[tokio::test]
+async fn stdio_mcp_probe_health_detects_crashed_child() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = write_mock_mcp_script(tmp.path());
+    let cfg = hang_server_cfg("stdio_probe", python_executable(), &script, 5_000);
+    let provider = McpStdioProvider::connect(&cfg, None)
+        .await
+        .expect("connect stdio mcp");
+    provider.probe_health().await.expect("alive child probe");
+    {
+        let mut guard = provider.session.lock().await;
+        guard.as_mut().expect("live session").kill_child_for_test();
+    }
+    let mut unhealthy = false;
+    for _ in 0..60 {
+        if provider.probe_health().await.is_err() {
+            unhealthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(unhealthy, "crashed stdio child must fail health probe");
+    provider.shutdown().await;
+}
+
+#[tokio::test]
 async fn stdio_mcp_isolates_env_rejects_oversized_frame_and_kills_grandchild_process_tree() {
     let tmp = TempDir::new().expect("tempdir");
     let script = write_mock_mcp_script(tmp.path());

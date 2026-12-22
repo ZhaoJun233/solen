@@ -24,6 +24,7 @@ builtin-fetch-doc = []
 builtin-memory-write = []
 reminders = []
 mcp-stdio = ["dep:process-wrap"]
+test-support = []
 
 [dependencies]
 aster_forge_http.workspace = true

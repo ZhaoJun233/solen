@@ -363,6 +363,39 @@ impl ToolProvider for McpStdioProvider {
         })
     }
 
+    fn probe_health(&self) -> BoxFuture<'_, Result<(), SolenError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: "stdio MCP provider has been shut down".to_owned(),
+                });
+            }
+            let mut guard = tokio::time::timeout(self.timeout, self.session.lock())
+                .await
+                .map_err(|_elapsed| SolenError::Timeout {
+                    component: "mcp_stdio",
+                })?;
+            let Some(sess) = guard.as_mut() else {
+                return Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: "stdio MCP session is not running".to_owned(),
+                });
+            };
+            match sess.is_running() {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: "stdio MCP child process exited".to_owned(),
+                }),
+                Err(_err) => Err(SolenError::Transient {
+                    component: "mcp_stdio",
+                    detail: "stdio MCP child status unavailable".to_owned(),
+                }),
+            }
+        })
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             // Mark permanently closed before terminating so follow-up calls fail closed

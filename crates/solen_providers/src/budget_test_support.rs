@@ -162,6 +162,8 @@ fn window_snapshot(day: &str, limit: u64, used: u64) -> BudgetWindowSnapshot {
         daily_limit_tokens: limit,
         settled_tokens: used,
         outstanding_tokens: 0,
+        reserved_tokens: 0,
+        unresolved_tokens: 0,
         used_tokens: used,
         remaining_tokens: limit.saturating_sub(used),
         reserved_attempts: 0,

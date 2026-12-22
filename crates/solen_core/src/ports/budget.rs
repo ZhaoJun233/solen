@@ -119,8 +119,13 @@ pub struct BudgetWindowSnapshot {
     pub daily_limit_tokens: u64,
     /// Sum of `actual_tokens` across `settled` attempts.
     pub settled_tokens: u64,
-    /// Sum of `reserved_tokens` across `reserved` and `unsettled` attempts.
+    /// Sum of `reserved_tokens` across `reserved` and `unsettled` attempts
+    /// (`reserved_tokens + unresolved_tokens`).
     pub outstanding_tokens: u64,
+    /// Sum of `reserved_tokens` across in-flight `reserved` attempts.
+    pub reserved_tokens: u64,
+    /// Sum of `reserved_tokens` across `unsettled` (`unresolved`) attempts.
+    pub unresolved_tokens: u64,
     /// Total counted against the limit (`settled_tokens + outstanding_tokens`).
     pub used_tokens: u64,
     /// Remaining allowance (`daily_limit_tokens.saturating_sub(used_tokens)`).
@@ -476,6 +481,8 @@ mod tests {
             daily_limit_tokens: limit,
             settled_tokens: used,
             outstanding_tokens: 0,
+            reserved_tokens: 0,
+            unresolved_tokens: 0,
             used_tokens: used,
             remaining_tokens: limit.saturating_sub(used),
             reserved_attempts: 0,

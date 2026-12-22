@@ -50,9 +50,11 @@ impl SecretStore for StaticSecretStore {
 
 #[derive(Default)]
 struct MockMcpState {
+    last_session: Mutex<Option<String>>,
     last_auth: Mutex<Option<String>>,
     sse_mode: bool,
     fail_status: Option<StatusCode>,
+    fail_ping: std::sync::atomic::AtomicBool,
 }
 
 async fn mock_mcp_handler(
@@ -60,10 +62,22 @@ async fn mock_mcp_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    *state.last_session.lock().expect("lock") = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     *state.last_auth.lock().expect("lock") = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    if body.get("method").and_then(Value::as_str) == Some("ping")
+        && state.fail_ping.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::empty())
+            .expect("ping failure response");
+    }
     if let Some(code) = state.fail_status {
         return Response::builder()
             .status(code)
@@ -121,7 +135,14 @@ async fn mock_mcp_handler(
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json")
-            .header("mcp-session-id", "sess-10001")
+            .header(
+                "mcp-session-id",
+                if method == "ping" {
+                    "changed"
+                } else {
+                    "sess-10001"
+                },
+            )
             .body(Body::from(payload.to_string()))
             .expect("json resp")
     }
@@ -248,6 +269,37 @@ async fn mcp_http_supports_json_sse_fail_closed_allowlist_and_zero_secret_leak()
     json_task.abort();
     sse_task.abort();
     err_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_http_probe_health_pings_and_detects_outage() {
+    let mut secrets = BTreeMap::new();
+    secrets.insert("mcp_tok".to_owned(), "sk-mcp-secret-10001".to_owned());
+    let secret_store: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(secrets));
+    let state = Arc::new(MockMcpState::default());
+    let (url, task) = spawn_mock_mcp(Arc::clone(&state)).await;
+    let cfg = test_mcp_cfg("probe_http", url, &["docs.search"], &["docs.search"]);
+    let provider = McpHttpProvider::connect(
+        &cfg,
+        SsrfSafeHttpClient::new().with_allow_loopback_for_test(),
+        Some(&secret_store),
+    )
+    .await
+    .expect("connect probe mcp");
+    provider.probe_health().await.expect("healthy ping");
+    state
+        .fail_ping
+        .store(true, std::sync::atomic::Ordering::Release);
+    let err = provider
+        .probe_health()
+        .await
+        .expect_err("unreachable HTTP MCP must fail probe");
+    assert_eq!(err.kind(), ErrorKind::Transient);
+    assert_eq!(
+        state.last_session.lock().expect("lock").as_deref(),
+        Some("sess-10001")
+    );
+    task.abort();
 }
 
 async fn spawn_keepalive_sse_mcp_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

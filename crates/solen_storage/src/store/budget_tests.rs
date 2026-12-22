@@ -15,6 +15,33 @@ use tempfile::TempDir;
 use super::SolenStorage;
 use crate::{MasterKeySource, StorageOpenOptions};
 
+#[test]
+fn snapshot_saturates_totals_without_losing_individual_buckets() {
+    for (settled, reserved, unresolved) in
+        [(0, 0, 0), (100, 0, 0), (100, u64::MAX, 1), (u64::MAX, 1, 0)]
+    {
+        let aggregate = super::WindowAggregate {
+            settled_tokens: settled,
+            reserved_tokens: reserved,
+            unresolved_tokens: unresolved,
+            ..Default::default()
+        };
+        let snapshot = super::build_snapshot(DAY, 500, &aggregate);
+        assert_eq!(
+            snapshot.outstanding_tokens,
+            reserved.saturating_add(unresolved)
+        );
+        assert_eq!(
+            snapshot.used_tokens,
+            settled.saturating_add(snapshot.outstanding_tokens)
+        );
+        assert_eq!(
+            snapshot.remaining_tokens,
+            500_u64.saturating_sub(snapshot.used_tokens)
+        );
+    }
+}
+
 const DAY: &str = "2026-12-21";
 
 fn test_master_key() -> MasterKey {
@@ -874,5 +901,44 @@ async fn invalid_inputs_fail_closed() {
         scalar_i64(&storage, "SELECT COUNT(*) FROM token_budget_attempts").await,
         0
     );
+    storage.checkpoint_and_close().await.expect("close");
+}
+
+#[tokio::test]
+async fn mixed_reserved_and_unresolved_buckets_sum_exact_tokens_per_status() {
+    let root = TempDir::new().expect("tempdir");
+    let storage = open_storage(&root).await;
+
+    for (attempt_id, tokens, now_unix) in [
+        ("attempt-reserved", 1_000_u64, 1_000_i64),
+        ("attempt-unresolved", 100, 1_001),
+    ] {
+        let reserved = storage
+            .reserve_attempt(&reserve_request(attempt_id, DAY, tokens, 5_000, now_unix))
+            .await
+            .expect("reserve");
+        assert!(matches!(reserved, BudgetReserveOutcome::Reserved { .. }));
+    }
+    assert!(matches!(
+        storage
+            .settle_attempt(&settle_request("attempt-unresolved", None, 1_002))
+            .await
+            .expect("settle without usage"),
+        BudgetSettleOutcome::Unsettled { .. }
+    ));
+
+    let mixed = snapshot(&storage, DAY, 5_000).await;
+    assert_eq!(mixed.reserved_tokens, 1_000);
+    assert_eq!(mixed.unresolved_tokens, 100);
+    assert_eq!(
+        mixed.outstanding_tokens,
+        mixed
+            .reserved_tokens
+            .saturating_add(mixed.unresolved_tokens)
+    );
+    assert_eq!(mixed.outstanding_tokens, 1_100);
+    assert_eq!(mixed.used_tokens, 1_100);
+    assert_eq!(mixed.reserved_attempts, 1);
+    assert_eq!(mixed.unsettled_attempts, 1);
     storage.checkpoint_and_close().await.expect("close");
 }

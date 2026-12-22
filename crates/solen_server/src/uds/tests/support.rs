@@ -67,6 +67,13 @@ pub(crate) enum MockMode {
         /// Gate released by the test to unblock all handlers.
         release: Arc<Notify>,
     },
+    /// Blocks only requests whose user text starts with `block_prefix` until `release`.
+    BlockMatching {
+        /// User text prefix routed to the blocked branch.
+        block_prefix: String,
+        /// Gate released by the test to unblock matching handlers.
+        release: Arc<Notify>,
+    },
     /// Never replies within the test window, used for timeout and cancellation probes.
     Slow,
 }
@@ -171,6 +178,15 @@ async fn handle_chat(State(state): State<Arc<MockState>>, Json(body): Json<Value
         }
         MockMode::Block { release } => {
             release.notified().await;
+            format!("echo:{text}")
+        }
+        MockMode::BlockMatching {
+            block_prefix,
+            release,
+        } => {
+            if text.starts_with(block_prefix.as_str()) {
+                release.notified().await;
+            }
             format!("echo:{text}")
         }
         MockMode::Slow => {

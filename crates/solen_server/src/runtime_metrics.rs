@@ -45,46 +45,18 @@ pub(crate) const fn current_rss_kib() -> Option<u64> {
     None
 }
 
-/// Splits the snapshot's aggregate outstanding tokens into reserved and unresolved buckets.
-///
-/// `BudgetWindowSnapshot` freezes one outstanding total plus per-status attempt counts, so pure
-/// states are exact and mixed states are attributed by attempt share while keeping
-/// `reserved_tokens + unresolved_tokens == outstanding_tokens` and `used_tokens` consistent.
-fn split_outstanding_tokens(snapshot: &BudgetWindowSnapshot) -> (u64, u64) {
-    let reserved_attempts = snapshot.reserved_attempts;
-    let unresolved_attempts = snapshot.unsettled_attempts;
-    match (reserved_attempts, unresolved_attempts) {
-        (0, _) => (0, snapshot.outstanding_tokens),
-        (_, 0) => (snapshot.outstanding_tokens, 0),
-        (reserved, unresolved) => {
-            let total = reserved.saturating_add(unresolved);
-            let weighted = u128::from(snapshot.outstanding_tokens)
-                .checked_mul(u128::from(reserved))
-                .and_then(|product| product.checked_div(u128::from(total)));
-            let reserved_tokens = weighted
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(snapshot.outstanding_tokens);
-            (
-                reserved_tokens,
-                snapshot.outstanding_tokens.saturating_sub(reserved_tokens),
-            )
-        }
-    }
-}
-
 /// Projects one frozen budget snapshot into the control-plane [`ControlTokenBudget`] DTO.
 pub(crate) fn token_budget_from_snapshot(
     config: &BudgetConfig,
     snapshot: &BudgetWindowSnapshot,
 ) -> ControlTokenBudget {
-    let (reserved_tokens, unresolved_tokens) = split_outstanding_tokens(snapshot);
     ControlTokenBudget {
         window_utc_day: snapshot.window_utc_day.clone(),
         daily_limit: snapshot.daily_limit_tokens,
         used_tokens: snapshot.used_tokens,
-        reserved_tokens,
+        reserved_tokens: snapshot.reserved_tokens,
         settled_tokens: snapshot.settled_tokens,
-        unresolved_tokens,
+        unresolved_tokens: snapshot.unresolved_tokens,
         remaining_tokens: snapshot.remaining_tokens,
         active_reserved_attempts: snapshot.reserved_attempts,
         unresolved_attempts: snapshot.unsettled_attempts,
@@ -211,6 +183,8 @@ mod tests {
                 daily_limit_tokens: 1_000,
                 settled_tokens: 150,
                 outstanding_tokens: 150,
+                reserved_tokens: 100,
+                unresolved_tokens: 50,
                 used_tokens: 300,
                 remaining_tokens: 700,
                 reserved_attempts: 1,
@@ -243,8 +217,8 @@ mod tests {
         assert_eq!(projected.daily_limit, 1_000);
         assert_eq!(projected.used_tokens, 300);
         assert_eq!(projected.settled_tokens, 150);
-        assert_eq!(projected.reserved_tokens, 75);
-        assert_eq!(projected.unresolved_tokens, 75);
+        assert_eq!(projected.reserved_tokens, 100);
+        assert_eq!(projected.unresolved_tokens, 50);
         assert_eq!(projected.remaining_tokens, 700);
         assert_eq!(projected.active_reserved_attempts, 1);
         assert_eq!(projected.unresolved_attempts, 1);
@@ -264,6 +238,8 @@ mod tests {
             daily_limit_tokens: 500,
             settled_tokens: 0,
             outstanding_tokens: 120,
+            reserved_tokens: 120,
+            unresolved_tokens: 0,
             used_tokens: 120,
             remaining_tokens: 380,
             reserved_attempts: 2,
@@ -278,6 +254,8 @@ mod tests {
 
         let unresolved_only = BudgetWindowSnapshot {
             outstanding_tokens: 90,
+            reserved_tokens: 0,
+            unresolved_tokens: 90,
             used_tokens: 90,
             remaining_tokens: 410,
             reserved_attempts: 0,
@@ -288,5 +266,47 @@ mod tests {
         assert_eq!(projected.reserved_tokens, 0);
         assert_eq!(projected.unresolved_tokens, 90);
         assert_eq!(projected.unresolved_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn mixed_unequal_reserved_and_unresolved_map_exactly() {
+        let port = FixedBudgetPort {
+            snapshot: BudgetWindowSnapshot {
+                window_utc_day: "2026-12-21".to_owned(),
+                daily_limit_tokens: 5_000,
+                settled_tokens: 0,
+                outstanding_tokens: 1_100,
+                reserved_tokens: 1_000,
+                unresolved_tokens: 100,
+                used_tokens: 1_100,
+                remaining_tokens: 3_900,
+                reserved_attempts: 1,
+                settled_attempts: 0,
+                released_attempts: 0,
+                unsettled_attempts: 1,
+            },
+            calls: AtomicUsize::new(0),
+        };
+        let config = BudgetConfig {
+            daily_token_budget: Some(5_000),
+            ..BudgetConfig::default()
+        };
+        let projected = project_token_budget(&config, &SystemClock, &port)
+            .await
+            .expect("projection")
+            .expect("budget present");
+        assert_eq!(
+            projected
+                .reserved_tokens
+                .saturating_add(projected.unresolved_tokens),
+            port.snapshot.outstanding_tokens
+        );
+        assert_eq!(projected.reserved_tokens, 1_000);
+        assert_eq!(projected.unresolved_tokens, 100);
+        assert_eq!(projected.active_reserved_attempts, 1);
+        assert_eq!(projected.unresolved_attempts, 1);
+        assert_eq!(projected.used_tokens, 1_100);
+        let direct = token_budget_from_snapshot(&config, &port.snapshot);
+        assert_eq!(direct, projected);
     }
 }

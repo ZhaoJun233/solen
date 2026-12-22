@@ -1,7 +1,8 @@
 //! Read-only online doctor probe over the running daemon's live handles (RFC 0004 §2.2.7).
 //!
-//! Probes never issue billed upstream LLM generation: model checks inspect configured routes and
-//! circuit-breaker state only, and MCP checks inspect the already-connected registry.
+//! Probes never issue billed upstream LLM generation: model checks inspect configured routes,
+//! credentials, and circuit-breaker state only; MCP checks run a bounded read-only liveness probe
+//! through the already-connected plugin registry.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use solen_core::config::SolenConfig;
 use solen_core::error::SolenError;
 use solen_core::ports::{
     BoxFuture, OnlineDoctorCheck, OnlineDoctorProbePort, OnlineDoctorProbeRequest,
-    OnlineDoctorReport, OnlineDoctorStatus, ReadinessProbe,
+    OnlineDoctorReport, OnlineDoctorStatus, ReadinessProbe, SecretStore,
 };
 use solen_plugins::ToolRegistry;
 use solen_providers::{CircuitState, ProviderRouter};
@@ -67,7 +68,7 @@ impl ServerDoctorProbe {
         }
     }
 
-    fn mcp_check(&self, request: OnlineDoctorProbeRequest) -> OnlineDoctorCheck {
+    async fn mcp_check(&self, request: OnlineDoctorProbeRequest) -> OnlineDoctorCheck {
         if !request.probe_mcp {
             return OnlineDoctorCheck::new(
                 "mcp",
@@ -87,12 +88,47 @@ impl ServerDoctorProbe {
         let configured = self.mcp_configured_enabled.load(AtomicOrdering::Acquire);
         let active = self.tools.mcp_provider_count();
         match active.cmp(&configured) {
-            Ordering::Equal => OnlineDoctorCheck::new(
+            Ordering::Equal if active == 0 => OnlineDoctorCheck::new(
                 "mcp",
                 OnlineDoctorStatus::Pass,
                 "mcp_ok",
-                format!("{active} MCP server(s) active"),
+                "0 MCP server(s) active",
             ),
+            Ordering::Equal => {
+                let report = self.tools.probe_mcp_health().await;
+                let probe_count = report.probes.len();
+                if probe_count != active {
+                    OnlineDoctorCheck::new(
+                        "mcp",
+                        OnlineDoctorStatus::Fail,
+                        "mcp_state_mismatch",
+                        "active MCP set changed during probe",
+                    )
+                    .with_latency_ms(report.total_latency_ms)
+                } else if let Some(first_unhealthy) = report.probes.iter().find(|p| !p.healthy) {
+                    let unhealthy = report.probes.iter().filter(|p| !p.healthy).count();
+                    OnlineDoctorCheck::new(
+                        "mcp",
+                        OnlineDoctorStatus::Fail,
+                        "mcp_probe_failed",
+                        format!(
+                            "{unhealthy} of {probe_count} active MCP server(s) failed read-only liveness probe ({})",
+                            first_unhealthy.code
+                        ),
+                    )
+                    .with_latency_ms(report.total_latency_ms)
+                } else {
+                    OnlineDoctorCheck::new(
+                        "mcp",
+                        OnlineDoctorStatus::Pass,
+                        "mcp_ok",
+                        format!(
+                            "{probe_count} MCP server(s) active; read-only liveness probe healthy"
+                        ),
+                    )
+                    .with_latency_ms(report.total_latency_ms)
+                }
+            }
             Ordering::Less => OnlineDoctorCheck::new(
                 "mcp",
                 OnlineDoctorStatus::Fail,
@@ -110,7 +146,21 @@ impl ServerDoctorProbe {
         }
     }
 
-    fn model_probe_check(&self, request: OnlineDoctorProbeRequest) -> OnlineDoctorCheck {
+    async fn credential_ready(&self, api_key_ref: Option<&str>) -> bool {
+        let Some(raw_ref) = api_key_ref else {
+            // No api_key_ref configured: existing semantics allow keyless local providers.
+            return true;
+        };
+        if raw_ref.trim().is_empty() {
+            return false;
+        }
+        match <SolenStorage as SecretStore>::resolve(self.storage.as_ref(), raw_ref).await {
+            Ok(Some(secret)) => !secret.expose().trim().is_empty(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    async fn model_probe_check(&self, request: OnlineDoctorProbeRequest) -> OnlineDoctorCheck {
         if !request.probe_models {
             return OnlineDoctorCheck::new(
                 "model_probe",
@@ -125,12 +175,17 @@ impl ServerDoctorProbe {
                 "model_probe",
                 OnlineDoctorStatus::Warn,
                 "model_probe_unconfigured",
-                "no LLM providers configured; non-billing probe skipped",
+                "no LLM providers configured; local readiness check only, no network probe",
             );
         }
         let mut available = 0_usize;
         let mut open = 0_usize;
+        let mut invalid_credentials = 0_usize;
         for provider in configured {
+            if !self.credential_ready(provider.api_key_ref.as_deref()).await {
+                invalid_credentials = invalid_credentials.saturating_add(1);
+                continue;
+            }
             match self.providers.circuit_state(&provider.id) {
                 Some(CircuitState::Closed | CircuitState::HalfOpen) => {
                     available = available.saturating_add(1);
@@ -140,12 +195,34 @@ impl ServerDoctorProbe {
             }
         }
         let total = configured.len();
+        if available == 0 && invalid_credentials > 0 {
+            return OnlineDoctorCheck::new(
+                "model_probe",
+                OnlineDoctorStatus::Fail,
+                "model_probe_credential_unavailable",
+                format!(
+                    "{invalid_credentials} of {total} provider(s) have missing or unresolvable credentials; local readiness check only (no network probe, zero billed generation)"
+                ),
+            );
+        }
         if available == 0 {
             return OnlineDoctorCheck::new(
                 "model_probe",
                 OnlineDoctorStatus::Fail,
                 "model_probe_unreachable",
-                format!("all {total} configured provider(s) are blocked or unknown"),
+                format!(
+                    "all {total} configured provider(s) are blocked or unknown; local readiness check only (zero billed generation)"
+                ),
+            );
+        }
+        if invalid_credentials > 0 {
+            return OnlineDoctorCheck::new(
+                "model_probe",
+                OnlineDoctorStatus::Warn,
+                "model_probe_credential_unavailable",
+                format!(
+                    "{available} of {total} provider(s) locally ready (routes/credentials/circuit breakers); {invalid_credentials} credential(s) unresolved; no network probe performed (zero billed generation)"
+                ),
             );
         }
         if open > 0 {
@@ -154,7 +231,7 @@ impl ServerDoctorProbe {
                 OnlineDoctorStatus::Warn,
                 "model_probe_circuit_open",
                 format!(
-                    "{available} of {total} provider(s) available; {open} circuit breaker open"
+                    "{available} of {total} provider(s) locally ready (routes/credentials/circuit breakers); {open} circuit breaker open; no network probe performed (zero billed generation)"
                 ),
             );
         }
@@ -164,7 +241,9 @@ impl ServerDoctorProbe {
                 "model_probe",
                 OnlineDoctorStatus::Warn,
                 "model_probe_no_aliases",
-                format!("{total} provider(s) available; no model aliases configured"),
+                format!(
+                    "{available} of {total} provider(s) locally ready (routes/credentials/circuit breakers); no model aliases configured; no network probe performed (zero billed generation)"
+                ),
             );
         }
         OnlineDoctorCheck::new(
@@ -172,7 +251,7 @@ impl ServerDoctorProbe {
             OnlineDoctorStatus::Pass,
             "model_probe_ok",
             format!(
-                "{total} provider(s) available and {aliases} model alias(es) configured; non-billing probe only"
+                "{available} of {total} provider(s) locally ready (routes/credentials/circuit breakers) and {aliases} model alias(es) configured; no network probe performed (zero billed generation)"
             ),
         )
     }
@@ -184,11 +263,20 @@ impl OnlineDoctorProbePort for ServerDoctorProbe {
         request: &'a OnlineDoctorProbeRequest,
     ) -> BoxFuture<'a, Result<OnlineDoctorReport, SolenError>> {
         Box::pin(async move {
-            let checks = vec![
-                self.storage_check(),
-                self.mcp_check(*request),
-                self.model_probe_check(*request),
-            ];
+            let storage_check = self.storage_check();
+            let started = std::time::Instant::now();
+            let mut mcp_check = self.mcp_check(*request).await;
+            if request.probe_mcp && mcp_check.latency_ms.is_none() {
+                mcp_check.latency_ms =
+                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            let started = std::time::Instant::now();
+            let mut model_probe_check = self.model_probe_check(*request).await;
+            if request.probe_models {
+                model_probe_check.latency_ms =
+                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            let checks = vec![storage_check, mcp_check, model_probe_check];
             let generated_unix = current_unix(self.time_source.as_ref());
             Ok(OnlineDoctorReport::new(
                 env!("CARGO_PKG_VERSION"),
@@ -220,12 +308,75 @@ mod tests {
         McpServerConfig, McpTransportConfig, ModelRouteCandidate, ProviderEndpointConfig,
         ProviderProtocol, SolenConfig,
     };
-    use solen_core::ports::{OnlineDoctorProbePort, OnlineDoctorProbeRequest, OnlineDoctorStatus};
+    use solen_core::error::SolenError;
+    use solen_core::ports::{
+        BoxFuture, OnlineDoctorProbePort, OnlineDoctorProbeRequest, OnlineDoctorStatus,
+        SecretStore, SecretValue, ToolCallContext, ToolOutput, ToolProvider, ToolSpec,
+    };
     use solen_plugins::ToolRegistry;
     use solen_providers::ProviderRouter;
     use solen_storage::{MasterKeySource, SolenStorage, StorageOpenOptions};
 
     use super::ServerDoctorProbe;
+
+    struct ProbeStub {
+        id: &'static str,
+        healthy: bool,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    impl ToolProvider for ProbeStub {
+        fn provider_id(&self) -> &str {
+            self.id
+        }
+        fn list_tools(&self) -> &[ToolSpec] {
+            &[]
+        }
+        fn call<'a>(
+            &'a self,
+            _ctx: &'a ToolCallContext,
+            _tool_name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
+            Box::pin(async {
+                Err(SolenError::Internal {
+                    component: "probe_stub",
+                    detail: "stub tools are not callable".to_owned(),
+                })
+            })
+        }
+        fn probe_health(&self) -> BoxFuture<'_, Result<(), SolenError>> {
+            let healthy = self.healthy;
+            Box::pin(async move {
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait().await;
+                }
+                if healthy {
+                    Ok(())
+                } else {
+                    Err(SolenError::Transient {
+                        component: "probe_stub",
+                        detail: "synthetic liveness probe failure".to_owned(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn synthetic_provider(api_key_ref: Option<&str>) -> ProviderEndpointConfig {
+        ProviderEndpointConfig {
+            id: "synthetic-provider".to_owned(),
+            kind: ProviderProtocol::OpenAiCompatible,
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            default_model: "synthetic-model".to_owned(),
+            api_key_ref: api_key_ref.map(str::to_owned),
+            priority: 10,
+            supports_vision: false,
+            breaker_failure_threshold: 3,
+            breaker_cooldown_secs: 30,
+            timeout_ms: 1_000,
+        }
+    }
 
     fn options() -> StorageOpenOptions {
         StorageOpenOptions {
@@ -412,6 +563,185 @@ mod tests {
             Some(("mcp_ok", OnlineDoctorStatus::Pass))
         );
         drop(probe);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), storage.checkpoint_and_close())
+                .await
+                .expect("close timeout"),
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_share_one_deadline_and_preserve_registration_order() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let providers = ["mcp.alpha", "mcp.beta"].map(|id| {
+            Arc::new(ProbeStub {
+                id,
+                healthy: true,
+                barrier: Some(Arc::clone(&barrier)),
+            }) as Arc<dyn ToolProvider>
+        });
+        let registry = ToolRegistry::with_providers(
+            &SolenConfig::default().tools,
+            Vec::new(),
+            Vec::from(providers),
+        )
+        .expect("registry");
+        let report = tokio::time::timeout(Duration::from_secs(2), registry.probe_mcp_health())
+            .await
+            .expect("both probes must reach barrier concurrently");
+        assert_eq!(
+            report
+                .probes
+                .iter()
+                .map(|probe| probe.provider_id.as_str())
+                .collect::<Vec<_>>(),
+            ["mcp.alpha", "mcp.beta"]
+        );
+        assert!(report.probes.iter().all(|probe| probe.healthy));
+    }
+
+    #[tokio::test]
+    async fn mcp_check_reports_live_probe_failure_and_latency() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = SolenConfig::default();
+        config.storage.data_dir = tmp.path().join("data");
+        let storage = open_storage(&config).await;
+        for (healthy, expected_status, expected_code) in [
+            (true, OnlineDoctorStatus::Pass, "mcp_ok"),
+            (false, OnlineDoctorStatus::Fail, "mcp_probe_failed"),
+        ] {
+            let provider: Arc<dyn ToolProvider> = Arc::new(ProbeStub {
+                id: "mcp.synthetic",
+                healthy,
+                barrier: None,
+            });
+            let registry = ToolRegistry::with_providers(&config.tools, Vec::new(), vec![provider])
+                .expect("registry");
+            let probe = ServerDoctorProbe::new(
+                Arc::new(storage.clone()),
+                Arc::new(registry),
+                Arc::new(ProviderRouter::new()),
+                Arc::new(config.clone()),
+                Arc::new(SystemClock),
+                Arc::new(AtomicUsize::new(1)),
+            );
+            let report = probe
+                .probe(&OnlineDoctorProbeRequest::all())
+                .await
+                .expect("probe");
+            let check = report.checks.get(1).expect("mcp check");
+            assert_eq!(
+                (check.status, check.code.as_str()),
+                (expected_status, expected_code)
+            );
+            assert!(
+                check.latency_ms.is_some(),
+                "live MCP liveness probe must record latency_ms"
+            );
+        }
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), storage.checkpoint_and_close())
+                .await
+                .expect("close timeout"),
+        );
+    }
+
+    #[tokio::test]
+    async fn model_probe_check_validates_api_key_refs_without_generation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = SolenConfig::default();
+        config.storage.data_dir = tmp.path().join("data");
+        config.models = BTreeMap::from([(
+            "default".to_owned(),
+            vec![ModelRouteCandidate {
+                provider_id: "synthetic-provider".to_owned(),
+                model: None,
+            }],
+        )]);
+        config.providers = vec![synthetic_provider(Some("missing-synthetic-key-10001"))];
+        let storage = open_storage(&config).await;
+
+        let run_probe = |storage: &SolenStorage, providers: &[ProviderEndpointConfig]| {
+            let config = SolenConfig {
+                providers: providers.to_vec(),
+                ..config.clone()
+            };
+            let router = ProviderRouter::from_config(
+                &config.providers,
+                &config.models,
+                None,
+                Arc::new(SystemClock),
+            )
+            .expect("router");
+            let probe = ServerDoctorProbe::new(
+                Arc::new(storage.clone()),
+                Arc::new(ToolRegistry::empty()),
+                Arc::new(router),
+                Arc::new(config),
+                Arc::new(SystemClock),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            async move {
+                let report = probe
+                    .probe(&OnlineDoctorProbeRequest::all())
+                    .await
+                    .expect("probe");
+                let check = report.checks.get(2).cloned();
+                drop(probe);
+                check.expect("model check")
+            }
+        };
+
+        let missing = run_probe(&storage, &config.providers).await;
+        assert_eq!(
+            (missing.code.as_str(), missing.status),
+            (
+                "model_probe_credential_unavailable",
+                OnlineDoctorStatus::Fail
+            )
+        );
+        let env_ref = run_probe(
+            &storage,
+            &[synthetic_provider(Some("${SOLEN_DOCTOR_UNSET_KEY_10001}"))],
+        )
+        .await;
+        assert_eq!(
+            (env_ref.code.as_str(), env_ref.status),
+            (
+                "model_probe_credential_unavailable",
+                OnlineDoctorStatus::Fail
+            )
+        );
+
+        <SolenStorage as SecretStore>::put(
+            &storage,
+            "synthetic_provider_key",
+            &SecretValue::new("sk-synthetic-10001"),
+            0,
+        )
+        .await
+        .expect("store secret");
+        for invalid in ["", "  ", " synthetic_provider_key "] {
+            let failed = run_probe(&storage, &[synthetic_provider(Some(invalid))]).await;
+            assert_eq!(failed.status, OnlineDoctorStatus::Fail);
+            assert!(failed.latency_ms.is_some());
+        }
+        let ready = run_probe(
+            &storage,
+            &[synthetic_provider(Some("synthetic_provider_key"))],
+        )
+        .await;
+        assert_eq!(
+            (ready.code.as_str(), ready.status),
+            ("model_probe_ok", OnlineDoctorStatus::Pass)
+        );
+        assert!(
+            ready.detail.contains("no network probe performed"),
+            "detail must distinguish local readiness from network probe: {}",
+            ready.detail
+        );
+        assert!(!ready.detail.contains("sk-synthetic-10001"));
+
         drop(
             tokio::time::timeout(Duration::from_secs(5), storage.checkpoint_and_close())
                 .await
