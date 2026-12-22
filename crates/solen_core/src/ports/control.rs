@@ -223,7 +223,7 @@ pub struct ProviderStatus {
     pub priority: u16,
     /// Image support.
     pub supports_vision: bool,
-    /// Live circuit breaker state.
+    /// Live circuit breaker state (`"closed"`, `"open"`, `"half_open"`, or `"unknown"` when absent).
     pub circuit_state: String,
 }
 /// Actor mailbox pressure counters.
@@ -233,6 +233,35 @@ pub struct BackpressureStatus {
     pub dropped_turns: u64,
     /// Saturation events, including evictions.
     pub mailbox_full: u64,
+}
+/// Runtime projection of the active UTC daily token budget window (RFC 0004 §3).
+///
+/// Present only when `daily_token_budget` is configured; disabled budgeting is reported as
+/// JSON `null` at the containing field and never synthesized as zeros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTokenBudget {
+    /// UTC calendar day (`YYYY-MM-DD`) described by this snapshot.
+    pub window_utc_day: String,
+    /// Configured daily hard limit in tokens.
+    pub daily_limit: u64,
+    /// Tokens counted against the limit (`settled_tokens + reserved_tokens + unresolved_tokens`).
+    pub used_tokens: u64,
+    /// Tokens reserved by in-flight `reserved` attempts.
+    pub reserved_tokens: u64,
+    /// Actual tokens consumed by `settled` attempts.
+    pub settled_tokens: u64,
+    /// Reserved tokens still held by `unresolved` attempts whose outcome is unknown.
+    pub unresolved_tokens: u64,
+    /// Remaining allowance (`daily_limit.saturating_sub(used_tokens)`).
+    pub remaining_tokens: u64,
+    /// Number of in-flight `reserved` attempts.
+    pub active_reserved_attempts: u64,
+    /// Number of `unresolved` attempts.
+    pub unresolved_attempts: u64,
+    /// Configured per-turn token ceiling, or `None` when unset.
+    pub per_turn_max_tokens: Option<u64>,
+    /// Configured per-call output token ceiling, or `None` when unset.
+    pub max_output_tokens_per_call: Option<u32>,
 }
 /// Runtime capabilities and counters.
 #[derive(Serialize, Deserialize)]
@@ -246,6 +275,10 @@ pub struct ControlRuntime {
     pub reminders_enabled: bool,
     /// Actor saturation.
     pub backpressure: BackpressureStatus,
+    /// Resident set size in KiB (`Linux` `/proc/self/status` `VmRSS`); `None` when unavailable.
+    pub rss_kib: Option<u64>,
+    /// Active UTC daily token budget window; `None` when budgeting is disabled.
+    pub token_budget: Option<ControlTokenBudget>,
 }
 /// Safe administrative status projection.
 #[derive(Serialize, Deserialize)]
@@ -361,9 +394,88 @@ pub trait ControlAdminPort: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConversationPatch, FieldPatch, ReminderMetadata};
+    use super::{
+        BackpressureStatus, ControlRuntime, ControlTokenBudget, ConversationPatch, FieldPatch,
+        ReminderMetadata,
+    };
     use crate::channel::ConversationKey;
-    use crate::ports::{ScheduleKind, ScheduledJob};
+    use crate::ports::{RuntimeStatusSnapshot, ScheduleKind, ScheduledJob};
+    #[test]
+    fn control_runtime_serializes_absent_telemetry_as_null() {
+        let runtime = ControlRuntime {
+            counts: RuntimeStatusSnapshot {
+                active_actors: 1,
+                channel_count: 1,
+                provider_count: 1,
+                tool_count: 0,
+            },
+            reminders_compiled: false,
+            reminders_enabled: false,
+            backpressure: BackpressureStatus {
+                dropped_turns: 0,
+                mailbox_full: 0,
+            },
+            rss_kib: None,
+            token_budget: None,
+        };
+        let value = serde_json::to_value(&runtime).expect("runtime json");
+        assert_eq!(value.get("rss_kib"), Some(&serde_json::Value::Null));
+        assert_eq!(value.get("token_budget"), Some(&serde_json::Value::Null));
+        assert_eq!(value.get("active_actors"), Some(&serde_json::json!(1)));
+
+        let budget = ControlTokenBudget {
+            window_utc_day: "2026-12-21".into(),
+            daily_limit: 1_000,
+            used_tokens: 300,
+            reserved_tokens: 100,
+            settled_tokens: 150,
+            unresolved_tokens: 50,
+            remaining_tokens: 700,
+            active_reserved_attempts: 1,
+            unresolved_attempts: 1,
+            per_turn_max_tokens: Some(500),
+            max_output_tokens_per_call: Some(256),
+        };
+        let value = serde_json::to_value(&budget).expect("budget json");
+        for key in [
+            "window_utc_day",
+            "daily_limit",
+            "used_tokens",
+            "reserved_tokens",
+            "settled_tokens",
+            "unresolved_tokens",
+            "remaining_tokens",
+            "active_reserved_attempts",
+            "unresolved_attempts",
+            "per_turn_max_tokens",
+            "max_output_tokens_per_call",
+        ] {
+            assert!(value.get(key).is_some(), "missing budget field {key}");
+        }
+        assert_eq!(
+            value.get("per_turn_max_tokens"),
+            Some(&serde_json::json!(500))
+        );
+        assert_eq!(
+            value.get("max_output_tokens_per_call"),
+            Some(&serde_json::json!(256))
+        );
+
+        let optional_unset = ControlTokenBudget {
+            per_turn_max_tokens: None,
+            max_output_tokens_per_call: None,
+            ..budget
+        };
+        let value = serde_json::to_value(&optional_unset).expect("budget json");
+        assert_eq!(
+            value.get("per_turn_max_tokens"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            value.get("max_output_tokens_per_call"),
+            Some(&serde_json::Value::Null)
+        );
+    }
     #[test]
     fn reminder_metadata_projection_strips_payload_and_creator() {
         let job = ScheduledJob {

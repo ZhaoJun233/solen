@@ -112,6 +112,8 @@ impl ControlAdminPort for ControlFacade {
                         dropped_turns,
                         mailbox_full: dropped_turns.saturating_add(metrics.evicted_low_priority),
                     },
+                    rss_kib: None,
+                    token_budget: None,
                 },
                 channels: self
                     .channels
