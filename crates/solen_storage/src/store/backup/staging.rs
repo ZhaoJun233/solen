@@ -197,7 +197,7 @@ pub(super) fn publish_verified_backup(
     }
 }
 
-fn cancelled_error() -> StorageError {
+pub(super) fn cancelled_error() -> StorageError {
     StorageError::Io(io::Error::new(
         io::ErrorKind::Interrupted,
         "backup cancelled before publication",
@@ -398,6 +398,7 @@ impl Drop for StagingGuard {
     }
 }
 
+#[cfg(not(unix))]
 fn staged_file_matches(path: &Path, expected: &StagedIdentity) -> bool {
     open_and_fingerprint(path).is_ok_and(|(_held, actual)| actual == *expected)
 }
