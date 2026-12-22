@@ -435,6 +435,247 @@ async fn inspect_readonly_rejects_current_frame_reappearing_after_stale_tail() {
     connection.close().await.expect("close raw sqlite");
 }
 
+async fn assert_double_salt_cases_rejected(
+    root: &Path,
+    frame_size: usize,
+    name: &str,
+    db_bytes: &[u8],
+    wal_bytes: &[u8],
+    last_index: usize,
+) {
+    let label = format!("{name} last current frame {last_index}");
+    // (a) Flip one bit in both salts of the last current-generation commit frame.
+    let mut double_flipped = wal_bytes.to_vec();
+    flip_wal_byte(
+        &mut double_flipped,
+        frame_field_offset(frame_size, last_index, 8),
+        "salt-1",
+    );
+    flip_wal_byte(
+        &mut double_flipped,
+        frame_field_offset(frame_size, last_index, 12),
+        "salt-2",
+    );
+    let dir = write_wal_case(
+        root,
+        &format!("{name}-double-flip"),
+        db_bytes,
+        &double_flipped,
+    );
+    assert_inspect_unchanged(
+        &dir,
+        StorageInspectionStatus::Corrupted,
+        None,
+        &format!("{label} both salts flipped"),
+    )
+    .await;
+
+    // (b) Copy the next stale frame's real old salt pair over both salts.
+    let next_index = last_index.checked_add(1).expect("next frame index fits");
+    let next_start = frame_field_offset(frame_size, next_index, 8);
+    let next_end = next_start.checked_add(8).expect("salt range fits");
+    let stale_salt = wal_bytes
+        .get(next_start..next_end)
+        .expect("next frame salt pair")
+        .to_vec();
+    let target_start = frame_field_offset(frame_size, last_index, 8);
+    let target_end = target_start.checked_add(8).expect("salt range fits");
+    let mut stale_pair = wal_bytes.to_vec();
+    stale_pair
+        .get_mut(target_start..target_end)
+        .expect("target frame salt range")
+        .copy_from_slice(&stale_salt);
+    let dir = write_wal_case(
+        root,
+        &format!("{name}-stale-salt-pair"),
+        db_bytes,
+        &stale_pair,
+    );
+    assert_inspect_unchanged(
+        &dir,
+        StorageInspectionStatus::Corrupted,
+        None,
+        &format!("{label} next frame stale salt pair"),
+    )
+    .await;
+
+    // The unmodified no-shm snapshot still reports the newer schema version.
+    let clean_dir = write_wal_case(root, &format!("{name}-clean"), db_bytes, wal_bytes);
+    assert_inspect_unchanged(
+        &clean_dir,
+        StorageInspectionStatus::SchemaVersionTooNew,
+        Some(5),
+        &format!("{label} clean"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn inspect_readonly_rejects_double_salt_corruption_of_last_committed_frame() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("double-salt-data");
+    {
+        let storage = SolenStorage::open_with_options(
+            &StorageConfig {
+                data_dir: data_dir.clone(),
+            },
+            Arc::new(SystemClock),
+            StorageOpenOptions {
+                master_key: MasterKeySource::Explicit(test_master_key()),
+                ..StorageOpenOptions::default()
+            },
+        )
+        .await
+        .expect("open storage");
+        storage.checkpoint_and_close().await.expect("close storage");
+    }
+    let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+    let wal_path = sidecar_path(&database_path, "-wal");
+    let mut connection = open_live_wal_connection(&database_path).await;
+    for version in ["5", "4", "3", "4", "3", "4"] {
+        commit_schema_version(&mut connection, version).await;
+    }
+    let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
+    assert_eq!(checkpointed, (0, 6, 6));
+
+    commit_schema_version(&mut connection, "5").await;
+    let wal_after_one = std::fs::read(&wal_path).expect("read WAL after first commit");
+    let db_after_one = std::fs::read(&database_path).expect("read db after first commit");
+    for version in ["4", "5"] {
+        commit_schema_version(&mut connection, version).await;
+    }
+    let wal_after_three = std::fs::read(&wal_path).expect("read WAL after third commit");
+    let db_after_three = std::fs::read(&database_path).expect("read db after third commit");
+    let frame_size = assert_reused_wal_layout(&wal_after_three);
+    assert_eq!(
+        wal_frame_size(&wal_after_one),
+        frame_size,
+        "both snapshots use the same WAL frame size"
+    );
+    let six_frame_len = TEST_WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(6).expect("six frames fit usize"))
+        .expect("six-frame WAL length fits");
+    assert_eq!(
+        wal_after_one.len(),
+        six_frame_len,
+        "one-commit snapshot keeps six physical frames"
+    );
+    assert_eq!(
+        matching_salt_frame_count(&wal_after_one, frame_size),
+        1,
+        "one current-generation frame after the first commit"
+    );
+    assert_eq!(
+        matching_salt_frame_count(&wal_after_three, frame_size),
+        3,
+        "three current-generation frames after the third commit"
+    );
+
+    let cases = [
+        ("one-commit", &db_after_one, &wal_after_one, 0_usize),
+        ("three-commit", &db_after_three, &wal_after_three, 2_usize),
+    ];
+    for (name, db_bytes, wal_bytes, last_index) in cases {
+        assert_double_salt_cases_rejected(
+            root.path(),
+            frame_size,
+            name,
+            db_bytes,
+            wal_bytes,
+            last_index,
+        )
+        .await;
+    }
+
+    let two_frame_len = TEST_WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(2).expect("two frames fit"))
+        .expect("two-frame WAL length fits");
+    let two_frame_wal = wal_after_three
+        .get(..two_frame_len)
+        .expect("two-frame prefix");
+    let dir = write_wal_case(
+        root.path(),
+        "two-frame-v4-clean",
+        &db_after_three,
+        two_frame_wal,
+    );
+    assert_inspect_unchanged(
+        &dir,
+        StorageInspectionStatus::Healthy,
+        Some(4),
+        "complete two-frame v4 without shm",
+    )
+    .await;
+    connection.close().await.expect("close raw sqlite");
+}
+
+#[tokio::test]
+async fn inspect_readonly_rejects_truncated_empty_wal_with_live_index() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("empty-wal-index-data");
+    let mut connection = prepare_three_frame_generation(&data_dir).await;
+    let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
+    let wal_path = sidecar_path(&database_path, "-wal");
+    let shm_path = sidecar_path(&database_path, "-shm");
+    let summary = read_wal_index_summary(&shm_path).expect("live WAL-index header must validate");
+    assert_eq!(summary.max_frame, 3, "live index points at three frames");
+    let db_bytes = std::fs::read(&database_path).expect("read checkpointed database");
+
+    let empty_dir = write_wal_case(root.path(), "empty-wal-with-index", &db_bytes, &[]);
+    std::fs::copy(
+        &shm_path,
+        sidecar_path(&empty_dir.join(solen_core::DATABASE_FILENAME), "-shm"),
+    )
+    .expect("copy live WAL-index into empty WAL case");
+    assert_inspect_unchanged(
+        &empty_dir,
+        StorageInspectionStatus::Corrupted,
+        None,
+        "0-byte WAL with valid index reporting mxFrame=3",
+    )
+    .await;
+
+    let missing_dir = root.path().join("missing-wal-with-index");
+    std::fs::create_dir_all(&missing_dir).expect("create missing WAL case dir");
+    std::fs::write(missing_dir.join(solen_core::DATABASE_FILENAME), &db_bytes)
+        .expect("write missing WAL case database");
+    std::fs::copy(
+        &shm_path,
+        sidecar_path(&missing_dir.join(solen_core::DATABASE_FILENAME), "-shm"),
+    )
+    .expect("copy live WAL-index into missing WAL case");
+    assert_inspect_unchanged(
+        &missing_dir,
+        StorageInspectionStatus::Corrupted,
+        None,
+        "missing WAL with valid index reporting mxFrame=3",
+    )
+    .await;
+
+    let (busy, _, _) =
+        run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(TRUNCATE);").await;
+    assert_eq!(busy, 0, "TRUNCATE checkpoint must not be busy");
+    let truncated_summary =
+        read_wal_index_summary(&shm_path).expect("truncated WAL-index header must validate");
+    assert_eq!(
+        truncated_summary.max_frame, 0,
+        "clean TRUNCATE resets index mxFrame to zero"
+    );
+    assert_eq!(
+        std::fs::metadata(&wal_path).expect("WAL metadata").len(),
+        0,
+        "clean TRUNCATE leaves an empty WAL file"
+    );
+    assert_inspect_unchanged(
+        &data_dir,
+        StorageInspectionStatus::SchemaVersionTooNew,
+        Some(5),
+        "clean TRUNCATE empty WAL with mxFrame=0",
+    )
+    .await;
+    connection.close().await.expect("close raw sqlite");
+}
+
 #[tokio::test]
 async fn inspect_readonly_cross_checks_wal_index_header_against_scanned_prefix() {
     let root = TempDir::new().expect("tempdir");

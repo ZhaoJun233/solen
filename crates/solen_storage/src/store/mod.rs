@@ -207,6 +207,8 @@ pub struct SolenStorage {
     credential_revisions: Arc<Mutex<CredentialRevisionState>>,
     // Irreversible shutdown gate: once set, every operation on any clone fails closed.
     closed: Arc<AtomicBool>,
+    // Serializes hot backup workers so concurrent calls cannot interleave VACUUM/publication.
+    backup_gate: Arc<tokio::sync::Mutex<()>>,
     access_revision_state: Arc<Mutex<PolicyRevisionState>>,
     conversation_revisions: Arc<Mutex<BTreeMap<String, PolicyRevisionState>>>,
     #[cfg(test)]
@@ -353,6 +355,7 @@ impl SolenStorage {
                 initial_secret_revision,
             ))),
             closed: Arc::new(AtomicBool::new(false)),
+            backup_gate: Arc::new(tokio::sync::Mutex::new(())),
             access_revision_state: Arc::new(Mutex::new(PolicyRevisionState::default())),
             conversation_revisions: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]

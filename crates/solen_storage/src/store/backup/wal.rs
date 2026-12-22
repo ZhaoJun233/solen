@@ -148,7 +148,17 @@ fn normalize_copied_wal(
     let wal_path = sidecar_path(copied_db, "-wal");
     let wal_bytes = match std::fs::read(&wal_path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(summary) = index_summary
+                && summary.max_frame > 0
+            {
+                return Err(
+                    "corrupted WAL sidecar: WAL file is missing but the WAL index header reports committed frames"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
         Err(err) => return Err(format!("failed to read WAL snapshot sidecar: {err}")),
     };
     let valid_len = validate_wal_bytes(&wal_bytes, index_summary)
@@ -249,19 +259,27 @@ fn parse_wal_header(wal: &[u8]) -> Result<Option<WalHeader>, &'static str> {
 
 /// Strict WAL structural validation returning the committed current-generation prefix length.
 ///
-/// Returns `Ok(None)` for an empty WAL. After `PRAGMA wal_checkpoint(RESTART)` reuses the WAL
-/// file, both salts of the first frame that differ from the header mark the logical end of the
-/// current generation, and later bytes are stale tail frames from the previous generation. A frame
-/// that matches only one header salt, a current-generation frame that reappears after that boundary,
-/// or a validated `-shm` WAL-index header whose `aSalt` matches and whose `mxFrame` exceeds the
-/// contiguous current-generation prefix is reported as corrupt instead of silently trimming the view
-/// back to the last checkpoint. Every current-generation frame must carry a nonzero page number
-/// and a valid running checksum.
+/// Returns `Ok(None)` for an empty WAL (rejecting a valid WAL-index header that still reports
+/// committed frames, which indicates a truncated snapshot). After `PRAGMA wal_checkpoint(RESTART)`
+/// reuses the WAL file, both salts of the first frame that differ from the header mark the logical
+/// end of the current generation, and later bytes are stale tail frames from the previous
+/// generation. Because frame checksums exclude the salts, a double-salt mismatch frame that still
+/// continues the current running checksum chain is a current-generation frame with corrupted salts
+/// and is reported as corrupt instead of silently trimming the view. A frame that matches only one
+/// header salt, a current-generation frame that reappears after that boundary, or a validated
+/// `-shm` WAL-index header whose `aSalt` matches and whose `mxFrame` exceeds the contiguous
+/// current-generation prefix is also corrupt. Every current-generation frame must carry a nonzero
+/// page number and a valid running checksum.
 fn validate_wal_bytes(
     wal: &[u8],
     index_summary: Option<&WalIndexSummary>,
 ) -> Result<Option<usize>, &'static str> {
     let Some(header) = parse_wal_header(wal)? else {
+        if let Some(summary) = index_summary
+            && summary.max_frame > 0
+        {
+            return Err("WAL is empty but the WAL index header reports committed frames");
+        }
         return Ok(None);
     };
     let Some(frame_body) = wal.get(WAL_HEADER_BYTES..) else {
@@ -293,6 +311,17 @@ fn validate_wal_bytes(
             return Err("WAL frame has a contradictory current-generation salt");
         }
         if !matches_salt1 {
+            if !in_stale_tail {
+                let page_number =
+                    read_be_u32(frame_header, 0).ok_or("WAL frame page number is unreadable")?;
+                let checksums =
+                    compute_wal_frame_checksums(frame, frame_header, &header, previous)?;
+                if page_number != 0 && checksums.computed == checksums.stored {
+                    return Err(
+                        "WAL frame with mismatched salts continues the current checksum chain",
+                    );
+                }
+            }
             in_stale_tail = true;
             continue;
         }
@@ -348,12 +377,17 @@ fn check_wal_index_summary(
     Ok(())
 }
 
-fn validate_wal_frame_checksum(
+struct WalFrameChecksums {
+    computed: (u32, u32),
+    stored: (u32, u32),
+}
+
+fn compute_wal_frame_checksums(
     frame: &[u8],
     frame_header: &[u8],
     header: &WalHeader,
     previous: (u32, u32),
-) -> Result<(u32, u32), &'static str> {
+) -> Result<WalFrameChecksums, &'static str> {
     let prefix = frame_header
         .get(..8)
         .ok_or("WAL frame header is truncated")?;
@@ -364,10 +398,27 @@ fn validate_wal_frame_checksum(
         .ok_or("WAL frame checksum input is invalid")?;
     let (ck0, ck1) = wal_checksum(page_data, header.order, mid0, mid1)
         .ok_or("WAL frame checksum input is invalid")?;
-    if read_be_u32(frame_header, 16) != Some(ck0) || read_be_u32(frame_header, 20) != Some(ck1) {
+    let stored = (
+        read_be_u32(frame_header, 16).ok_or("WAL frame checksum is unreadable")?,
+        read_be_u32(frame_header, 20).ok_or("WAL frame checksum is unreadable")?,
+    );
+    Ok(WalFrameChecksums {
+        computed: (ck0, ck1),
+        stored,
+    })
+}
+
+fn validate_wal_frame_checksum(
+    frame: &[u8],
+    frame_header: &[u8],
+    header: &WalHeader,
+    previous: (u32, u32),
+) -> Result<(u32, u32), &'static str> {
+    let checksums = compute_wal_frame_checksums(frame, frame_header, header, previous)?;
+    if checksums.computed != checksums.stored {
         return Err("WAL frame checksum mismatch");
     }
-    Ok((ck0, ck1))
+    Ok(checksums.computed)
 }
 
 fn wal_checksum(

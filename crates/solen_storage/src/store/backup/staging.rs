@@ -28,8 +28,8 @@ pub(super) struct StagedIdentity {
 enum ObjectIdentity {
     #[cfg(unix)]
     Unix { dev: u64, ino: u64 },
-    // Windows file identity APIs are still unstable in std; length + SHA-256 plus the pinned
-    // read-only handle (denying rename/delete sharing) bind the artifact instead.
+    // Windows file identity APIs are still unstable in std; the pinned handle (denying
+    // rename/delete sharing) plus length + SHA-256 bind the artifact instead.
     #[cfg(not(unix))]
     Portable,
 }
@@ -69,6 +69,29 @@ pub(super) fn create_private_staging_dir(parent: &Path) -> io::Result<PathBuf> {
     }
     let directory = builder.tempdir_in(parent)?;
     Ok(directory.keep())
+}
+
+/// Exclusively creates the empty staging file before `SQLite` starts writing into it.
+///
+/// `create_new(true)` refuses to touch a pre-existing placeholder or foreign hard link. On Windows
+/// the returned read/write handle denies rename/delete sharing for the whole staging lifecycle, so
+/// no external process can unlink or swap the staging path while this handle is open.
+fn create_exclusive_stage_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE only: `SQLite`, read-only verification, and
+        // `hard_link` all work with read/write sharing, while rename/delete are rejected.
+        options.share_mode(0x0000_0001 | 0x0000_0002);
+    }
+    options.open(path)
 }
 
 /// Opens `path` read-only and computes its full identity fingerprint.
@@ -188,15 +211,23 @@ fn identity_error(target: &Path, detail: impl Into<String>) -> StorageError {
     }
 }
 
+/// The staging file this call exclusively created, together with the handle pinning it.
+struct CreatedStage {
+    handle: File,
+    object: ObjectIdentity,
+}
+
 /// Ownership guard for one call's private staging directory.
 ///
-/// Cleanup only unlinks the staging file while its current identity still matches what this call
-/// wrote, and only removes the staging directory when it is empty and still the directory created
-/// for this call. Foreign files, symlinks, and pre-existing targets are never deleted recursively.
+/// Cleanup only unlinks the staging file after this call exclusively created it (`create_new`)
+/// and its current on-disk identity still proves ownership. Unbound pre-existing files are never
+/// deleted, and the staging directory is only removed when it is empty and still the directory
+/// created for this call.
 pub(super) struct StagingGuard {
     stage_dir: PathBuf,
     stage_file: PathBuf,
     dir_identity: Option<ObjectIdentity>,
+    created: Option<CreatedStage>,
     file_identity: Option<StagedIdentity>,
     cleaned: bool,
 }
@@ -211,13 +242,58 @@ impl StagingGuard {
             stage_dir: stage_dir.to_path_buf(),
             stage_file: stage_file.to_path_buf(),
             dir_identity,
+            created: None,
             file_identity: None,
             cleaned: false,
         }
     }
 
-    pub(super) fn bind_identity(&mut self, identity: StagedIdentity) {
-        self.file_identity = Some(identity);
+    /// Exclusively creates the empty staging file and freezes its object identity.
+    ///
+    /// Fails closed with `AlreadyExists` when a foreign file or hard link already occupies the
+    /// staging path; in that case the foreign object is left untouched and never marked owned.
+    pub(super) fn create_stage_file(&mut self) -> io::Result<()> {
+        if self.created.is_some() {
+            return Err(io::Error::other(
+                "backup staging file was already created for this guard",
+            ));
+        }
+        let handle = create_exclusive_stage_file(&self.stage_file)?;
+        let object = ObjectIdentity::from_metadata(&handle.metadata()?);
+        self.created = Some(CreatedStage { handle, object });
+        Ok(())
+    }
+
+    /// Fingerprints the created file through the held handle and binds the expected identity.
+    ///
+    /// On Unix the staging path must still resolve to the created `(dev, ino)`; on Windows the
+    /// no-delete-share handle held here makes rename/replacement fail inside the kernel.
+    pub(super) fn fingerprint_created(&mut self) -> io::Result<StagedIdentity> {
+        let (identity, created_object) = {
+            let created = self.created.as_mut().ok_or_else(|| {
+                io::Error::other("backup staging file was not exclusively created")
+            })?;
+            let identity = fingerprint_open_file(&mut created.handle)?;
+            (identity, created.object)
+        };
+        if identity.object != created_object {
+            return Err(io::Error::other(
+                "backup staging file object changed while fingerprinting",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let path_matches = std::fs::symlink_metadata(&self.stage_file).is_ok_and(|meta| {
+                meta.is_file() && ObjectIdentity::from_metadata(&meta) == created_object
+            });
+            if !path_matches {
+                return Err(io::Error::other(
+                    "backup staging path no longer refers to the exclusively created file",
+                ));
+            }
+        }
+        self.file_identity = Some(identity.clone());
+        Ok(identity)
     }
 
     pub(super) fn fail(&mut self, failure: &mut StorageError) {
@@ -234,10 +310,7 @@ impl StagingGuard {
         }
         self.cleaned = true;
         let mut fully_cleaned = true;
-        let owned_file = match &self.file_identity {
-            Some(identity) => staged_file_matches(&self.stage_file, identity),
-            None => self.owns_unbound_regular_file(),
-        };
+        let owned_file = self.confirm_cleanup_ownership();
         if owned_file && let Err(err) = remove_file_if_exists(&self.stage_file) {
             fully_cleaned = false;
             aster_forge_logging::warn!(
@@ -265,17 +338,57 @@ impl StagingGuard {
         fully_cleaned
     }
 
+    /// Proves the staging path still belongs to the object this call exclusively created, then
+    /// releases the pinning handle so the unlink can proceed.
+    fn confirm_cleanup_ownership(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(created_object) = self.created.as_ref().map(|created| created.object) else {
+                return false;
+            };
+            let path_matches = std::fs::symlink_metadata(&self.stage_file).is_ok_and(|meta| {
+                meta.is_file() && ObjectIdentity::from_metadata(&meta) == created_object
+            });
+            self.created = None;
+            path_matches
+        }
+        #[cfg(not(unix))]
+        {
+            if self.created.is_none() {
+                return false;
+            }
+            // Bind the content fingerprint from the still-pinned handle before releasing it, then
+            // re-open the path and require length + SHA-256 to match before unlinking.
+            if self.file_identity.is_none() {
+                let Some(created) = self.created.as_mut() else {
+                    return false;
+                };
+                match fingerprint_open_file(&mut created.handle) {
+                    Ok(identity) => self.file_identity = Some(identity),
+                    Err(err) => {
+                        aster_forge_logging::warn!(
+                            backup_path = %self.stage_file.display(),
+                            error = %err,
+                            "failed to fingerprint backup staging file before cleanup"
+                        );
+                        return false;
+                    }
+                }
+            }
+            self.created = None;
+            let Some(expected) = self.file_identity.as_ref() else {
+                return false;
+            };
+            staged_file_matches(&self.stage_file, expected)
+        }
+    }
+
     fn directory_is_owned(&self) -> bool {
         let Some(expected) = self.dir_identity else {
             return false;
         };
         std::fs::symlink_metadata(&self.stage_dir)
             .is_ok_and(|meta| meta.is_dir() && ObjectIdentity::from_metadata(&meta) == expected)
-    }
-
-    fn owns_unbound_regular_file(&self) -> bool {
-        self.directory_is_owned()
-            && std::fs::symlink_metadata(&self.stage_file).is_ok_and(|meta| meta.is_file())
     }
 }
 

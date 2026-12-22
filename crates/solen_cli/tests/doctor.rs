@@ -612,18 +612,16 @@ where
         .expect("commit schema_version");
 }
 
-#[tokio::test]
-async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_frame() {
-    use std::io::{Seek as _, Write as _};
-
+async fn open_wal_fixture_with_commits(
+    tmp: &tempfile::TempDir,
+    commits: &[&str],
+) -> (PathBuf, PathBuf, PathBuf, aster_forge_db::DbWriter) {
     use aster_forge_db::{DatabaseConfig, ExecuteSql};
     use aster_forge_utils::url::CredentialedUrl;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (cfg, data) = init_fixture(&tmp);
+    let (cfg, data) = init_fixture(tmp);
     remove_sidecars(&data);
     let database_path = data.join("solen.db");
-    let wal_path = data.join("solen.db-wal");
     let db_config = DatabaseConfig {
         url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
         pool_size: 1,
@@ -634,17 +632,30 @@ async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_fr
         .open()
         .await
         .expect("open raw sqlite writer");
-    let writer = db.writer();
     for pragma in [
         "PRAGMA journal_mode=WAL",
         "PRAGMA wal_autocheckpoint=0",
         "PRAGMA wal_checkpoint(TRUNCATE)",
     ] {
-        writer.execute_sql(pragma).await.expect("prepare WAL");
+        db.writer().execute_sql(pragma).await.expect("prepare WAL");
     }
-    for version in ["5", "4", "3", "4", "3", "4"] {
-        commit_meta_schema_version(writer, version).await;
+    for version in commits {
+        commit_meta_schema_version(db.writer(), version).await;
     }
+    (cfg, data, database_path, db)
+}
+
+#[tokio::test]
+async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_frame() {
+    use std::io::{Seek as _, Write as _};
+
+    use aster_forge_db::ExecuteSql;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data, _database_path, db) =
+        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
+    let wal_path = data.join("solen.db-wal");
+    let writer = db.writer();
     let initial_wal = std::fs::read(&wal_path).expect("read initial WAL");
     let frame_size = wal_page_size(&initial_wal)
         .checked_add(WAL_FRAME_HEADER_BYTES)
@@ -747,35 +758,13 @@ fn assert_no_shm_copy_rejects_wal_salt2(
 
 #[tokio::test]
 async fn doctor_offline_rejects_reused_wal_salt2_corruption_live_and_without_shm() {
-    use aster_forge_db::{DatabaseConfig, ExecuteSql};
-    use aster_forge_utils::url::CredentialedUrl;
+    use aster_forge_db::ExecuteSql;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (cfg, data) = init_fixture(&tmp);
-    remove_sidecars(&data);
-    let database_path = data.join("solen.db");
+    let (cfg, data, database_path, db) =
+        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
     let wal_path = data.join("solen.db-wal");
-    let db_config = DatabaseConfig {
-        url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
-        pool_size: 1,
-        retry_count: 1,
-    };
-    let db = db_config
-        .opener()
-        .open()
-        .await
-        .expect("open raw sqlite writer");
     let writer = db.writer();
-    for pragma in [
-        "PRAGMA journal_mode=WAL",
-        "PRAGMA wal_autocheckpoint=0",
-        "PRAGMA wal_checkpoint(TRUNCATE)",
-    ] {
-        writer.execute_sql(pragma).await.expect("prepare WAL");
-    }
-    for version in ["5", "4", "3", "4", "3", "4"] {
-        commit_meta_schema_version(writer, version).await;
-    }
     writer
         .execute_sql("PRAGMA wal_checkpoint(RESTART)")
         .await
@@ -803,13 +792,7 @@ async fn doctor_offline_rejects_reused_wal_salt2_corruption_live_and_without_shm
         "live connection must keep the -shm WAL-index"
     );
     let cfg_arg = cfg.display().to_string();
-    let salt2_offset = |index: usize| -> usize {
-        let frame_start = frame_size.checked_mul(index).expect("frame start fits");
-        WAL_HEADER_BYTES
-            .checked_add(frame_start)
-            .and_then(|offset| offset.checked_add(12))
-            .expect("salt-2 offset fits")
-    };
+    let salt2_offset = |index: usize| salt_offset(frame_size, index, 12);
 
     // Live connection retaining -shm: corrupt salt-2 on each current-generation frame.
     for index in 0..3 {
@@ -836,6 +819,149 @@ async fn doctor_offline_rejects_reused_wal_salt2_corruption_live_and_without_shm
 
     // Independent copy without -shm: the same salt-2 faults must fail closed.
     assert_no_shm_copy_rejects_wal_salt2(&database_path, &wal_bytes, &salt2_offset);
+    drop(db.close().await);
+}
+
+fn salt_offset(frame_size: usize, index: usize, field: usize) -> usize {
+    WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(index).expect("frame offset fits"))
+        .and_then(|offset| offset.checked_add(field))
+        .expect("salt offset fits")
+}
+
+fn assert_doctor_rejects_double_salt_corruption(
+    tmp: &Path,
+    cfg_arg: &str,
+    data: &Path,
+    clean_wal: &[u8],
+    frame_size: usize,
+    last_index: usize,
+) {
+    let wal_path = data.join("solen.db-wal");
+    let salt1 = salt_offset(frame_size, last_index, 8);
+    let salt2 = salt_offset(frame_size, last_index, 12);
+    let mut flipped = tampered_wal_bytes(clean_wal, salt1, "salt-1");
+    flipped = tampered_wal_bytes(&flipped, salt2, "salt-2");
+    let next_index = last_index.checked_add(1).expect("next frame index fits");
+    let next_start = salt_offset(frame_size, next_index, 8);
+    let next_end = next_start.checked_add(8).expect("next salt range fits");
+    let stale_salt = clean_wal
+        .get(next_start..next_end)
+        .expect("next frame stale salt")
+        .to_vec();
+    let target_end = salt1.checked_add(8).expect("target salt range fits");
+    let mut stale_pair = clean_wal.to_vec();
+    stale_pair
+        .get_mut(salt1..target_end)
+        .expect("target salt range")
+        .copy_from_slice(&stale_salt);
+    for (suffix, bytes) in [
+        ("both salts flipped", flipped),
+        ("next frame stale salt pair", stale_pair),
+    ] {
+        std::fs::write(&wal_path, &bytes).expect("write tampered WAL");
+        let label = format!("last current frame {last_index} {suffix}");
+        assert_doctor_storage_failure(tmp, cfg_arg, "storage_corrupted", &label);
+        std::fs::write(&wal_path, clean_wal).expect("restore clean WAL");
+        assert_doctor_storage_failure(
+            tmp,
+            cfg_arg,
+            "storage_schema_too_new",
+            &format!("{label} restored"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_offline_rejects_double_salt_corruption_of_last_committed_frame() {
+    use aster_forge_db::ExecuteSql;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_cfg, data, database_path, db) =
+        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
+    let wal_path = data.join("solen.db-wal");
+    let writer = db.writer();
+    writer
+        .execute_sql("PRAGMA wal_checkpoint(RESTART)")
+        .await
+        .expect("restart checkpoint");
+    commit_meta_schema_version(writer, "5").await;
+    let wal_after_one = std::fs::read(&wal_path).expect("read WAL after first commit");
+    let db_after_one = std::fs::read(&database_path).expect("read db after first commit");
+    let frame_size = wal_page_size(&wal_after_one)
+        .checked_add(WAL_FRAME_HEADER_BYTES)
+        .expect("frame size fits usize");
+    for version in ["4", "5"] {
+        commit_meta_schema_version(writer, version).await;
+    }
+    let wal_after_three = std::fs::read(&wal_path).expect("read WAL after third commit");
+    let db_after_three = std::fs::read(&database_path).expect("read db after third commit");
+
+    let copy_tmp = tempfile::tempdir().expect("copy tempdir");
+    let (copy_cfg, copy_data) = init_fixture(&copy_tmp);
+    remove_sidecars(&copy_data);
+    let copy_cfg_arg = copy_cfg.display().to_string();
+    let copy_wal_path = copy_data.join("solen.db-wal");
+    let cases = [
+        (
+            "one-commit",
+            db_after_one.as_slice(),
+            wal_after_one.as_slice(),
+            0_usize,
+            1_usize,
+        ),
+        (
+            "three-commit",
+            db_after_three.as_slice(),
+            wal_after_three.as_slice(),
+            2_usize,
+            3_usize,
+        ),
+    ];
+    for (name, db_bytes, wal_bytes, last_index, current_frames) in cases {
+        std::fs::write(copy_data.join("solen.db"), db_bytes).expect("write copy db");
+        std::fs::write(&copy_wal_path, wal_bytes).expect("write copy WAL");
+        assert!(!copy_data.join("solen.db-shm").exists());
+        assert_eq!(wal_frame_count(wal_bytes, frame_size), 6, "{name}");
+        assert_eq!(
+            wal_current_salt_frames(wal_bytes, frame_size),
+            current_frames,
+            "{name}"
+        );
+        assert_doctor_storage_failure(
+            copy_tmp.path(),
+            &copy_cfg_arg,
+            "storage_schema_too_new",
+            &format!("{name} clean no-shm"),
+        );
+        assert_doctor_rejects_double_salt_corruption(
+            copy_tmp.path(),
+            &copy_cfg_arg,
+            &copy_data,
+            wal_bytes,
+            frame_size,
+            last_index,
+        );
+        if name == "three-commit" {
+            let two_frame_len = WAL_HEADER_BYTES
+                .checked_add(frame_size.checked_mul(2).expect("two frames fit"))
+                .expect("two-frame WAL length fits");
+            let two_frame_wal = wal_bytes.get(..two_frame_len).expect("two-frame prefix");
+            std::fs::write(&copy_wal_path, two_frame_wal).expect("write two-frame WAL");
+            assert_doctor_storage_healthy(
+                copy_tmp.path(),
+                &copy_cfg_arg,
+                "complete two-frame v4 without shm",
+            );
+            std::fs::write(&copy_wal_path, wal_bytes).expect("restore full WAL");
+            assert_doctor_storage_failure(
+                copy_tmp.path(),
+                &copy_cfg_arg,
+                "storage_schema_too_new",
+                "restored full WAL",
+            );
+        }
+    }
     drop(db.close().await);
 }
 

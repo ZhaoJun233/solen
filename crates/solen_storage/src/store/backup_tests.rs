@@ -13,7 +13,9 @@ use solen_core::ports::{StorageInspectionStatus, StoragePort};
 use tempfile::TempDir;
 
 use super::staging::{STAGE_FILE_NAME, StagingGuard};
-use super::{verify_backup_artifact, verify_backup_integrity};
+use super::{
+    DatabaseSignature, read_source_signature, verify_backup_artifact, verify_backup_integrity,
+};
 use crate::{
     CURRENT_SCHEMA_VERSION, MasterKeySource, SolenStorage, StorageError, StorageOpenOptions,
 };
@@ -43,6 +45,12 @@ async fn open_storage(data_dir: &Path) -> SolenStorage {
     )
     .await
     .expect("open storage")
+}
+
+async fn source_signature(storage: &SolenStorage) -> DatabaseSignature {
+    read_source_signature(storage.writer())
+        .await
+        .expect("read source signature")
 }
 
 fn directory_entries(dir: &Path) -> Vec<String> {
@@ -104,6 +112,7 @@ async fn backup_to_writes_integrity_verified_artifact() {
 
     let backup_dir = TempDir::new().expect("backup dir");
     let target = backup_dir.path().join("verified.db");
+    let signature = source_signature(&storage).await;
     let produced = storage.backup_to(&target).await.expect("verified backup");
     assert_eq!(
         produced.file_name(),
@@ -112,7 +121,7 @@ async fn backup_to_writes_integrity_verified_artifact() {
     );
     assert!(produced.is_file());
     assert!(target.is_file());
-    verify_backup_integrity(&target)
+    verify_backup_integrity(&target, Some(&signature))
         .await
         .expect("fresh backup artifact must pass integrity_check(1)");
 
@@ -285,15 +294,22 @@ fn staging_guard_cleans_up_owned_artifacts_on_failure_and_drop() {
     let failed_dir = root.path().join("stage-failed");
     std::fs::create_dir(&failed_dir).expect("create failed staging dir");
     let failed = failed_dir.join(STAGE_FILE_NAME);
-    std::fs::write(&failed, b"partial-vacuum-or-verify-output").expect("write partial artifact");
-    let mut failure = StorageError::BackupIntegrity {
-        path: failed.clone(),
-        detail: "synthetic integrity failure".to_owned(),
-    };
-    StagingGuard::begin(&failed_dir, &failed).fail(&mut failure);
+    {
+        let mut guard = StagingGuard::begin(&failed_dir, &failed);
+        guard
+            .create_stage_file()
+            .expect("exclusive create failed staging file");
+        std::fs::write(&failed, b"partial-vacuum-or-verify-output")
+            .expect("write partial artifact");
+        let mut failure = StorageError::BackupIntegrity {
+            path: failed.clone(),
+            detail: "synthetic integrity failure".to_owned(),
+        };
+        guard.fail(&mut failure);
+    }
     assert!(
         !failed.exists(),
-        "explicit failure path must delete the unverified artifact"
+        "explicit failure path must delete the bound unverified artifact"
     );
     assert!(
         !failed_dir.exists(),
@@ -303,18 +319,90 @@ fn staging_guard_cleans_up_owned_artifacts_on_failure_and_drop() {
     let dropped_dir = root.path().join("stage-dropped");
     std::fs::create_dir(&dropped_dir).expect("create dropped staging dir");
     let dropped = dropped_dir.join(STAGE_FILE_NAME);
-    std::fs::write(&dropped, b"partial").expect("write aborted artifact");
     {
-        let _guard = StagingGuard::begin(&dropped_dir, &dropped);
+        let mut guard = StagingGuard::begin(&dropped_dir, &dropped);
+        guard
+            .create_stage_file()
+            .expect("exclusive create dropped staging file");
+        std::fs::write(&dropped, b"partial").expect("write aborted artifact");
     }
     assert!(
         !dropped.exists(),
-        "RAII drop path must delete the unverified artifact"
+        "RAII drop path must delete the bound unverified artifact"
     );
     assert!(
         !dropped_dir.exists(),
         "RAII drop path must remove the empty private staging dir"
     );
+
+    // Unbound pre-existing files are never owned and must survive failure cleanup and drop.
+    let foreign_dir = root.path().join("stage-foreign");
+    std::fs::create_dir(&foreign_dir).expect("create foreign staging dir");
+    let foreign = foreign_dir.join(STAGE_FILE_NAME);
+    std::fs::write(&foreign, b"foreign").expect("write foreign file");
+    let mut failure = StorageError::BackupIntegrity {
+        path: foreign.clone(),
+        detail: "synthetic integrity failure".to_owned(),
+    };
+    StagingGuard::begin(&foreign_dir, &foreign).fail(&mut failure);
+    assert_eq!(
+        std::fs::read(&foreign).expect("read foreign file"),
+        b"foreign",
+        "unbound foreign file must never be deleted"
+    );
+    assert!(foreign_dir.is_dir());
+}
+
+#[tokio::test]
+async fn verify_backup_integrity_rejects_mismatched_source_signature() {
+    let root = TempDir::new().expect("tempdir");
+    let data_dir = root.path().join("data");
+    let storage = open_storage(&data_dir).await;
+    let signature = source_signature(&storage).await;
+    let backup_dir = TempDir::new().expect("backup dir");
+    let target = backup_dir.path().join("signed.db");
+    storage.backup_to(&target).await.expect("backup");
+    verify_backup_integrity(&target, Some(&signature))
+        .await
+        .expect("matching source signature must verify");
+
+    let foreign_app = backup_dir.path().join("foreign-app-id.db");
+    std::fs::copy(&target, &foreign_app).expect("copy backup");
+    raw_sql(&foreign_app, "PRAGMA application_id = 4242;").await;
+    let error = verify_backup_integrity(&foreign_app, Some(&signature))
+        .await
+        .expect_err("foreign application_id must be rejected");
+    assert!(
+        matches!(error, StorageError::BackupIntegrity { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let foreign_meta = backup_dir.path().join("foreign-meta.db");
+    std::fs::copy(&target, &foreign_meta).expect("copy backup");
+    raw_sql(
+        &foreign_meta,
+        "INSERT INTO meta (key, value, updated_unix) VALUES ('foreign_probe', '1', 0);",
+    )
+    .await;
+    let error = verify_backup_integrity(&foreign_meta, Some(&signature))
+        .await
+        .expect_err("foreign meta digest must be rejected");
+    assert!(
+        matches!(error, StorageError::BackupIntegrity { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let foreign_user_version = backup_dir.path().join("foreign-user-version.db");
+    std::fs::copy(&target, &foreign_user_version).expect("copy backup");
+    raw_sql(&foreign_user_version, "PRAGMA user_version = 7;").await;
+    let error = verify_backup_integrity(&foreign_user_version, Some(&signature))
+        .await
+        .expect_err("foreign user_version must be rejected");
+    assert!(
+        matches!(error, StorageError::BackupIntegrity { .. }),
+        "unexpected error: {error:?}"
+    );
+    storage.checkpoint_and_close().await.expect("close");
 }
 
 #[cfg(unix)]
@@ -386,6 +474,7 @@ async fn backup_to_concurrent_poll_loser_preserves_winner_artifact() {
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let signature = source_signature(&storage).await;
     let backup_dir = TempDir::new().expect("backup dir");
     for round in 0..8 {
         let target = backup_dir.path().join(format!("shared-target-{round}.db"));
@@ -408,7 +497,7 @@ async fn backup_to_concurrent_poll_loser_preserves_winner_artifact() {
             target.is_file(),
             "round {round}: loser failure must not delete winner artifact"
         );
-        verify_backup_integrity(&target)
+        verify_backup_integrity(&target, Some(&signature))
             .await
             .expect("winner artifact must remain integrity-verified");
         assert_no_staging_leftovers(backup_dir.path());
@@ -421,6 +510,7 @@ async fn backup_to_failed_cleanup_preserves_externally_planted_target() {
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let signature = source_signature(&storage).await;
     let backup_dir = TempDir::new().expect("backup dir");
     let source = backup_dir.path().join("external-verified.db");
     storage
@@ -453,7 +543,7 @@ async fn backup_to_failed_cleanup_preserves_externally_planted_target() {
             source.is_file(),
             "round {round}: external hard-link source must remain"
         );
-        verify_backup_integrity(&target)
+        verify_backup_integrity(&target, Some(&signature))
             .await
             .expect("planted verified target must stay valid");
         assert_no_staging_leftovers(backup_dir.path());
@@ -467,6 +557,7 @@ async fn concurrent_join_backups_yield_exactly_one_winner_without_leftovers() {
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let signature = source_signature(&storage).await;
     let backup_dir = TempDir::new().expect("backup dir");
     for round in 0..12 {
         let target = backup_dir.path().join(format!("joined-target-{round}.db"));
@@ -489,7 +580,7 @@ async fn concurrent_join_backups_yield_exactly_one_winner_without_leftovers() {
             target.is_file(),
             "round {round}: winner artifact must exist"
         );
-        verify_backup_integrity(&target)
+        verify_backup_integrity(&target, Some(&signature))
             .await
             .expect("winner artifact must pass integrity_check(1)");
         assert_no_staging_leftovers(backup_dir.path());
@@ -582,12 +673,13 @@ async fn backup_to_cancelled_during_vacuum_cleans_staging_without_touching_targe
     assert_no_staging_leftovers(backup_dir.path());
 
     // The storage writer pool stays healthy for a subsequent full backup.
+    let signature = source_signature(&storage).await;
     let follow_target = backup_dir.path().join("after-cancel.db");
     storage
         .backup_to(&follow_target)
         .await
         .expect("backup after cancellations must succeed");
-    verify_backup_integrity(&follow_target)
+    verify_backup_integrity(&follow_target, Some(&signature))
         .await
         .expect("follow-up backup must pass integrity_check(1)");
     assert_no_staging_leftovers(backup_dir.path());

@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sea_orm::sqlx::{Connection as _, Row as _, SqliteConnection};
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sha2::{Digest as _, Sha256};
 use solen_core::ports::{StorageInspection, StorageInspectionStatus};
 
-use crate::lock::restrict_file_permissions_0600;
 use crate::migration::CURRENT_SCHEMA_VERSION;
 
 use super::{
@@ -24,12 +24,14 @@ impl SolenStorage {
     ///
     /// Refuses empty paths, existing files/directories, NUL bytes, or paths colliding with the
     /// active `solen.db` (or its `-wal` / `-shm` sidecar files). Each call reserves a private
-    /// staging directory beside `target`, writes `backup.sqlite` inside it, hardens and reopens it
-    /// read-only for `PRAGMA integrity_check(1)`, fingerprints the verified file, and publishes it
-    /// with a non-overwriting hard link from the detached worker task before notifying the caller.
-    /// Cancellation before publication is observed by the worker, which then removes only
-    /// identity-matching staging artifacts. No caller poll is needed between verification and
-    /// publication, so scheduling delays cannot swap the published file.
+    /// staging directory beside `target`, exclusively creates and pins `backup.sqlite` before
+    /// `VACUUM INTO` writes into it, fingerprints the created object, verifies read-only
+    /// `PRAGMA integrity_check(1)` plus source database identity, and publishes it with a
+    /// non-overwriting hard link from the detached worker task before notifying the caller.
+    /// Concurrent calls serialize on one worker gate. Cancellation before publication is observed
+    /// by the worker, which then removes only objects it exclusively created and still owns. No
+    /// caller poll is needed between verification and publication, so scheduling delays cannot
+    /// swap the published file.
     ///
     /// # Errors
     /// Returns [`StorageError`] on invalid destination path, `SQLite` backup failure, publish
@@ -65,12 +67,14 @@ impl SolenStorage {
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let handles = self.handles.clone();
+        let backup_gate = Arc::clone(&self.backup_gate);
         let worker_stage_dir = stage_dir.clone();
         let worker_stage_file = stage_file.clone();
         let worker_target = validated.clone();
         let worker_cancelled = Arc::clone(&cancelled);
         let (sender, receiver) = tokio::sync::oneshot::channel::<Result<PathBuf, StorageError>>();
         drop(tokio::spawn(async move {
+            let _backup_gate = backup_gate.lock().await;
             let mut guard = staging::StagingGuard::begin(&worker_stage_dir, &worker_stage_file);
             let outcome = run_backup_worker(
                 &handles,
@@ -205,6 +209,8 @@ async fn run_backup_worker(
     cancelled: &AtomicBool,
     guard: &mut staging::StagingGuard,
 ) -> Result<(), StorageError> {
+    // Exclusively create and pin the staging object before SQLite ever touches the path.
+    guard.create_stage_file()?;
     handles
         .writer()
         .execute_raw(Statement::from_sql_and_values(
@@ -214,14 +220,105 @@ async fn run_backup_worker(
         ))
         .await
         .map_err(driver_op_error)?;
-    restrict_file_permissions_0600(stage_file)?;
-    // Keep the verified object's handle open across integrity verification and publication.
-    let (held_file, identity) = staging::open_and_fingerprint(stage_file)?;
-    guard.bind_identity(identity.clone());
-    verify_backup_integrity(stage_file).await?;
+    let identity = guard.fingerprint_created()?;
+    let source_signature = read_source_signature(handles.writer()).await?;
+    verify_backup_integrity(stage_file, Some(&source_signature)).await?;
     staging::publish_verified_backup(stage_file, target, &identity, cancelled)?;
-    drop(held_file);
     Ok(())
+}
+
+/// Content-level identity of a Solen database, compared between source and backup artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DatabaseSignature {
+    application_id: i64,
+    user_version: i64,
+    meta_digest: [u8; 32],
+}
+
+async fn read_source_signature(
+    connection: &DatabaseConnection,
+) -> Result<DatabaseSignature, StorageError> {
+    let application_id = source_pragma_i64(connection, "PRAGMA application_id").await?;
+    let user_version = source_pragma_i64(connection, "PRAGMA user_version").await?;
+    let rows = connection
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT key, value FROM meta ORDER BY key",
+        ))
+        .await
+        .map_err(driver_op_error)?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key: String = row.try_get_by_index(0).map_err(driver_op_error)?;
+        let value: String = row.try_get_by_index(1).map_err(driver_op_error)?;
+        entries.push((key, value));
+    }
+    Ok(DatabaseSignature {
+        application_id,
+        user_version,
+        meta_digest: digest_meta_entries(&entries),
+    })
+}
+
+async fn source_pragma_i64(
+    connection: &DatabaseConnection,
+    pragma: &'static str,
+) -> Result<i64, StorageError> {
+    let row = connection
+        .query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, pragma))
+        .await
+        .map_err(driver_op_error)?
+        .ok_or_else(|| StorageError::Io(io::Error::other(format!("{pragma} returned no row"))))?;
+    row.try_get_by_index::<i64>(0).map_err(driver_op_error)
+}
+
+async fn read_backup_signature(
+    connection: &mut SqliteConnection,
+) -> Result<DatabaseSignature, String> {
+    let application_id = backup_pragma_i64(connection, "PRAGMA application_id;").await?;
+    let user_version = backup_pragma_i64(connection, "PRAGMA user_version;").await?;
+    let rows = sea_orm::sqlx::query("SELECT key, value FROM meta ORDER BY key")
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|err| format!("backup meta rows unreadable: {err}"))?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key: String = row
+            .try_get(0)
+            .map_err(|err| format!("backup meta key unreadable: {err}"))?;
+        let value: String = row
+            .try_get(1)
+            .map_err(|err| format!("backup meta value unreadable: {err}"))?;
+        entries.push((key, value));
+    }
+    Ok(DatabaseSignature {
+        application_id,
+        user_version,
+        meta_digest: digest_meta_entries(&entries),
+    })
+}
+
+async fn backup_pragma_i64(
+    connection: &mut SqliteConnection,
+    sql: &'static str,
+) -> Result<i64, String> {
+    let row = sea_orm::sqlx::query(sql)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|err| format!("backup pragma failed: {err}"))?;
+    row.try_get::<i64, _>(0)
+        .map_err(|err| format!("backup pragma result unreadable: {err}"))
+}
+
+fn digest_meta_entries(entries: &[(String, String)]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for (key, value) in entries {
+        hasher.update(key.len().to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update(value.len().to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    hasher.finalize().into()
 }
 
 pub(super) fn sidecar_path(database_path: &Path, suffix: &str) -> PathBuf {
@@ -344,7 +441,7 @@ async fn read_inspected_schema_version(
 
 #[cfg(test)]
 async fn verify_backup_artifact(path: &Path) -> Result<(), StorageError> {
-    match verify_backup_integrity(path).await {
+    match verify_backup_integrity(path, None).await {
         Ok(()) => Ok(()),
         Err(failure) => {
             if let Err(remove_err) = std::fs::remove_file(path)
@@ -361,7 +458,10 @@ async fn verify_backup_artifact(path: &Path) -> Result<(), StorageError> {
     }
 }
 
-async fn verify_backup_integrity(path: &Path) -> Result<(), StorageError> {
+async fn verify_backup_integrity(
+    path: &Path,
+    expected_source: Option<&DatabaseSignature>,
+) -> Result<(), StorageError> {
     let mut connection = match open_sqlite_immutable_connection(path).await {
         Ok(connection) => connection,
         Err(err) => {
@@ -372,15 +472,11 @@ async fn verify_backup_integrity(path: &Path) -> Result<(), StorageError> {
         }
     };
     let verdict = run_integrity_check(&mut connection).await;
-    if let Err(err) = connection.close().await {
-        aster_forge_logging::warn!(
-            backup_path = %path.display(),
-            error = %err,
-            "failed to close backup verification connection"
-        );
-    }
-    match verdict {
-        Ok(text) if text.eq_ignore_ascii_case("ok") => Ok(()),
+    let verification = match verdict {
+        Ok(text) if text.eq_ignore_ascii_case("ok") => match expected_source {
+            Some(expected) => verify_source_consistency(&mut connection, path, expected).await,
+            None => Ok(()),
+        },
         Ok(text) => Err(StorageError::BackupIntegrity {
             path: path.to_path_buf(),
             detail: format!("integrity check reported: {text}"),
@@ -389,7 +485,35 @@ async fn verify_backup_integrity(path: &Path) -> Result<(), StorageError> {
             path: path.to_path_buf(),
             detail,
         }),
+    };
+    if let Err(err) = connection.close().await {
+        aster_forge_logging::warn!(
+            backup_path = %path.display(),
+            error = %err,
+            "failed to close backup verification connection"
+        );
     }
+    verification
+}
+
+async fn verify_source_consistency(
+    connection: &mut SqliteConnection,
+    path: &Path,
+    expected: &DatabaseSignature,
+) -> Result<(), StorageError> {
+    let actual = read_backup_signature(connection).await.map_err(|detail| {
+        StorageError::BackupIntegrity {
+            path: path.to_path_buf(),
+            detail,
+        }
+    })?;
+    if actual != *expected {
+        return Err(StorageError::BackupIntegrity {
+            path: path.to_path_buf(),
+            detail: "backup database identity does not match the source database".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, StorageError> {
