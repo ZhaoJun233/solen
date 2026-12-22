@@ -119,6 +119,7 @@ struct UnclaimedReservation {
     now_unix: i64,
     reserved_tokens: u64,
     turn: Option<TurnBudgetState>,
+    runtime_handle: Option<tokio::runtime::Handle>,
     armed: bool,
 }
 
@@ -140,6 +141,7 @@ impl Drop for UnclaimedReservation {
             self.now_unix,
             self.turn.take(),
             self.reserved_tokens,
+            self.runtime_handle.as_ref(),
         );
     }
 }
@@ -152,6 +154,7 @@ struct ReservationReceipt {
     port: Arc<dyn TokenBudgetPort>,
     provider_id: String,
     now_unix: i64,
+    runtime_handle: Option<tokio::runtime::Handle>,
     result: Option<Result<BudgetReserveOutcome, SolenError>>,
 }
 
@@ -188,6 +191,7 @@ impl Drop for ReservationReceipt {
                 self.now_unix,
                 None,
                 0,
+                self.runtime_handle.as_ref(),
             );
         }
     }
@@ -208,6 +212,7 @@ async fn reserve_cancellation_safe(
             port: Arc::clone(&task_port),
             provider_id,
             now_unix,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
             result: Some(result),
         };
         if let Err(receipt) = sender.send(receipt) {
@@ -222,6 +227,14 @@ async fn reserve_cancellation_safe(
     receipt.claim()
 }
 
+fn resolve_runtime_handle(
+    saved: Option<&tokio::runtime::Handle>,
+) -> Option<tokio::runtime::Handle> {
+    saved
+        .cloned()
+        .or_else(|| tokio::runtime::Handle::try_current().ok())
+}
+
 fn spawn_release_reservation(
     port: Arc<dyn TokenBudgetPort>,
     attempt_id: BudgetAttemptId,
@@ -229,8 +242,9 @@ fn spawn_release_reservation(
     now_unix: i64,
     turn: Option<TurnBudgetState>,
     reserved_tokens: u64,
+    runtime_handle: Option<&tokio::runtime::Handle>,
 ) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    let Some(handle) = resolve_runtime_handle(runtime_handle) else {
         // Without a runtime the reservation stays counted, which is Fail-Closed.
         aster_forge_logging::error!(
             provider = %provider_id,
@@ -382,6 +396,7 @@ impl BudgetGuard {
                     now_unix,
                     reserved_tokens,
                     turn: Some(turn.clone()),
+                    runtime_handle: tokio::runtime::Handle::try_current().ok(),
                     armed: true,
                 };
                 Ok(BudgetAdmission {
@@ -502,6 +517,7 @@ pub(crate) struct PendingSettlement {
     time_source: Arc<dyn TimeSource>,
     turn: Option<TurnBudgetState>,
     reserved_tokens: u64,
+    runtime_handle: Option<tokio::runtime::Handle>,
     dispatched: bool,
     finished: bool,
 }
@@ -527,6 +543,7 @@ impl PendingSettlement {
             time_source,
             turn,
             reserved_tokens: admission.reserved_tokens(),
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
             dispatched: false,
             finished: false,
         }
@@ -573,7 +590,7 @@ impl Drop for PendingSettlement {
         if self.finished {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = resolve_runtime_handle(self.runtime_handle.as_ref()) else {
             // Without a runtime the reservation stays counted, which is Fail-Closed.
             return;
         };

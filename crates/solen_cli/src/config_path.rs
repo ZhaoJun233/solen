@@ -1,6 +1,8 @@
 //! Shared `--config` / `SOLEN_CONFIG` resolution and atomic `0600` file writing for the CLI.
 
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +19,8 @@ pub(crate) const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
 /// (`master.key`, `solen.db*`, `solen.lock`) directly or through relative/symlink/Windows aliases.
 ///
 /// # Errors
-/// Returns [`CliError::ConfigPathReserved`] on conflict or [`CliError::Io`] when path
+/// Returns [`CliError::ConfigPathReserved`] on conflict, [`CliError::ConfigPathAlias`] when a
+/// non-verbatim Windows config component ends with a dot or space, or [`CliError::Io`] when path
 /// normalization fails (for example an unreadable ancestor).
 pub(crate) fn ensure_config_path_not_reserved(
     config_path: &Path,
@@ -25,27 +28,114 @@ pub(crate) fn ensure_config_path_not_reserved(
 ) -> Result<(), CliError> {
     let config_abs = absolute_path(config_path)?;
     let data_abs = absolute_path(data_dir)?;
+    // Win32 strips trailing dots/spaces from non-verbatim components before the filesystem sees
+    // them, so normalize both sides before comparing reserved names.
+    let config_norm = normalize_windows_aliases(&config_abs);
+    let data_norm = normalize_windows_aliases(&data_abs);
     // Lexical pass first: catches missing paths and `<reserved file>/child` before touching the OS.
-    let config_lex = finalize_platform_path(&lexical_clean(&config_abs));
-    let data_lex = finalize_platform_path(&lexical_clean(&data_abs));
+    let config_lex = finalize_platform_path(&lexical_clean(&config_norm));
+    let data_lex = finalize_platform_path(&lexical_clean(&data_norm));
     if let Some(reserved) = storage_path_conflict(&config_lex, &data_lex) {
-        return Err(CliError::ConfigPathReserved {
-            config: config_path.to_path_buf(),
-            reserved,
-            data_dir: data_dir.to_path_buf(),
-        });
+        return Err(reserved_error(config_path, reserved, data_dir));
     }
     // Canonical pass: resolves symlinks, junctions, short names and case aliases on existing parts.
-    let config_canon = finalize_platform_path(&canonicalize_for_compare(&config_abs)?);
-    let data_canon = finalize_platform_path(&canonicalize_for_compare(&data_abs)?);
+    let config_canon = finalize_platform_path(&canonicalize_for_compare(&config_norm)?);
+    let data_canon = finalize_platform_path(&canonicalize_for_compare(&data_norm)?);
     if let Some(reserved) = storage_path_conflict(&config_canon, &data_canon) {
-        return Err(CliError::ConfigPathReserved {
+        return Err(reserved_error(config_path, reserved, data_dir));
+    }
+    if let Some(component) = ambiguous_windows_alias_component(&config_abs) {
+        return Err(CliError::ConfigPathAlias {
             config: config_path.to_path_buf(),
-            reserved,
-            data_dir: data_dir.to_path_buf(),
+            component,
         });
     }
     Ok(())
+}
+
+fn reserved_error(config_path: &Path, reserved: PathBuf, data_dir: &Path) -> CliError {
+    CliError::ConfigPathReserved {
+        config: config_path.to_path_buf(),
+        reserved,
+        data_dir: data_dir.to_path_buf(),
+    }
+}
+
+#[cfg(not(windows))]
+fn normalize_windows_aliases(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn normalize_windows_aliases(path: &Path) -> PathBuf {
+    if has_verbatim_prefix(path) {
+        return path.to_path_buf();
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                let trimmed = trim_windows_trailing_dot_space(name);
+                if trimmed.is_empty() {
+                    normalized.push(name);
+                } else {
+                    normalized.push(trimmed);
+                }
+            }
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir | Component::CurDir | Component::ParentDir => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    normalized
+}
+
+#[cfg(windows)]
+fn trim_windows_trailing_dot_space(name: &OsStr) -> OsString {
+    let Some(text) = name.to_str() else {
+        return name.to_os_string();
+    };
+    OsString::from(text.trim_end_matches(['.', ' ']))
+}
+
+#[cfg(windows)]
+fn has_verbatim_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Verbatim(_)
+                    | std::path::Prefix::VerbatimUNC(_, _)
+                    | std::path::Prefix::VerbatimDisk(_)
+                    | std::path::Prefix::DeviceNS(_)
+            )
+    )
+}
+
+#[cfg(not(windows))]
+fn ambiguous_windows_alias_component(_path: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn ambiguous_windows_alias_component(path: &Path) -> Option<String> {
+    if has_verbatim_prefix(path) {
+        return None;
+    }
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if text.trim_end_matches(['.', ' ']) != text {
+            return Some(text.to_owned());
+        }
+    }
+    None
 }
 
 fn absolute_path(path: &Path) -> io::Result<PathBuf> {

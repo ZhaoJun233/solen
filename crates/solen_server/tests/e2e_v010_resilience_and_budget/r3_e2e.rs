@@ -1,10 +1,10 @@
-//! Stage S2 R3 real-`SQLite` end-to-end regressions for R2-3, R2-4 and R2-6.
+//! Stage S2 R3/R4 real-`SQLite` end-to-end regressions for R2-3, R2-4, R2-6 and R3-3.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use aster_forge_utils::time::TimeSource;
@@ -13,12 +13,15 @@ use axum::routing::post;
 use solen_core::config::{BudgetConfig, ProviderEndpointConfig, ProviderProtocol};
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::ports::{
-    BUDGET_EXHAUSTED_CODE, BudgetWindowQuery, BudgetWindowSnapshot, LlmProviderPort, LlmRequest,
+    BUDGET_EXHAUSTED_CODE, BoxFuture, BudgetPruneRequest, BudgetReleaseOutcome,
+    BudgetReleaseRequest, BudgetReserveOutcome, BudgetReserveRequest, BudgetSettleOutcome,
+    BudgetSettleRequest, BudgetWindowQuery, BudgetWindowSnapshot, LlmProviderPort, LlmRequest,
     LlmResponse, LlmStreamEvent, LlmStreamSink, TokenBudgetPort, TurnBudgetTracker,
 };
 use solen_providers::ProviderRouter;
 use solen_storage::SolenStorage;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 use crate::support::{
     VirtualClock, budget_config, open_storage, route_of, spawn_router, sse_response, sse_usage,
@@ -399,6 +402,313 @@ async fn r2_4_unwrapped_sqlite_cancel_after_reserved_row_releases_all_rounds() {
     assert_eq!(tracker.spent_tokens(), 17);
 
     drop(router);
+    drop(server);
+    if let Ok(owned) = Arc::try_unwrap(storage) {
+        owned.checkpoint_and_close().await.expect("close storage");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R3-3 (R4): queued receipt dropped off-runtime releases via the saved handle
+// ---------------------------------------------------------------------------
+
+/// Pass-through port over real `SQLite` that parks a successful reservation until released.
+struct ParkAfterReservePort {
+    inner: Arc<SolenStorage>,
+    hold: AtomicBool,
+    parked: Notify,
+    release: Notify,
+}
+
+impl ParkAfterReservePort {
+    fn new(inner: Arc<SolenStorage>) -> Self {
+        Self {
+            inner,
+            hold: AtomicBool::new(false),
+            parked: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+
+    fn park(&self) {
+        self.hold.store(true, Ordering::Release);
+    }
+
+    fn unpark(&self) {
+        self.hold.store(false, Ordering::Release);
+    }
+}
+
+impl TokenBudgetPort for ParkAfterReservePort {
+    fn reserve_attempt<'a>(
+        &'a self,
+        request: &'a BudgetReserveRequest,
+    ) -> BoxFuture<'a, Result<BudgetReserveOutcome, SolenError>> {
+        Box::pin(async move {
+            let outcome = self.inner.reserve_attempt(request).await;
+            if self.hold.load(Ordering::Acquire)
+                && matches!(outcome, Ok(BudgetReserveOutcome::Reserved { .. }))
+            {
+                self.parked.notify_one();
+                self.release.notified().await;
+            }
+            outcome
+        })
+    }
+
+    fn settle_attempt<'a>(
+        &'a self,
+        request: &'a BudgetSettleRequest,
+    ) -> BoxFuture<'a, Result<BudgetSettleOutcome, SolenError>> {
+        self.inner.settle_attempt(request)
+    }
+
+    fn release_attempt<'a>(
+        &'a self,
+        request: &'a BudgetReleaseRequest,
+    ) -> BoxFuture<'a, Result<BudgetReleaseOutcome, SolenError>> {
+        self.inner.release_attempt(request)
+    }
+
+    fn window_snapshot<'a>(
+        &'a self,
+        query: &'a BudgetWindowQuery,
+    ) -> BoxFuture<'a, Result<BudgetWindowSnapshot, SolenError>> {
+        self.inner.window_snapshot(query)
+    }
+
+    fn prune_expired<'a>(
+        &'a self,
+        request: &'a BudgetPruneRequest,
+    ) -> BoxFuture<'a, Result<u64, SolenError>> {
+        self.inner.prune_expired(request)
+    }
+}
+
+struct WakeFlag {
+    woken: AtomicBool,
+    notify: Notify,
+}
+
+impl WakeFlag {
+    fn new() -> Self {
+        Self {
+            woken: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn is_woken(&self) -> bool {
+        self.woken.load(Ordering::Acquire)
+    }
+}
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+async fn wait_for_wake(flag: &WakeFlag, message: &'static str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !flag.is_woken() {
+            flag.notify.notified().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{message}"));
+}
+
+fn drop_future_on_plain_thread<F: Send>(future: F) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "plain OS thread must not carry a Tokio runtime context"
+                );
+                drop(future);
+            })
+            .join()
+            .expect("plain OS thread join");
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "round helper threads the path, router, request, sink, port, ledger, clock, tracker and counter"
+)]
+async fn cross_thread_cancel_round(
+    path: BudgetPath,
+    round: usize,
+    router: &ProviderRouter,
+    request: &LlmRequest,
+    sink: &EventSink,
+    port: &ParkAfterReservePort,
+    storage: &SolenStorage,
+    clock: &VirtualClock,
+    tracker: &TurnBudgetTracker,
+    calls: &AtomicUsize,
+) {
+    let label = path.label();
+    let round_u64 = u64::try_from(round).expect("round fits u64");
+    port.park();
+    let flag = Arc::new(WakeFlag::new());
+    let mut future = Box::pin(path.call(router, request, sink));
+    {
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            future.as_mut().poll(&mut cx).is_pending(),
+            "round {round} ({label}): outer future must wait for the reservation receipt"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(2), port.parked.notified())
+        .await
+        .unwrap_or_else(|_| panic!("round {round} ({label}): reserve_attempt never parked"));
+    let reserved = budget_snapshot(storage, clock, 300).await;
+    assert_eq!(reserved.reserved_attempts, 1, "round {round} ({label})");
+    assert_eq!(reserved.used_tokens, 300, "round {round} ({label})");
+    assert_eq!(tracker.spent_tokens(), 300, "round {round} ({label})");
+
+    port.unpark();
+    port.release.notify_one();
+    wait_for_wake(
+        &flag,
+        "outer future was not woken after the receipt was queued",
+    )
+    .await;
+    let queued = budget_snapshot(storage, clock, 300).await;
+    assert_eq!(
+        queued.released_attempts, round_u64,
+        "round {round} ({label}): queued receipt must not release before its future is dropped"
+    );
+    assert_eq!(queued.reserved_attempts, 1, "round {round} ({label})");
+
+    drop_future_on_plain_thread(future);
+    assert_eq!(
+        tracker.spent_tokens(),
+        0,
+        "round {round} ({label}): dropping the future on a plain thread must refund the turn charge"
+    );
+    let released = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = budget_snapshot(storage, clock, 300).await;
+            if snapshot.reserved_attempts == 0 && snapshot.released_attempts > round_u64 {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("round {round} ({label}): queued receipt was not released within 2s")
+    });
+    assert_eq!(released.reserved_attempts, 0, "round {round} ({label})");
+    assert!(
+        released.released_attempts >= 1,
+        "round {round} ({label}): expected at least one released attempt"
+    );
+    assert_eq!(
+        released.released_attempts,
+        round_u64.checked_add(1).expect("released count fits"),
+        "round {round} ({label})"
+    );
+    assert_eq!(released.used_tokens, 0, "round {round} ({label})");
+    assert_eq!(released.settled_attempts, 0, "round {round} ({label})");
+    assert_eq!(released.unsettled_attempts, 0, "round {round} ({label})");
+    assert_eq!(tracker.spent_tokens(), 0, "round {round} ({label})");
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        0,
+        "round {round} ({label}): cancelled request must never reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn r3_3_real_sqlite_queued_receipts_release_when_dropped_on_plain_threads() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::AcqRel);
+                sse_response(sse_usage(12, 5))
+            }
+        }),
+    );
+    let (base, server) = spawn_router(app).await;
+    let clock = Arc::new(VirtualClock::new(1_798_000_200));
+    let tmp = TempDir::new().expect("tempdir");
+    let storage = open_storage(tmp.path()).await;
+    let port = Arc::new(ParkAfterReservePort::new(Arc::clone(&storage)));
+    let mut budget = budget_config(300, 64);
+    budget.per_turn_max_tokens = Some(300);
+    let router = ProviderRouter::from_config(
+        &[protocol_endpoint(
+            "primary",
+            ProviderProtocol::OpenAiCompatible,
+            base,
+            "gpt-4o-mini",
+            10,
+        )],
+        &route_of(&["primary"]),
+        None,
+        Arc::clone(&clock) as Arc<dyn TimeSource>,
+    )
+    .expect("build router")
+    .with_base_backoff_ms(0)
+    .with_budget_guard(Arc::clone(&port) as Arc<dyn TokenBudgetPort>, budget);
+    let tracker = Arc::new(TurnBudgetTracker::new(Some(300)));
+    let mut request = text_request();
+    request.turn_budget = Some(Arc::clone(&tracker));
+    let sink = EventSink::default();
+
+    for (round, path) in [
+        BudgetPath::Complete,
+        BudgetPath::Stream,
+        BudgetPath::Complete,
+        BudgetPath::Stream,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cross_thread_cancel_round(
+            path, round, &router, &request, &sink, &port, &storage, &clock, &tracker, &calls,
+        )
+        .await;
+    }
+
+    let drained = budget_snapshot(&storage, &clock, 300).await;
+    assert_eq!(drained.released_attempts, 4);
+    assert_eq!(drained.reserved_attempts, 0);
+    assert_eq!(drained.used_tokens, 0);
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+
+    let response = router
+        .complete(&request)
+        .await
+        .expect("released quota allows the follow-up request");
+    assert_eq!(response.text, "ok");
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    let after = budget_snapshot(&storage, &clock, 300).await;
+    assert_eq!(after.settled_tokens, 17);
+    assert_eq!(after.settled_attempts, 1);
+    assert_eq!(after.reserved_attempts, 0);
+    assert_eq!(after.unsettled_attempts, 0);
+    assert_eq!(after.used_tokens, 17);
+    assert_eq!(after.released_attempts, 4);
+    assert_eq!(tracker.spent_tokens(), 17);
+
+    drop(router);
+    drop(port);
     drop(server);
     if let Ok(owned) = Arc::try_unwrap(storage) {
         owned.checkpoint_and_close().await.expect("close storage");

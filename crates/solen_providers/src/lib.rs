@@ -64,4 +64,7 @@ mod s2_r3_tests;
 mod s2_r3_boundary_tests;
 
 #[cfg(test)]
+mod s2_r4_tests;
+
+#[cfg(test)]
 mod wire_tests;

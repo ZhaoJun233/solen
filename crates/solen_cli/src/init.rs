@@ -9,7 +9,8 @@
 //! - `master.key` and stored ciphertext are never regenerated or rewritten; the initial owner rule
 //!   is inserted only when the rule table is empty.
 //! - The config target never resolves to `data_dir` or a reserved storage path (`master.key`,
-//!   `solen.db*`, `solen.lock`), even via `--force`, `SOLEN_CONFIG`, relative or Windows aliases.
+//!   `solen.db*`, `solen.lock`), even via `--force`, `SOLEN_CONFIG`, relative or Windows aliases
+//!   (including trailing-dot/trailing-space components) or any other ambiguous trailing alias.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};

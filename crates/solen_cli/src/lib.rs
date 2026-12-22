@@ -236,6 +236,16 @@ pub enum CliError {
         /// Storage data directory owning the reserved path.
         data_dir: PathBuf,
     },
+    /// Target config path contains a Windows trailing dot or space alias component.
+    #[error(
+        "refusing to write config to '{config}': path component '{component}' has a Windows trailing dot or space alias that could resolve to reserved storage; use an unambiguous path"
+    )]
+    ConfigPathAlias {
+        /// Requested config path.
+        config: PathBuf,
+        /// Component containing the trailing dot or space.
+        component: String,
+    },
     /// RBAC policy validation failed.
     #[error(transparent)]
     Policy(#[from] RuleValidationError),

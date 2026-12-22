@@ -12,7 +12,8 @@ use solen_core::config::StorageConfig;
 use solen_core::ports::{StorageInspectionStatus, StoragePort};
 use tempfile::TempDir;
 
-use super::{TempBackupGuard, verify_backup_artifact, verify_backup_integrity};
+use super::staging::{STAGE_FILE_NAME, StagingGuard};
+use super::{verify_backup_artifact, verify_backup_integrity};
 use crate::{
     CURRENT_SCHEMA_VERSION, MasterKeySource, SolenStorage, StorageError, StorageOpenOptions,
 };
@@ -278,37 +279,41 @@ async fn backup_to_preserves_preexisting_destination_on_failure() {
 }
 
 #[test]
-fn temp_backup_guard_cleans_up_fresh_artifacts_on_every_failure_path() {
+fn staging_guard_cleans_up_owned_artifacts_on_failure_and_drop() {
     let root = TempDir::new().expect("tempdir");
 
-    let failed = root.path().join("failed-copy.db");
+    let failed_dir = root.path().join("stage-failed");
+    std::fs::create_dir(&failed_dir).expect("create failed staging dir");
+    let failed = failed_dir.join(STAGE_FILE_NAME);
     std::fs::write(&failed, b"partial-vacuum-or-verify-output").expect("write partial artifact");
     let mut failure = StorageError::BackupIntegrity {
         path: failed.clone(),
         detail: "synthetic integrity failure".to_owned(),
     };
-    TempBackupGuard::new(&failed).fail(&mut failure);
+    StagingGuard::begin(&failed_dir, &failed).fail(&mut failure);
     assert!(
         !failed.exists(),
         "explicit failure path must delete the unverified artifact"
     );
+    assert!(
+        !failed_dir.exists(),
+        "explicit failure path must remove the empty private staging dir"
+    );
 
-    let dropped = root.path().join("aborted-copy.db");
+    let dropped_dir = root.path().join("stage-dropped");
+    std::fs::create_dir(&dropped_dir).expect("create dropped staging dir");
+    let dropped = dropped_dir.join(STAGE_FILE_NAME);
     std::fs::write(&dropped, b"partial").expect("write aborted artifact");
     {
-        let _guard = TempBackupGuard::new(&dropped);
+        let _guard = StagingGuard::begin(&dropped_dir, &dropped);
     }
     assert!(
         !dropped.exists(),
         "RAII drop path must delete the unverified artifact"
     );
-
-    let kept = root.path().join("verified-copy.db");
-    std::fs::write(&kept, b"verified").expect("write verified artifact");
-    TempBackupGuard::new(&kept).disarm();
     assert!(
-        kept.exists(),
-        "disarmed guard must keep the verified artifact"
+        !dropped_dir.exists(),
+        "RAII drop path must remove the empty private staging dir"
     );
 }
 

@@ -580,6 +580,11 @@ fn assert_doctor_storage_failure(tmp: &Path, cfg_arg: &str, expected_code: &str,
         "{label}: doctor unexpectedly succeeded: {}",
         stdout_text(&out)
     );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{label}: doctor failure must exit 1"
+    );
     let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json body");
     let storage = storage_check(&report);
     assert_eq!(storage.get("status"), Some(&Value::from("fail")), "{label}");
@@ -698,6 +703,139 @@ async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_fr
         "storage_corrupted",
         "tampered current-generation frame",
     );
+    drop(db.close().await);
+}
+
+fn tampered_wal_bytes(wal: &[u8], offset: usize, label: &str) -> Vec<u8> {
+    let mut tampered = wal.to_vec();
+    let byte = tampered
+        .get_mut(offset)
+        .unwrap_or_else(|| panic!("{label}: WAL salt offset {offset} out of range"));
+    *byte ^= 0x01;
+    tampered
+}
+
+fn assert_no_shm_copy_rejects_wal_salt2(
+    database_path: &Path,
+    wal_bytes: &[u8],
+    salt2_offset: &impl Fn(usize) -> usize,
+) {
+    let copy_tmp = tempfile::tempdir().expect("copy tempdir");
+    let (copy_cfg, copy_data) = init_fixture(&copy_tmp);
+    remove_sidecars(&copy_data);
+    let copy_wal_path = copy_data.join("solen.db-wal");
+    std::fs::copy(database_path, copy_data.join("solen.db")).expect("copy checkpointed database");
+    assert!(
+        !copy_data.join("solen.db-shm").exists(),
+        "copy fixture must not carry -shm"
+    );
+    let copy_cfg_arg = copy_cfg.display().to_string();
+    for index in 0..3 {
+        let label = format!("no-shm copy frame {index} salt-2");
+        let tampered = tampered_wal_bytes(wal_bytes, salt2_offset(index), &label);
+        std::fs::write(&copy_wal_path, &tampered).expect("write tampered copy WAL");
+        assert_doctor_storage_failure(copy_tmp.path(), &copy_cfg_arg, "storage_corrupted", &label);
+    }
+    std::fs::write(&copy_wal_path, wal_bytes).expect("write restored copy WAL");
+    assert_doctor_storage_failure(
+        copy_tmp.path(),
+        &copy_cfg_arg,
+        "storage_schema_too_new",
+        "restored no-shm copy WAL",
+    );
+}
+
+#[tokio::test]
+async fn doctor_offline_rejects_reused_wal_salt2_corruption_live_and_without_shm() {
+    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_utils::url::CredentialedUrl;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (cfg, data) = init_fixture(&tmp);
+    remove_sidecars(&data);
+    let database_path = data.join("solen.db");
+    let wal_path = data.join("solen.db-wal");
+    let db_config = DatabaseConfig {
+        url: CredentialedUrl::from(format!("sqlite://{}?mode=rwc", database_path.display())),
+        pool_size: 1,
+        retry_count: 1,
+    };
+    let db = db_config
+        .opener()
+        .open()
+        .await
+        .expect("open raw sqlite writer");
+    let writer = db.writer();
+    for pragma in [
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA wal_autocheckpoint=0",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        writer.execute_sql(pragma).await.expect("prepare WAL");
+    }
+    for version in ["5", "4", "3", "4", "3", "4"] {
+        commit_meta_schema_version(writer, version).await;
+    }
+    writer
+        .execute_sql("PRAGMA wal_checkpoint(RESTART)")
+        .await
+        .expect("restart checkpoint");
+    for version in ["5", "4", "5"] {
+        commit_meta_schema_version(writer, version).await;
+    }
+    let wal_bytes = std::fs::read(&wal_path).expect("read reused WAL");
+    let frame_size = wal_page_size(&wal_bytes)
+        .checked_add(WAL_FRAME_HEADER_BYTES)
+        .expect("frame size fits usize");
+    assert_eq!(frame_size, 4_120, "expected 4096-byte page WAL frames");
+    assert_eq!(wal_frame_count(&wal_bytes, frame_size), 6);
+    assert_eq!(wal_current_salt_frames(&wal_bytes, frame_size), 3);
+    let six_frame_len = WAL_HEADER_BYTES
+        .checked_add(frame_size.checked_mul(6).expect("six frames fit"))
+        .expect("six-frame WAL length fits");
+    assert_eq!(
+        wal_bytes.len(),
+        six_frame_len,
+        "RESTART must reuse six physical WAL frames"
+    );
+    assert!(
+        data.join("solen.db-shm").is_file(),
+        "live connection must keep the -shm WAL-index"
+    );
+    let cfg_arg = cfg.display().to_string();
+    let salt2_offset = |index: usize| -> usize {
+        let frame_start = frame_size.checked_mul(index).expect("frame start fits");
+        WAL_HEADER_BYTES
+            .checked_add(frame_start)
+            .and_then(|offset| offset.checked_add(12))
+            .expect("salt-2 offset fits")
+    };
+
+    // Live connection retaining -shm: corrupt salt-2 on each current-generation frame.
+    for index in 0..3 {
+        let label = format!("live reused WAL frame {index} salt-2");
+        let offset = salt2_offset(index);
+        assert_eq!(
+            offset,
+            44_usize
+                .checked_add(index.checked_mul(4_120).expect("frame stride fits"))
+                .expect("salt-2 offset fits"),
+            "frame {index} salt-2 offset"
+        );
+        let tampered = tampered_wal_bytes(&wal_bytes, offset, &label);
+        std::fs::write(&wal_path, &tampered).expect("tamper live reused WAL");
+        assert_doctor_storage_failure(tmp.path(), &cfg_arg, "storage_corrupted", &label);
+        std::fs::write(&wal_path, &wal_bytes).expect("restore live reused WAL");
+    }
+    assert_doctor_storage_failure(
+        tmp.path(),
+        &cfg_arg,
+        "storage_schema_too_new",
+        "restored live reused WAL",
+    );
+
+    // Independent copy without -shm: the same salt-2 faults must fail closed.
+    assert_no_shm_copy_rejects_wal_salt2(&database_path, &wal_bytes, &salt2_offset);
     drop(db.close().await);
 }
 
