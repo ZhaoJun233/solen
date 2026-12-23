@@ -383,15 +383,15 @@ fn check_permissions(
     match std::fs::metadata(data_dir) {
         Ok(meta) => {
             examined = examined.saturating_add(1);
-            if !meta.is_dir() {
-                violations.push("data_dir is not a directory".to_owned());
-            } else {
+            if meta.is_dir() {
                 let mode = meta.permissions().mode() & 0o777;
                 if mode & 0o077 != 0 {
                     violations.push(format!(
                         "data_dir mode {mode:04o} allows group/other access (expected 0700)"
                     ));
                 }
+            } else {
+                violations.push("data_dir is not a directory".to_owned());
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

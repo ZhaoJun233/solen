@@ -155,7 +155,7 @@ pub(crate) async fn try_online_backup(
         ))));
     }
     let request = LocalIpcRequest::Backup(backup);
-    match send_local_ipc_request(&socket_path, &request, Duration::from_secs(120)).await {
+    match send_local_ipc_request(&socket_path, &request, Duration::from_mins(2)).await {
         Ok(LocalIpcResponse::Backup(response)) => Some(Ok(response.target_path)),
         Ok(LocalIpcResponse::Error(err)) => Some(Err(CliError::LocalIpc(format!(
             "online backup failed: {} ({})",

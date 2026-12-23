@@ -465,7 +465,7 @@ mod tests {
                     & 0o777
             };
             assert_eq!(mode(&target), 0o600);
-            assert_eq!(mode(&target.parent().expect("parent")), 0o700);
+            assert_eq!(mode(target.parent().expect("parent")), 0o700);
         }
     }
 

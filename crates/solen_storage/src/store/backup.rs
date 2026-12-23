@@ -220,15 +220,22 @@ async fn run_backup_worker(
     ensure_not_cancelled(cancelled)?;
     let pre_snapshot = snapshot::read_source_snapshot(handles.writer()).await?;
     ensure_not_cancelled(cancelled)?;
-    handles
+    #[cfg(unix)]
+    guard.confirm_created_path()?;
+    let vacuum = handles
         .writer()
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "VACUUM INTO ?",
             vec![stage_utf8.into()],
         ))
-        .await
-        .map_err(driver_op_error)?;
+        .await;
+    // SQLite can reject a substituted file before the normal fingerprint check.
+    #[cfg(unix)]
+    if vacuum.is_err() {
+        guard.confirm_created_path()?;
+    }
+    vacuum.map_err(driver_op_error)?;
     ensure_not_cancelled(cancelled)?;
     let identity = guard.fingerprint_created()?;
     let post_snapshot = snapshot::read_source_snapshot(handles.writer()).await?;

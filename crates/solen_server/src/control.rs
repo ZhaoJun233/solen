@@ -372,11 +372,10 @@ mod tests {
         let control = facade(Arc::clone(&storage_arc), BudgetConfig::default());
         let status = control.status().await.expect("status");
         assert_eq!(status.runtime.token_budget, None);
-        assert_eq!(
-            status.runtime.rss_kib,
-            crate::runtime_metrics::current_rss_kib()
-        );
-        if !cfg!(target_os = "linux") {
+        // Parallel tests can change process RSS between two reads of /proc/self/status.
+        if crate::runtime_metrics::current_rss_kib().is_some() {
+            assert!(status.runtime.rss_kib.is_some_and(|rss| rss > 0));
+        } else {
             assert_eq!(status.runtime.rss_kib, None);
         }
         drop(control);

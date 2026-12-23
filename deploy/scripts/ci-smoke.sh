@@ -36,9 +36,13 @@ image=solen:ci-smoke
 cli=/usr/local/bin/solen
 for arg in --version --help; do docker run --rm --entrypoint "$cli" "$image" "$arg"; done
 docker run --rm --entrypoint /usr/local/bin/solend "$image" --version
-[[ $(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$image") == "65532:65532 $expected_platform" ]]
+identity=$(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$image")
+[[ $identity == "65532:65532 $expected_platform" ]] || {
+    echo "unexpected image identity: $identity (expected 65532:65532 $expected_platform)" >&2
+    exit 1
+}
 size=$(docker image inspect -f "{{.Size}}" "$image")
-(( size > 0 && size < 52428800 ))
+(( size > 0 && size < 52428800 )) || { echo "image size out of range: $size bytes (expected 0 < size < 52428800)" >&2; exit 1; }
 export SOLEN_CONTROL_TOKEN
 SOLEN_CONTROL_TOKEN=$(openssl rand -hex 32)
 root=$(mktemp -d)
@@ -79,7 +83,7 @@ peak=0
 for sample in 1 2 3; do
     sleep 1
     rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")
-    (( rss > 0 && rss < 51200 ))
+    (( rss > 0 && rss < 51200 )) || { echo "idle RSS sample $sample out of range: $rss KiB (expected 0 < RSS < 51200)" >&2; exit 1; }
     if (( rss > peak )); then peak=$rss; fi
 done
 docker cp "$cid:/usr/local/bin/solend" "$root/solend"

@@ -467,6 +467,8 @@ class DockerfileMultiArch(unittest.TestCase):
         self.assertIn('cargo fetch --locked --target "$target"', sources)
         self.assertNotIn("cargo fetch --locked --target x86_64", sources)
         headless = self.stage("headless-builder")
+        self.assertIn('if [ "$TARGETARCH" = arm64 ]; then export CARGO_PROFILE_RELEASE_OPT_LEVEL=z; fi &&', headless)
+        self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", self.stage("web-builder"))
         self.assertIn('cargo build --target "$(cat /build/rust-target)"', headless)
         self.assertIn("--bin solend --bin solen", headless)
         self.assertIn("install -m 0755", headless)
@@ -577,8 +579,8 @@ class CiSmokeMultiArch(unittest.TestCase):
             b"printf '%s\\n' \"$*\" >> \"$MOCK_LOG\"\n"
             b"if [[ ${1:-} == run ]]; then exit 0; fi\n"
             b"if [[ ${1:-} == image && ${2:-} == inspect ]]; then\n"
-            b"    if [[ $* == *'{{.Size}}'* ]]; then exit 7; fi\n"
-            b"    printf '65532:65532 %s\\n' \"$MOCK_PLATFORM\"\n"
+            b"    if [[ $* == *'{{.Size}}'* ]]; then [[ -n $MOCK_SIZE ]] || exit 7; echo $MOCK_SIZE; exit 0; fi\n"
+            b"    printf '%s\\n' \"$MOCK_IDENTITY\"\n"
             b"    exit 0\n"
             b"fi\n"
             b"exit 9\n"
@@ -594,12 +596,12 @@ class CiSmokeMultiArch(unittest.TestCase):
             for key in ("SYSTEMROOT", "TEMP", "TMP", "WINDIR", "COMSPEC")
         }
 
-    def invoke(self, *args, platform="linux/amd64"):
+    def invoke(self, *args, platform="linux/amd64", user="65532:65532", size=""):
         command = 'export PATH="$PWD/mock:/usr/bin:/bin"; exec bash "deploy/scripts/ci-smoke.sh" "$@"'
         return subprocess.run(
             [BASH, "-c", command, "test", *args],
             cwd=self.root,
-            env=self.env | {"MOCK_PLATFORM": platform},
+            env=self.env | {"MOCK_IDENTITY": f"{user} {platform}", "MOCK_SIZE": size},
             capture_output=True,
             timeout=30,
             encoding="utf-8",
@@ -620,6 +622,19 @@ class CiSmokeMultiArch(unittest.TestCase):
         calls = self.log.read_text(encoding="utf-8")
         self.assertIn("image inspect -f {{.Config.User}} {{.Os}}/{{.Architecture}}", calls)
         self.assertIn("{{.Size}}", calls)
+
+    def test_arm64_rejects_root_before_size_check(self):
+        result = self.invoke("default", "--expect-arch", "arm64", platform="linux/arm64", user="0:0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("0:0 linux/arm64 (expected 65532:65532 linux/arm64)", result.stderr)
+        self.assertNotIn("{{.Size}}", self.log.read_text(encoding="utf-8"))
+
+    def test_arm64_reports_invalid_image_size(self):
+        for size in ("0", "52428800", "52428801"):
+            with self.subTest(size=size):
+                result = self.invoke("default", "--expect-arch", "arm64", platform="linux/arm64", size=size)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"image size out of range: {size} bytes", result.stderr)
 
     def test_arm64_rejects_amd64_image_before_size_check(self):
         result = self.invoke("default", "--expect-arch", "arm64", platform="linux/amd64")

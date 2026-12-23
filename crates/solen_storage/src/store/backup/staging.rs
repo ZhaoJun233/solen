@@ -282,18 +282,25 @@ impl StagingGuard {
             ));
         }
         #[cfg(unix)]
-        {
-            let path_matches = std::fs::symlink_metadata(&self.stage_file).is_ok_and(|meta| {
-                meta.is_file() && ObjectIdentity::from_metadata(&meta) == created_object
-            });
-            if !path_matches {
-                return Err(io::Error::other(
-                    "backup staging path no longer refers to the exclusively created file",
-                ));
-            }
-        }
+        self.confirm_created_path()?;
         self.file_identity = Some(identity.clone());
         Ok(identity)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn confirm_created_path(&self) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(&self.stage_file)?;
+        if meta.is_file()
+            && self
+                .created
+                .as_ref()
+                .is_some_and(|created| created.object == ObjectIdentity::from_metadata(&meta))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "backup staging path no longer refers to the exclusively created file",
+        ))
     }
 
     pub(super) fn fail(&mut self, failure: &mut StorageError) {
@@ -343,12 +350,7 @@ impl StagingGuard {
     fn confirm_cleanup_ownership(&mut self) -> bool {
         #[cfg(unix)]
         {
-            let Some(created_object) = self.created.as_ref().map(|created| created.object) else {
-                return false;
-            };
-            let path_matches = std::fs::symlink_metadata(&self.stage_file).is_ok_and(|meta| {
-                meta.is_file() && ObjectIdentity::from_metadata(&meta) == created_object
-            });
+            let path_matches = self.confirm_created_path().is_ok();
             self.created = None;
             path_matches
         }
