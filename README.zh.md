@@ -50,7 +50,80 @@
 | **L3** | `solen_server` | 接入 `AsterRuntime` 的守护进程入口二进制（`solend`） |
 | **L3** | `solen_cli` | 运维 CLI 二进制（`solen`：`config check`、`chat`、`secrets`、`backup`、`status`、只读 `migrate-from-botagent`） |
 
-## 快速开始
+## 快速开始（5 分钟，零编译）
+
+两条路径均为**零编译**交付：无需 Rust 工具链、Node 或本地编译，任选其一：
+
+| 路径 | 前置条件 | 分发形态 |
+| :--- | :--- | :--- |
+| **路径 A — 预编译静态 `musl` 包** | Linux `x86_64` 或 `aarch64` | 无头 `solend` + `solen` 静态二进制（含 `config.example.toml`、README 与许可证） |
+| **路径 B — GHCR 镜像 + 根目录 `docker-compose.yml`** | Linux + Docker Engine 与 Compose v2 | 多架构无头镜像（`linux/amd64`、`linux/arm64`） |
+
+默认静态包与镜像均**完全无头**。可选 `web-ui` 控制台是独立的显式 opt-in 构建（`--features web-ui`），需要 Node/Vite，不属于上述两条零编译路径——详见 [docs/web-ui.md](docs/web-ui.md)。外部 LLM 模型凭据仅在 `solen chat` 时需要；OneBot、飞书与 QQ 官方三通道默认关闭，启用时各自需要独立凭据（见 [config.example.toml](config.example.toml)）。
+
+### 路径 A — 预编译静态 `musl` 包（Linux）
+
+```bash
+# 1. 按 CPU 架构下载 v0.1.0 静态 musl 包（arm64 将 ARCH 设为 aarch64）
+ARCH=x86_64
+base="https://github.com/ZhaoJun233/solen/releases/download/v0.1.0"
+curl -fLO "$base/solen-v0.1.0-linux-${ARCH}-musl.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+awk -v asset="solen-v0.1.0-linux-${ARCH}-musl.tar.gz" '$2 == asset {print $1 "  " asset}' SHA256SUMS | sha256sum -c - || exit 1
+tar -xzf "solen-v0.1.0-linux-${ARCH}-musl.tar.gz"
+cd "solen-v0.1.0-linux-${ARCH}-musl"
+
+# 2. 离线初始化（不联网）：生成 config.toml、0700 数据目录、master.key 与初始 owner 规则
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+./solen init --non-interactive --owner cli-owner --config ./config.toml --data-dir ./solen-data
+./solen doctor --offline --config ./config.toml
+
+# 3. 启动无头守护进程（监听 127.0.0.1:18245）
+./solend --config ./config.toml &
+
+# 4. 在线诊断与状态探测（回环 HTTP）
+./solen doctor --config ./config.toml
+./solen status --probe healthz
+./solen status
+
+# 5. 运行期热备份、显式本地会话规则，以及经受保护 UDS 的本地对话
+./solen backup --config ./config.toml --output "$PWD/solen-backup.db"
+./solen rbac set --config ./config.toml --scope-key local:cli --principal-id cli-owner --role owner
+# ./solen chat --config ./config.toml --message "hello solen"
+```
+
+- `solen chat` 需要上游 LLM 供应商：在 `solen init` 中追加 `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` 并导出 `LLM_API_KEY`；未配置供应商时 `init`、`doctor`、`status`、`rbac` 与 `backup` 仍可正常使用。
+- 在线 `solen doctor`、`backup`、`rbac` 与 `chat` 走 Linux UDS 套接字 `<data_dir>/run/solen.sock`（权限 `0700`/`0600`，同 UID `SO_PEERCRED` 校验）。Windows 或非 Linux 宿主不提供在线路径，请显式使用 `solen chat --standalone` 的离线零工具单进程模式。
+
+### 路径 B — GHCR 镜像 + 根目录 `docker-compose.yml`（Linux + Docker）
+
+如需对话，首次初始化前导出 LLM_API_KEY，替换供应商地址和模型，用下面的命令替代第 2 步的默认初始化命令。
+
+`docker compose run --rm solen-init init --non-interactive --owner cli-owner --config /etc/solen/config.toml --data-dir /data --bind-host 0.0.0.0 --port 18245 --provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'`
+
+```bash
+# 1. 获取 v0.1.0 的 Compose 模板（无需克隆仓库或本地构建）
+curl -fLO https://raw.githubusercontent.com/ZhaoJun233/solen/v0.1.0/docker-compose.yml
+
+# 2. 首启：同镜像覆写入口为 `solen`，UID 65532 在专用可写卷中运行 init
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+# ghcr.io/zhaojun233/solen:${SOLEN_VERSION:-v0.1.0}
+docker compose run --rm solen-init
+
+# 3. 启动只读守护进程；仅向宿主机回环发布 127.0.0.1:18245
+docker compose up -d --wait
+
+# 4. 在运行中的容器内执行在线运维与本地对话（doctor/backup/chat 走容器内 UDS）
+docker compose exec solen solen doctor
+docker compose exec solen solen status
+docker compose exec solen solen rbac set --scope-key local:cli --principal-id cli-owner --role owner
+docker compose exec solen solen backup --output "/data/solen-backup-$(date +%s).db"
+# docker compose exec solen solen chat --message "hello solen"
+```
+
+- `solen` 服务强制最小权限与资源护栏（`user: 65532:65532`、`read_only: true`、`cap_drop: ["ALL"]`、`no-new-privileges:true`、`mem_limit: 128m`），配置卷以 `:ro` 挂载，并使用项目独立的默认网络，不接入任何共享外部网络。旧部署模板、systemd 单元与迁移脚本见 [deploy/README.md](deploy/README.md)。
+
+## 从源码构建
 
 ```bash
 # 格式化、守卫与全量检查（CI 在 Linux 上运行锁定离线变体）
@@ -75,6 +148,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 
 ## 文档导航
 
+- [部署与 Compose 指南](deploy/README.md) — 多架构镜像构建、根目录 `docker-compose.yml`、systemd 单元与旧库切换脚本
 - [可选 Web UI 控制台](docs/web-ui.md) — 产品截图、前端技术栈与 `web-ui` 构建方式
 - [旧库迁移指南](docs/migration.md) — `solen migrate-from-botagent`（`v14..=v20`）
 - [纯净 Bot 助手架构正式规划（v1.0）](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)

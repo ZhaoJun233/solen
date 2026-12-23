@@ -1,0 +1,588 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GHCR_IMAGE: ghcr.io/zhaojun233/solen
+
+jobs:
+  validate:
+    name: Validate release contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.contract.outputs.tag }}
+      version: ${{ steps.contract.outputs.version }}
+      prerelease: ${{ steps.contract.outputs.prerelease }}
+      latest: ${{ steps.contract.outputs.latest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag format, workspace version and HEAD binding
+        id: contract
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF"]
+          ref_name = os.environ["REF_NAME"]
+          sha = os.environ["SHA"]
+          version = tomllib.loads(
+              pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          )["workspace"]["package"]["version"]
+          tag = ref_name if event == "push" else f"v{version}"
+          if event == "push" and ref != f"refs/tags/{tag}":
+              sys.exit(f"push event ref {ref} is not a release tag")
+          pattern = re.compile(
+              r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+          if not pattern.fullmatch(tag):
+              sys.exit(f"invalid release tag format: {tag}")
+          if tag[1:] != version:
+              sys.exit(f"tag {tag} does not match workspace version {version}")
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if head != sha:
+              sys.exit(f"HEAD {head} does not match triggering SHA {sha}")
+          if event == "push":
+              tagged = subprocess.check_output(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                  text=True,
+              ).strip()
+              if tagged != head:
+                  sys.exit(f"tag {tag} resolves to {tagged}, expected HEAD {head}")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tag):
+              sys.exit("invalid GHCR tag")
+          prerelease = "-" in tag[1:]
+          outputs = {
+              "tag": tag,
+              "version": version,
+              "prerelease": "true" if prerelease else "false",
+              "latest": "false" if prerelease else "true",
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              for key, value in outputs.items():
+                  handle.write(f"{key}={value}\n")
+          print(
+              f"RELEASE_CONTRACT_OK event={event} tag={tag} version={version} "
+              f"head={head} prerelease={prerelease}"
+          )
+          PY
+
+      - name: Verify CI succeeded on main for HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUNS_FILE: ${{ runner.temp }}/ci-runs.json
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            gh api --paginate "/repos/${REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
+            python3 - "$RUNNER_TEMP/release-tags" "$GITHUB_REF_NAME" <<'PY'
+          import pathlib, sys
+          if sys.argv[2] in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+              sys.exit("release already exists")
+          PY
+          fi
+          gh api --paginate --slurp "/repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&branch=main&event=push&per_page=100" > "$RUNS_FILE"
+          python3 - "$RUNS_FILE" "$SHA" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              payload = json.load(handle)
+          sha = sys.argv[2]
+          runs = [
+              run for page in payload for run in page["workflow_runs"]
+              if run.get("event") == "push" and run.get("head_sha") == sha and run.get("head_branch") == "main"
+          ]
+          if not runs:
+              sys.exit(f"no push CI runs on main for {sha}")
+          latest = max(runs, key=lambda run: (run.get("created_at") or "", run.get("id") or 0))
+          if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+              sys.exit(
+                  f"latest CI run {latest.get('id')} for {sha} "
+                  f"concluded {latest.get('conclusion')}"
+              )
+          print(f"CI_GREEN sha={sha} run_id={latest.get('id')} conclusion=success")
+          PY
+
+  build-static:
+    name: Static musl package (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV (1.95.0) with ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: ${{ matrix.runner }}-musl-1.95.0-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install musl toolchain, CMake and ELF inspection tools
+        run: |
+          set -euo pipefail
+          # aws-lc-sys builds bundled C sources through CMake, so keep cmake explicit.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev cmake binutils openssl
+          musl-gcc --version
+          cmake --version
+          readelf --version
+          openssl version
+          python3 --version
+
+      # Only target-specific variables are exported so host build scripts and
+      # proc macros keep compiling with the runner's native glibc toolchain.
+      - name: Export target-isolated musl C compiler, archiver and linker
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          target_env="${TARGET//-/_}"
+          target_env_upper="${target_env^^}"
+          {
+            echo "CC_${target_env}=musl-gcc"
+            echo "AR_${target_env}=ar"
+            echo "CFLAGS_${target_env}=-O2"
+            echo "CARGO_TARGET_${target_env_upper}_LINKER=musl-gcc"
+            echo "CARGO_TARGET_${target_env_upper}_RUSTFLAGS=-C target-feature=+crt-static"
+          } >> "$GITHUB_ENV"
+
+      - name: Preflight dependency features for bundled SQLite, aws-lc and headless-only graph
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo tree --workspace --locked --offline --target "$TARGET" -e features -f '{p} {f}' > features.txt
+          if grep -F web-ui features.txt; then
+            echo 'unexpected web-ui feature in headless release build' >&2
+            exit 1
+          fi
+          for crate in libsqlite3-sys aws-lc-sys rustls; do
+            cargo tree --workspace --locked --offline --target "$TARGET" -e features -i "$crate" > "tree-${crate}.txt"
+            test -s "tree-${crate}.txt"
+            cat "tree-${crate}.txt"
+          done
+          grep -F 'libsqlite3-sys feature "bundled"' tree-libsqlite3-sys.txt
+          grep -F 'aws-lc-sys v' tree-aws-lc-sys.txt
+          grep -F 'rustls v' tree-rustls.txt
+
+      - name: Probe target-isolated musl C static linking
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          target_env="${TARGET//-/_}"
+          cc_var="CC_${target_env}"
+          cc="${!cc_var:-}"
+          [[ -n $cc ]] || { echo "missing $cc_var for musl C probe" >&2; exit 1; }
+          probe_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          cat > "$probe_dir/probe.c" <<'C'
+          #include <stdio.h>
+          int main(void) {
+              puts("musl-static-ok");
+              return 0;
+          }
+          C
+          "$cc" -static -O2 -o "$probe_dir/probe" "$probe_dir/probe.c"
+          readelf -h "$probe_dir/probe" | grep -F 'Machine:'
+          interp=$(readelf -l "$probe_dir/probe" | awk '$1 == "INTERP" { n++ } END { print n + 0 }')
+          [[ $interp == 0 ]] || { echo "C probe has INTERP segments: $interp" >&2; exit 1; }
+          dyn_rc=0
+          dyn=$(readelf -d "$probe_dir/probe" 2>&1) || dyn_rc=$?
+          if (( dyn_rc != 0 )) && ! printf '%s\n' "$dyn" | grep -q 'There is no dynamic section'; then
+            echo "readelf -d failed on C probe (exit $dyn_rc)" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
+            echo 'C probe has NEEDED entries' >&2
+            exit 1
+          fi
+          output="$("$probe_dir/probe")"
+          [[ $output == "musl-static-ok" ]] || { echo "C probe unexpected output: $output" >&2; exit 1; }
+          echo "C_STATIC_PROBE_OK target=$TARGET compiler=$cc output=$output"
+
+      - name: Build locked headless static binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" --bin solend --bin solen
+
+      - name: Verify static ELF contract, version parity and loopback runtime smoke
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          solend_bin="target/$TARGET/release/solend"
+          solen_bin="target/$TARGET/release/solen"
+          solend_version=$("$solend_bin" --version | head -n 1 | awk '{ print $NF }')
+          solen_version=$("$solen_bin" --version | head -n 1 | awk '{ print $NF }')
+          [[ $solend_version == "$VERSION" ]] || { echo "solend version mismatch: expected $VERSION, got $solend_version" >&2; exit 1; }
+          [[ $solen_version == "$VERSION" ]] || { echo "solen version mismatch: expected $VERSION, got $solen_version" >&2; exit 1; }
+          echo "VERSION_MATCH version=$VERSION solend=$solend_version solen=$solen_version"
+          bash deploy/scripts/musl-smoke.sh \
+            --target "$TARGET" \
+            --solend "$solend_bin" \
+            --solen "$solen_bin" \
+            | tee smoke-summary.txt
+
+      - name: Package static archive
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          top="solen-${TAG}-linux-${ARCH}-musl"
+          dest="dist/${top}"
+          rm -rf dist
+          mkdir -p "$dest"
+          cp "target/${TARGET}/release/solend" "target/${TARGET}/release/solen" "$dest/"
+          cp config.example.toml README.md LICENSE-MIT LICENSE-APACHE "$dest/"
+          chmod 0755 "$dest/solend" "$dest/solen"
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${top}.tar.gz" -C dist "$top"
+          python3 - "$ARCH" "dist/${top}.tar.gz" "$top" <<'PY'
+          import sys
+          import tarfile
+
+          arch, archive, top = sys.argv[1:4]
+          expected = {
+              "solend",
+              "solen",
+              "config.example.toml",
+              "README.md",
+              "LICENSE-MIT",
+              "LICENSE-APACHE",
+          }
+          files = {}
+          with tarfile.open(archive, "r:gz") as tar:
+              members = tar.getmembers()
+          for member in members:
+              name = member.name.rstrip("/")
+              if name != top and not name.startswith(top + "/"):
+                  sys.exit(f"archive member escapes top directory: {member.name}")
+              relative = "" if name == top else name[len(top) + 1:]
+              if member.isdir():
+                  if relative:
+                      sys.exit(f"unexpected nested directory: {member.name}")
+                  continue
+              if not member.isfile() or "/" in relative:
+                  sys.exit(f"unexpected archive member: {member.name}")
+              files[relative] = member.mode
+          if set(files) != expected:
+              sys.exit(f"archive members mismatch: {sorted(files)}")
+          for binary in ("solend", "solen"):
+              if not files[binary] & 0o111:
+                  sys.exit(f"archive binary is not executable: {binary}")
+          print(f"PACKAGE_OK arch={arch} files={len(files)} archive={archive}")
+          PY
+
+      - name: Upload static archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: solen-static-${{ matrix.arch }}
+          path: dist/solen-${{ needs.validate.outputs.tag }}-linux-${{ matrix.arch }}-musl.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [validate, build-static, ghcr-manifest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified static archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: solen-static-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify unique SHA256SUMS
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          x86="solen-${TAG}-linux-x86_64-musl.tar.gz"
+          arm="solen-${TAG}-linux-aarch64-musl.tar.gz"
+          [[ -z $(find . -mindepth 1 -maxdepth 1 -type d -print -quit) ]] || { echo 'unexpected directory in dist' >&2; exit 1; }
+          [[ ! -e SHA256SUMS ]] || { echo 'SHA256SUMS already exists' >&2; exit 1; }
+          actual=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          expected=$(printf '%s\n' "$arm" "$x86" | sort)
+          [[ $actual == "$expected" ]] || { echo "unexpected release inputs: $actual" >&2; exit 1; }
+          sha256sum "$x86" "$arm" > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create GitHub Release with static archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/solen-${TAG}-linux-x86_64-musl.tar.gz"
+            "dist/solen-${TAG}-linux-aarch64-musl.tar.gz"
+            "dist/SHA256SUMS"
+          )
+          for asset in "${assets[@]}"; do
+            [[ -s $asset ]] || { echo "missing release asset: $asset" >&2; exit 1; }
+          done
+          flags=(--title "$TAG" --verify-tag --generate-notes)
+          if [[ $PRERELEASE == true ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${assets[@]}" "${flags[@]}"
+
+  publish-ghcr:
+    name: Build headless GHCR image (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Build and verify native headless image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          local_tag="solen-release-ci:${ARCH}"
+          docker buildx build --platform "$PLATFORM" --target headless --load --tag "$local_tag" .
+          identity=$(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$local_tag")
+          [[ $identity == "65532:65532 ${PLATFORM}" ]] || { echo "unexpected image identity: $identity" >&2; exit 1; }
+          size=$(docker image inspect -f "{{.Size}}" "$local_tag")
+          (( size > 0 && size < 52428800 )) || { echo "headless image size out of range: $size" >&2; exit 1; }
+          for binary in /usr/local/bin/solend /usr/local/bin/solen; do
+            reported=$(docker run --rm --entrypoint "$binary" "$local_tag" --version)
+            actual=$(printf '%s\n' "$reported" | awk '{ print $NF }')
+            [[ $actual == "$VERSION" ]] || { echo "version mismatch from $binary: $reported (expected $VERSION)" >&2; exit 1; }
+          done
+          echo "GHCR_IMAGE_VERIFY arch=$ARCH platform=$PLATFORM size=$size user=65532:65532 version=$VERSION"
+
+      - name: Push headless image by digest
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          docker buildx build --platform "$PLATFORM" --target headless \
+            --provenance=false --sbom=false \
+            --output "type=image,name=${GHCR_IMAGE},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "build/meta-${ARCH}.json" .
+          digest=$(python3 - "build/meta-${ARCH}.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              metadata = json.load(handle)
+          digest = metadata.get("containerimage.digest", "")
+          import re
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              sys.exit(f"missing containerimage.digest in build metadata: {metadata}")
+          print(digest)
+          PY
+          )
+          docker buildx imagetools inspect "${GHCR_IMAGE}@${digest}" > /dev/null
+          printf '%s\n' "$digest" > "build/digest-${ARCH}.txt"
+          echo "GHCR_PUSHED arch=$ARCH digest=$digest"
+
+      - name: Upload pushed image digest
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ghcr-digest-${{ matrix.arch }}
+          path: build/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  ghcr-manifest:
+    name: Publish multi-architecture GHCR manifest
+    needs: [validate, build-static, publish-ghcr]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Download per-architecture image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ghcr-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Create and verify multi-architecture manifest
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          LATEST: ${{ needs.validate.outputs.latest }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(digests/digest-*.txt)
+          [[ ${#files[@]} -eq 2 ]] || { echo "expected two digest files, found ${#files[@]}" >&2; exit 1; }
+          amd64_digest=$(tr -d '\r\n' < digests/digest-amd64.txt)
+          arm64_digest=$(tr -d '\r\n' < digests/digest-arm64.txt)
+          [[ $amd64_digest =~ ^sha256:[0-9a-f]{64}$ && $arm64_digest =~ ^sha256:[0-9a-f]{64}$ && $amd64_digest != "$arm64_digest" ]] || { echo 'invalid image digest' >&2; exit 1; }
+          sources=("${GHCR_IMAGE}@${amd64_digest}" "${GHCR_IMAGE}@${arm64_digest}")
+          tags=(-t "${GHCR_IMAGE}:${TAG}")
+          if [[ $LATEST == true ]]; then
+            tags+=(-t "${GHCR_IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          docker buildx imagetools inspect --raw "${GHCR_IMAGE}:${TAG}" > "$work/index.json"
+          python3 - "$work/index.json" "$amd64_digest" "$arm64_digest" "$TAG" <<'PY'
+          import json
+          import sys
+
+          index_path, amd64_digest, arm64_digest, tag = sys.argv[1:5]
+          with open(index_path, encoding="utf-8") as handle:
+              index = json.load(handle)
+          allowed = {
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          }
+          if index.get("mediaType") not in allowed:
+              sys.exit(f"unexpected manifest mediaType: {index.get('mediaType')}")
+          if len(index.get("manifests", [])) != 2:
+              sys.exit("expected exactly two image descriptors")
+          platforms = {}
+          for entry in index.get("manifests", []):
+              platform = entry.get("platform") or {}
+              key = (platform.get("os"), platform.get("architecture"))
+              platforms[key] = entry.get("digest")
+          expected = {
+              ("linux", "amd64"): amd64_digest,
+              ("linux", "arm64"): arm64_digest,
+          }
+          if platforms != expected:
+              sys.exit(f"manifest platforms mismatch: {platforms} != {expected}")
+          print(f"GHCR_MANIFEST_OK tag={tag} platforms=linux/amd64,linux/arm64")
+          PY
+          if [[ $LATEST == true ]]; then
+            docker buildx imagetools inspect --raw "${GHCR_IMAGE}:latest" > "$work/latest.json"
+            cmp "$work/index.json" "$work/latest.json"
+            echo "GHCR_LATEST_OK tag=latest source=$TAG"
+          fi

@@ -51,7 +51,80 @@
 | **L3** | `solen_server` | Daemon entrypoint binary (`solend`) wired to `AsterRuntime` |
 | **L3** | `solen_cli` | Operator CLI binary (`solen`: `config check`, `chat`, `secrets`, `backup`, `status`, read-only `migrate-from-botagent`) |
 
-## Quick Start
+## Quick Start (5 minutes, no compiler)
+
+Both paths are **zero-build**: no Rust toolchain, Node, or local compilation. Choose one:
+
+| Path | Requires | Distribution |
+| :--- | :--- | :--- |
+| **A — Prebuilt static `musl` package** | Linux `x86_64` or `aarch64` | Headless `solend` + `solen` (static binaries, `config.example.toml`, README, licenses) |
+| **B — GHCR image + root `docker-compose.yml`** | Linux with Docker Engine + Compose v2 | Multi-arch headless image (`linux/amd64`, `linux/arm64`) |
+
+Default packages and images are **fully headless**. The optional `web-ui` console is a separate opt-in build (`--features web-ui`) that needs Node/Vite and is not part of either zero-build path — see [docs/web-ui.md](docs/web-ui.md). External LLM provider credentials are only needed for `solen chat`; the OneBot, Feishu, and QQ Official channels are disabled by default and require their own credentials (see [config.example.toml](config.example.toml)).
+
+### Path A — Prebuilt static musl package (Linux)
+
+```bash
+# 1. Download the v0.1.0 static musl package for your CPU architecture (set ARCH=aarch64 on arm64)
+ARCH=x86_64
+base="https://github.com/ZhaoJun233/solen/releases/download/v0.1.0"
+curl -fLO "$base/solen-v0.1.0-linux-${ARCH}-musl.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+awk -v asset="solen-v0.1.0-linux-${ARCH}-musl.tar.gz" '$2 == asset {print $1 "  " asset}' SHA256SUMS | sha256sum -c - || exit 1
+tar -xzf "solen-v0.1.0-linux-${ARCH}-musl.tar.gz"
+cd "solen-v0.1.0-linux-${ARCH}-musl"
+
+# 2. Offline init (no network): config.toml, 0700 data dir, master.key, initial owner rule
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+./solen init --non-interactive --owner cli-owner --config ./config.toml --data-dir ./solen-data
+./solen doctor --offline --config ./config.toml
+
+# 3. Start the headless daemon on 127.0.0.1:18245
+./solend --config ./config.toml &
+
+# 4. Online diagnostics and status probes (loopback HTTP)
+./solen doctor --config ./config.toml
+./solen status --probe healthz
+./solen status
+
+# 5. Online hot backup, explicit local-session rule, and local chat over the protected UDS socket
+./solen backup --config ./config.toml --output "$PWD/solen-backup.db"
+./solen rbac set --config ./config.toml --scope-key local:cli --principal-id cli-owner --role owner
+# ./solen chat --config ./config.toml --message "hello solen"
+```
+
+- `solen chat` requires an upstream LLM provider: pass `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` to `solen init` and export `LLM_API_KEY`. Without a provider, `init`, `doctor`, `status`, `rbac`, and `backup` still work.
+- Online `solen doctor`, `backup`, `rbac`, and `chat` use the Linux UDS socket `<data_dir>/run/solen.sock` (mode `0700`/`0600`, same-UID `SO_PEERCRED`). On Windows or non-Linux hosts the online path is unavailable; use `solen chat --standalone` for the explicit offline zero-tool single-process mode.
+
+### Path B — GHCR image + root `docker-compose.yml` (Linux + Docker)
+
+For chat, export LLM_API_KEY and substitute your provider URL and model. Replace the default init command in step 2 with this command.
+
+`docker compose run --rm solen-init init --non-interactive --owner cli-owner --config /etc/solen/config.toml --data-dir /data --bind-host 0.0.0.0 --port 18245 --provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'`
+
+```bash
+# 1. Fetch the v0.1.0 Compose template (no clone or build required)
+curl -fLO https://raw.githubusercontent.com/ZhaoJun233/solen/v0.1.0/docker-compose.yml
+
+# 2. First boot: same image, entrypoint overridden to `solen`, UID 65532, dedicated writable volumes
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+# ghcr.io/zhaojun233/solen:${SOLEN_VERSION:-v0.1.0}
+docker compose run --rm solen-init
+
+# 3. Start the read-only daemon; only 127.0.0.1:18245 is published
+docker compose up -d --wait
+
+# 4. Online operations and local chat inside the running container (UDS for doctor/backup/chat)
+docker compose exec solen solen doctor
+docker compose exec solen solen status
+docker compose exec solen solen rbac set --scope-key local:cli --principal-id cli-owner --role owner
+docker compose exec solen solen backup --output "/data/solen-backup-$(date +%s).db"
+# docker compose exec solen solen chat --message "hello solen"
+```
+
+- The `solen` service is hardened (`user: 65532:65532`, `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, `mem_limit: 128m`), mounts the config volume `:ro`, and uses a project-scoped network isolated from any shared stack. See [deploy/README.md](deploy/README.md) for the legacy cutover template, systemd unit, and image build details.
+
+## Build from Source
 
 ```bash
 # Format, guards, and tests (CI runs the locked offline variants on Linux)
@@ -63,7 +136,7 @@ cargo fetch --locked
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 
-# Run the headless daemon (defaults to 127.0.0.1:18245)
+# Run the headless daemon from source (defaults to 127.0.0.1:18245)
 cp config.example.toml config.toml
 # config.example.toml references ${SOLEN_CONTROL_TOKEN}; /api/v1/* requires this token.
 export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
@@ -76,6 +149,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 
 ## Documentation
 
+- [Deployment & Compose Guide](deploy/README.md) — multi-arch image build, root `docker-compose.yml`, systemd unit, and legacy cutover scripts
 - [Optional Web UI Console](docs/web-ui.md) — screenshots, frontend stack, and `web-ui` build
 - [Legacy Migration Guide](docs/migration.md) — `solen migrate-from-botagent` (`v14..=v20`)
 - [Pure Bot Architecture Plan (v1.0)](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)

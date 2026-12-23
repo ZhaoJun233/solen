@@ -10,20 +10,33 @@ case "$variant" in
 esac
 web=false
 if [[ $variant == web* ]]; then web=true; fi
+expected_arch=amd64
 while (( $# )); do
-    [[ ${2:-} == true || ${2:-} == false ]] || { echo 'expected true or false' >&2; exit 2; }
     case "$1" in
-        --expect-reminders) reminders=$2 ;;
-        --expect-web-ui) web=$2 ;;
+        --expect-reminders|--expect-web-ui)
+            [[ ${2:-} == true || ${2:-} == false ]] || { echo 'expected true or false' >&2; exit 2; }
+            if [[ $1 == --expect-reminders ]]; then reminders=$2; else web=$2; fi
+            ;;
+        --expect-arch)
+            case "${2:-}" in
+                amd64) expected_arch=amd64 ;;
+                arm64) expected_arch=arm64 ;;
+                *) echo 'expected amd64 or arm64' >&2; exit 2 ;;
+            esac
+            ;;
         *) echo 'unknown capability' >&2; exit 2 ;;
     esac
     shift 2
 done
+case "$expected_arch" in
+    amd64) expected_platform=linux/amd64 ;;
+    arm64) expected_platform=linux/arm64 ;;
+esac
 image=solen:ci-smoke
 cli=/usr/local/bin/solen
 for arg in --version --help; do docker run --rm --entrypoint "$cli" "$image" "$arg"; done
 docker run --rm --entrypoint /usr/local/bin/solend "$image" --version
-[[ $(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$image") == "65532:65532 linux/amd64" ]]
+[[ $(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$image") == "65532:65532 $expected_platform" ]]
 size=$(docker image inspect -f "{{.Size}}" "$image")
 (( size > 0 && size < 52428800 ))
 export SOLEN_CONTROL_TOKEN

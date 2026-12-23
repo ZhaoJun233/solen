@@ -1,6 +1,22 @@
-# Deployment (Linux amd64)
+# Deployment (Linux)
 
-Solen's default distribution is the headless daemon. This directory holds the Linux amd64 Compose template, the systemd unit, and the legacy BotAgent cutover scripts. See [docs/migration.md](../docs/migration.md) for the offline `solen migrate-from-botagent` CLI (`botagent.db` `v14..=v20`) and [docs/web-ui.md](../docs/web-ui.md) for the opt-in `web-ui` variant (default and `minimal` builds are fully headless).
+Solen's default distribution is the headless daemon. The repository root ships `docker-compose.yml`, a zero-build stack for the published multi-arch (`linux/amd64`, `linux/arm64`) GHCR image. This directory holds the single-arch `deploy/docker-compose.solen.yml` template, the systemd unit, and the legacy BotAgent cutover scripts. See [docs/migration.md](../docs/migration.md) for the offline `solen migrate-from-botagent` CLI (`botagent.db` `v14..=v20`) and [docs/web-ui.md](../docs/web-ui.md) for the opt-in `web-ui` variant (default and `minimal` builds are fully headless).
+
+## Root zero-build stack (`docker-compose.yml`)
+
+The root template requires no compiler or hand-written config. It references `ghcr.io/zhaojun233/solen:${SOLEN_VERSION:-v0.1.0}` (override `SOLEN_VERSION` to pin another tag), creates a project-scoped default network, publishes only `127.0.0.1:${SOLEN_PORT:-18245}:18245`, and applies `user: 65532:65532`, `read_only: true`, `cap_drop: ["ALL"]`, `security_opt: ["no-new-privileges:true"]`, `mem_limit: 128m`, and `pids_limit: 128` to both services.
+
+- `solen-init` (one-shot, profile `init`) overrides the entrypoint to `/usr/local/bin/solen` and runs `solen init --non-interactive --owner cli-owner` as UID `65532` into the dedicated `solen-config` and `solen-data` volumes. It never runs during `docker compose up`.
+- `solen` runs `solend` read-only with `solen-config:/etc/solen:ro` and `solen-data:/data` writable for SQLite WAL and the `0700` run directory and `0600` `run/solen.sock` UDS.
+- `SOLEN_CONTROL_TOKEN` is required (`/api/v1/*` is a single-operator shared Bearer full-power management plane; generate it with `openssl rand -hex 32`). `LLM_API_KEY` is optional and only needed when `solen init` is given provider flags; OneBot, Feishu, and QQ Official channels stay disabled unless configured with their own credentials.
+- After `docker compose up -d --wait`, run `solen doctor`, `status`, `rbac`, `backup`, and `chat` with `docker compose exec solen solen ...`; `doctor`, `backup`, and `chat` use the container-local UDS socket, while `status` probes the loopback HTTP endpoint.
+
+```bash
+export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+docker compose run --rm solen-init
+docker compose up -d --wait
+docker compose exec solen solen doctor
+```
 
 Build on CI or a development machine, never on the small production host. Load the verified image locally and set `SOLEN_IMAGE` to its immutable ID. Use a trusted Linux host with Bash, Docker, GNU coreutils, awk, flock and curl. Use plain absolute paths without spaces or symlinks. Reserve a dedicated work directory in a trusted parent. The selected non-root UID:GID must already have read access to the source files and search access to their directories. Never change legacy permissions or mount legacy data for writing. Run all steps as the same operator.
 

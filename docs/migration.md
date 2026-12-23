@@ -43,7 +43,7 @@ solen migrate-from-botagent \
 
 ## Receipt and verification
 
-The complete deterministic receipt (`migration-report.json` in apply mode, or stdout otherwise) is emitted by `--format json`; the default `--format text` prints only a summary (scope, schema and digests, non-core source tables, per-target counters, and warnings, per `crates/solen_cli/src/lib.rs:358-405`). The JSON receipt contains:
+The complete deterministic receipt (`migration-report.json` in apply mode, or stdout otherwise) is emitted by `--format json`; the default `--format text` prints only a summary (scope, schema and digests, non-core source tables, per-target counters, and warnings, per `crates/solen_cli/src/lib.rs:462-514`). The JSON receipt contains:
 
 - source schema version and source/snapshot SHA-256 digests with `source_unchanged`;
 - per-target table reconciliation (`migrated_rows`, `skipped_rows`, `deduplicated_rows`, `conflict_resolved_rows`);

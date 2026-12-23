@@ -1,6 +1,6 @@
 # Solen 可选 Web UI
 
-`Vue 3` · `TypeScript` · `Tailwind CSS` · `Reka UI` · `Vite`
+Vue 3 · TypeScript · Tailwind CSS · Reka UI · Vite
 
 依据 [RFC 0003](../docs/rfcs/0003-solen-optional-web-ui.md)（限定修订 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) §2.1），Solen 的默认构建与 `--no-default-features`（`minimal`）构建**保持完全无头**：不编译前端、不嵌入静态资产、不引入 Node/Vite 构建或联网依赖。
 

@@ -1,6 +1,6 @@
 # Optional Web UI Console
 
-`Vue 3` · `TypeScript` · `Tailwind CSS` · `Reka UI` · `Vite`
+Vue 3 · TypeScript · Tailwind CSS · Reka UI · Vite
 
 Solen's default build and the `--no-default-features` (`minimal`) build are **fully headless**: no frontend is compiled, no static assets are embedded, and no Node/Vite build or network dependency is introduced. The console is an explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) mounted at `/ui/` with Hash routing and a deterministic `/web/assets/{*path}` static handler, as defined by [RFC 0003](rfcs/0003-solen-optional-web-ui.md) (limited amendment to [RFC 0002](rfcs/0002-solen-pure-bot-architecture.md) §2.1).
 
@@ -15,6 +15,8 @@ Captured from the optional `web-ui` build of `solend` using synthetic data.
 | ![Channel isolation and model providers](assets/ui/topology-light.png) | ![Conversation list and reply settings](assets/ui/conversations-light.png) |
 
 ## Build and run
+
+The `v0.1.0` prebuilt static `musl` packages and the default `ghcr.io/zhaojun233/solen` images are headless and contain no console; `web-ui` is an independent opt-in build.
 
 From the repository root:
 

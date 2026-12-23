@@ -13,8 +13,15 @@ COPY crates/solen_providers/Cargo.toml crates/solen_providers/
 COPY crates/solen_cli/Cargo.toml crates/solen_cli/
 COPY crates/solen_server/Cargo.toml crates/solen_server/
 # Resolve the locked graph without ever compiling placeholder workspace sources.
-RUN for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs" "$crate/src/main.rs"; done && \
-    cargo fetch --locked --target x86_64-unknown-linux-gnu && rm -r crates/*/src
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        amd64) target=x86_64-unknown-linux-gnu ;; \
+        arm64) target=aarch64-unknown-linux-gnu ;; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac && \
+    printf '%s\n' "$target" > /build/rust-target && \
+    for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs" "$crate/src/main.rs"; done && \
+    cargo fetch --locked --target "$target" && rm -r crates/*/src
 COPY crates/ crates/
 ARG SOLEN_CARGO_FLAGS=""
 RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac && \
@@ -22,7 +29,11 @@ RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac 
     install -d -o 65532 -g 65532 -m 0755 /rootfs/etc/solen
 
 FROM sources AS headless-builder
-RUN --network=none cargo build --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS
+RUN --network=none cargo build --target "$(cat /build/rust-target)" \
+    --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS && \
+    install -d /out && \
+    install -m 0755 "target/$(cat /build/rust-target)/release/solend" \
+        "target/$(cat /build/rust-target)/release/solen" /out/
 
 FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e AS frontend-builder
 WORKDIR /build/frontend
@@ -38,15 +49,17 @@ COPY --from=frontend-builder /build/frontend/dist/assets-manifest.sha256 /
 FROM sources AS web-builder
 COPY --from=frontend-builder /build/frontend/dist frontend/dist
 # Scope static CRT to target binaries. Host build scripts and proc macros remain dynamic.
-RUN --network=none RUSTFLAGS='-C target-feature=+crt-static' cargo build --target x86_64-unknown-linux-gnu \
+RUN --network=none RUSTFLAGS='-C target-feature=+crt-static' cargo build --target "$(cat /build/rust-target)" \
     --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS --features solen_server/web-ui && \
-    cd target/x86_64-unknown-linux-gnu/release && \
+    cd "target/$(cat /build/rust-target)/release" && \
     for bin in solend solen; do readelf -l "$bin" > /tmp/headers && ! grep -q INTERP /tmp/headers || exit 1; done && \
-    wc -c build/solen_control-*/out/web_assets.rs build/solen_control-*/out/web-ui/*
+    wc -c build/solen_control-*/out/web_assets.rs build/solen_control-*/out/web-ui/* && \
+    install -d /out && \
+    install -m 0755 solend solen /out/
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS web
 COPY --from=web-builder /rootfs/ /
-COPY --from=web-builder /build/target/x86_64-unknown-linux-gnu/release/solend /build/target/x86_64-unknown-linux-gnu/release/solen /usr/local/bin/
+COPY --from=web-builder /out/solend /out/solen /usr/local/bin/
 ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
     SOLEN_PORT=18245 TZ=Asia/Shanghai
 USER 65532:65532
@@ -59,7 +72,7 @@ ENTRYPOINT ["/usr/local/bin/solend"]
 # Keep unqualified builds headless, including Compose.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS headless
 COPY --from=headless-builder /rootfs/ /
-COPY --from=headless-builder /build/target/release/solend /build/target/release/solen /usr/local/bin/
+COPY --from=headless-builder /out/solend /out/solen /usr/local/bin/
 ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
     SOLEN_PORT=18245 TZ=Asia/Shanghai
 USER 65532:65532

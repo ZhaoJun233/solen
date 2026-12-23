@@ -258,6 +258,20 @@ jobs:
         run: >-
           bash deploy/scripts/ci-smoke.sh ${{ matrix.variant }}
           --expect-reminders ${{ matrix.reminders }} --expect-web-ui ${{ matrix.web }}
+          --expect-arch amd64
+
+  deploy-arm64:
+    name: linux-arm64 distroless (default)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build locked headless arm64 release
+        run: docker build --platform linux/arm64 --target headless -t solen:ci-smoke .
+      - name: Verify arm64 image, control plane, probes and idle RSS
+        run: bash deploy/scripts/ci-smoke.sh default --expect-arch arm64
 
   ledger:
     needs: deploy

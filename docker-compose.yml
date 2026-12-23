@@ -1,0 +1,76 @@
+# Solen v0.1.0 zero-build local stack (GHCR multi-arch image, headless default).
+#
+# First boot (one-time, no host compiler or hand-written config):
+#   export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+#   docker compose run --rm solen-init
+# Then start the read-only daemon and run CLI commands inside the container:
+#   docker compose up -d --wait
+#   docker compose exec solen solen doctor
+#
+# Compose creates a project-scoped default network for this stack; it never joins a
+# shared external network. The daemon publishes only on host loopback 127.0.0.1:${SOLEN_PORT}.
+services:
+  # One-shot bootstrap: same published image, entrypoint overridden to `solen`, UID 65532,
+  # dedicated writable config/data volumes. Excluded from `docker compose up` via profile.
+  solen-init:
+    image: ghcr.io/zhaojun233/solen:${SOLEN_VERSION:-v0.1.0}
+    profiles: ["init"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 128
+    tmpfs: ["/tmp:size=16m,noexec,nosuid"]
+    restart: "no"
+    entrypoint: ["/usr/local/bin/solen"]
+    command:
+      - init
+      - --non-interactive
+      - --owner
+      - cli-owner
+      - --config
+      - /etc/solen/config.toml
+      - --data-dir
+      - /data
+      - --bind-host
+      - 0.0.0.0
+      - --port
+      - "18245"
+    environment:
+      SOLEN_CONTROL_TOKEN: "${SOLEN_CONTROL_TOKEN:?export a rotated control token first (openssl rand -hex 32)}"
+      SOLEN_CONFIG: /etc/solen/config.toml
+      SOLEN_DATA_DIR: /data
+      SOLEN_BIND_HOST: 0.0.0.0
+      SOLEN_PORT: "18245"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+    volumes:
+      - solen-config:/etc/solen
+      - solen-data:/data
+  # Headless daemon: read-only rootfs and config volume, writable data volume for SQLite WAL
+  # and the 0700 run directory with the 0600 `run/solen.sock` UDS used by `solen doctor` / `solen backup` / `solen chat`.
+  solen:
+    image: ghcr.io/zhaojun233/solen:${SOLEN_VERSION:-v0.1.0}
+    user: "65532:65532"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 128
+    tmpfs: ["/tmp:size=16m,noexec,nosuid"]
+    environment:
+      SOLEN_CONTROL_TOKEN: "${SOLEN_CONTROL_TOKEN:?export a rotated control token first (openssl rand -hex 32)}"
+      SOLEN_CONFIG: /etc/solen/config.toml
+      SOLEN_DATA_DIR: /data
+      SOLEN_BIND_HOST: 0.0.0.0
+      SOLEN_PORT: "18245"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+    ports:
+      - "127.0.0.1:${SOLEN_PORT:-18245}:18245"
+    volumes:
+      - solen-config:/etc/solen:ro
+      - solen-data:/data
+volumes:
+  solen-config:
+  solen-data:
