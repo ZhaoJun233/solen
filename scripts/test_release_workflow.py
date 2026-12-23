@@ -183,17 +183,19 @@ class ReleaseWorkflowContract(unittest.TestCase):
 
     def test_job_permissions_are_least_privilege(self):
         self.assertEqual(set(self.jobs),
-                         {"validate", "build-static", "publish-release", "publish-ghcr", "ghcr-manifest"})
+                         {"validate", "build-static", "publish-release", "verify-ghcr",
+                          "publish-ghcr", "ghcr-manifest"})
         self.assertEqual(job_permissions(self.jobs["validate"]),
                          {"contents": "read", "actions": "read"})
         self.assertEqual(job_permissions(self.jobs["build-static"]), {"contents": "read"})
         self.assertEqual(job_permissions(self.jobs["publish-release"]), {"contents": "write"})
+        self.assertEqual(job_permissions(self.jobs["verify-ghcr"]), {"contents": "read"})
         self.assertEqual(job_permissions(self.jobs["publish-ghcr"]),
                          {"contents": "read", "packages": "write"})
         self.assertEqual(job_permissions(self.jobs["ghcr-manifest"]),
                          {"contents": "read", "packages": "write"})
         self.assertNotIn("id-token", self.raw)
-        for job_name in ("validate", "build-static"):
+        for job_name in ("validate", "build-static", "verify-ghcr"):
             self.assertNotIn("write", job_permissions(self.jobs[job_name]).values())
         writers = {
             job_name for job_name, job_lines in self.jobs.items()
@@ -202,19 +204,25 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertEqual(writers, {"publish-release", "publish-ghcr", "ghcr-manifest"})
 
     def test_publish_jobs_are_push_tag_only(self):
-        for job_name in ("publish-release", "ghcr-manifest"):
+        for job_name in ("publish-release", "publish-ghcr", "ghcr-manifest"):
             self.assertEqual(job_properties(self.jobs[job_name]).get("if"), PUSH_GUARD)
-        props = job_properties(self.jobs["publish-ghcr"])
-        self.assertNotIn("if", props)
         for step in job_steps(self.jobs["publish-ghcr"]):
-            name = step.get("name", "")
-            if name in ("Log in to GHCR", "Push headless image by digest",
-                        "Upload pushed image digest"):
-                self.assertEqual(step.get("if"), PUSH_GUARD, name)
-        self.assertEqual(self.raw.count("if: " + PUSH_GUARD), 5)
-        for job_name in ("publish-release", "ghcr-manifest"):
+            self.assertNotIn("if", step, step.get("name", ""))
+        self.assertEqual(self.raw.count("if: " + PUSH_GUARD), 3)
+        for job_name in ("publish-release", "publish-ghcr", "ghcr-manifest"):
             self.assertNotIn("workflow_dispatch", "\n".join(self.jobs[job_name]))
         self.assertEqual(self.raw.count("gh release create"), 1)
+
+    def test_verify_ghcr_is_dispatch_only_without_packages_write(self):
+        props = job_properties(self.jobs["verify-ghcr"])
+        self.assertEqual(props.get("if"), "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(props.get("needs"), "validate")
+        raw = "\n".join(self.jobs["verify-ghcr"])
+        for forbidden in ("packages:", "write", "docker login", "push=true",
+                          "ghcr-digest-", "upload-artifact"):
+            self.assertNotIn(forbidden, raw)
+        for step in job_steps(self.jobs["verify-ghcr"]):
+            self.assertNotIn("if", step, step.get("name", ""))
 
     def test_all_actions_pinned_to_matching_sha(self):
         refs = action_refs(self.raw)
@@ -377,9 +385,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertNotIn("--latest", raw)
         self.assertEqual(self.raw.count("> SHA256SUMS"), 1)
 
-    def test_ghcr_builds_native_headless_digests_and_manifest(self):
-        raw = "\n".join(self.jobs["publish-ghcr"])
-        self.assertIn("GHCR_IMAGE: ghcr.io/zhaojun233/solen", self.raw)
+    def assert_native_headless_matrix_and_verify(self, job_name):
+        raw = "\n".join(self.jobs[job_name])
         entries = {}
         for arch, platform, runner in re.findall(
                 r"(?m)^\s*- arch:\s*(\S+)\s*\n\s*platform:\s*(\S+)\s*\n\s*runner:\s*(\S+)\s*$",
@@ -395,6 +402,12 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn('[[ $identity == "65532:65532 ${PLATFORM}" ]]', raw)
         self.assertIn("(( size > 0 && size < 52428800 ))", raw)
         self.assertIn('--entrypoint "$binary" "$local_tag" --version', raw)
+        return raw
+
+    def test_ghcr_builds_native_headless_digests_and_manifest(self):
+        raw = self.assert_native_headless_matrix_and_verify("publish-ghcr")
+        self.assert_native_headless_matrix_and_verify("verify-ghcr")
+        self.assertIn("GHCR_IMAGE: ghcr.io/zhaojun233/solen", self.raw)
         self.assertIn("push-by-digest=true,name-canonical=true,push=true", raw)
         self.assertIn("--provenance=false --sbom=false", raw)
         self.assertIn("containerimage.digest", raw)

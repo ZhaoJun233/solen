@@ -82,19 +82,23 @@ export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
 # 3. Start the headless daemon on 127.0.0.1:18245
 ./solend --config ./config.toml &
 
+# Wait for /readyz before running online probes (avoids startup race in pasted scripts)
+for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18245/readyz > /dev/null 2>&1 && break; sleep 0.2; done
+curl -fsS http://127.0.0.1:18245/readyz > /dev/null
+
 # 4. Online diagnostics and status probes (loopback HTTP)
 ./solen doctor --config ./config.toml
 ./solen status --probe healthz
 ./solen status
 
-# 5. Online hot backup, explicit local-session rule, and local chat over the protected UDS socket
+# 5. Online hot backup (UDS), explicit local-session rule (loopback HTTP control plane), and local chat (UDS)
 ./solen backup --config ./config.toml --output "$PWD/solen-backup.db"
 ./solen rbac set --config ./config.toml --scope-key local:cli --principal-id cli-owner --role owner
 # ./solen chat --config ./config.toml --message "hello solen"
 ```
 
 - `solen chat` requires an upstream LLM provider: pass `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` to `solen init` and export `LLM_API_KEY`. Without a provider, `init`, `doctor`, `status`, `rbac`, and `backup` still work.
-- Online `solen doctor`, `backup`, `rbac`, and `chat` use the Linux UDS socket `<data_dir>/run/solen.sock` (mode `0700`/`0600`, same-UID `SO_PEERCRED`). On Windows or non-Linux hosts the online path is unavailable; use `solen chat --standalone` for the explicit offline zero-tool single-process mode.
+- Online `solen doctor`, `backup`, and `chat` use the Linux UDS socket `<data_dir>/run/solen.sock` (mode `0700`/`0600`, same-UID `SO_PEERCRED`). Online `solen rbac` talks to the loopback HTTP control plane (`/api/v1/access-rules`) using `SOLEN_CONTROL_TOKEN`. On Windows or non-Linux hosts the UDS path is unavailable; use `solen chat --standalone` for the explicit offline zero-tool single-process mode.
 
 ### Path B — GHCR image + root `docker-compose.yml` (Linux + Docker)
 

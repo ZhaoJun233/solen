@@ -81,19 +81,23 @@ export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
 # 3. 启动无头守护进程（监听 127.0.0.1:18245）
 ./solend --config ./config.toml &
 
+# 等待 /readyz 就绪后再执行在线探测（避免整段粘贴执行时的启动竞态）
+for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18245/readyz > /dev/null 2>&1 && break; sleep 0.2; done
+curl -fsS http://127.0.0.1:18245/readyz > /dev/null
+
 # 4. 在线诊断与状态探测（回环 HTTP）
 ./solen doctor --config ./config.toml
 ./solen status --probe healthz
 ./solen status
 
-# 5. 运行期热备份、显式本地会话规则，以及经受保护 UDS 的本地对话
+# 5. 运行期热备份（UDS）、显式本地会话规则（回环 HTTP 控制面），以及本地对话（UDS）
 ./solen backup --config ./config.toml --output "$PWD/solen-backup.db"
 ./solen rbac set --config ./config.toml --scope-key local:cli --principal-id cli-owner --role owner
 # ./solen chat --config ./config.toml --message "hello solen"
 ```
 
 - `solen chat` 需要上游 LLM 供应商：在 `solen init` 中追加 `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` 并导出 `LLM_API_KEY`；未配置供应商时 `init`、`doctor`、`status`、`rbac` 与 `backup` 仍可正常使用。
-- 在线 `solen doctor`、`backup`、`rbac` 与 `chat` 走 Linux UDS 套接字 `<data_dir>/run/solen.sock`（权限 `0700`/`0600`，同 UID `SO_PEERCRED` 校验）。Windows 或非 Linux 宿主不提供在线路径，请显式使用 `solen chat --standalone` 的离线零工具单进程模式。
+- 在线 `solen doctor`、`backup` 与 `chat` 走 Linux UDS 套接字 `<data_dir>/run/solen.sock`（权限 `0700`/`0600`，同 UID `SO_PEERCRED` 校验）；在线 `solen rbac` 通过回环 HTTP 控制面（`/api/v1/access-rules`）通信，需携带 `SOLEN_CONTROL_TOKEN`。Windows 或非 Linux 宿主不提供 UDS 在线路径，请显式使用 `solen chat --standalone` 的离线零工具单进程模式。
 
 ### 路径 B — GHCR 镜像 + 根目录 `docker-compose.yml`（Linux + Docker）
 

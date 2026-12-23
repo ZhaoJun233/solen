@@ -410,9 +410,57 @@ jobs:
           fi
           gh release create "$TAG" "${assets[@]}" "${flags[@]}"
 
-  publish-ghcr:
-    name: Build headless GHCR image (${{ matrix.arch }})
+  verify-ghcr:
+    name: Verify headless GHCR image build (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch'
     needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and verify native headless image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          local_tag="solen-release-ci:${ARCH}"
+          docker buildx build --platform "$PLATFORM" --target headless --load --tag "$local_tag" .
+          identity=$(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$local_tag")
+          [[ $identity == "65532:65532 ${PLATFORM}" ]] || { echo "unexpected image identity: $identity" >&2; exit 1; }
+          size=$(docker image inspect -f "{{.Size}}" "$local_tag")
+          (( size > 0 && size < 52428800 )) || { echo "headless image size out of range: $size" >&2; exit 1; }
+          for binary in /usr/local/bin/solend /usr/local/bin/solen; do
+            reported=$(docker run --rm --entrypoint "$binary" "$local_tag" --version)
+            actual=$(printf '%s\n' "$reported" | awk '{ print $NF }')
+            [[ $actual == "$VERSION" ]] || { echo "version mismatch from $binary: $reported (expected $VERSION)" >&2; exit 1; }
+          done
+          echo "GHCR_IMAGE_VERIFY arch=$ARCH platform=$PLATFORM size=$size user=65532:65532 version=$VERSION"
+
+  publish-ghcr:
+    name: Build and publish headless GHCR image (${{ matrix.arch }})
+    needs: validate
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     permissions:
@@ -438,7 +486,6 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GHCR_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
@@ -467,7 +514,6 @@ jobs:
           echo "GHCR_IMAGE_VERIFY arch=$ARCH platform=$PLATFORM size=$size user=65532:65532 version=$VERSION"
 
       - name: Push headless image by digest
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           ARCH: ${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
@@ -496,7 +542,6 @@ jobs:
           echo "GHCR_PUSHED arch=$ARCH digest=$digest"
 
       - name: Upload pushed image digest
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ghcr-digest-${{ matrix.arch }}
