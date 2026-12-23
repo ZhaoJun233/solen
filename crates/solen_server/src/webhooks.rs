@@ -1,14 +1,15 @@
 //! Webhook readiness, credential validation and supervised Feishu identity refresh.
-use super::ServerError;
+use super::{ServerError, shutdown_join};
 use crate::runtime::{EngineSink, require_credential};
 use aster_forge_logging::warn;
 use aster_forge_utils::time::TimeSource;
+use solen_channels::feishu::ws::FeishuWs;
 use solen_channels::{
     ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, feishu::SyntheticApi,
     media::GlobalMediaBudget,
 };
 use solen_core::{
-    config::FeishuConfig,
+    config::{FeishuConfig, FeishuConnectionMode},
     ports::{AccessRuleRepo, ReadinessProbe},
 };
 use solen_storage::SolenStorage;
@@ -24,6 +25,7 @@ pub(super) struct Binding<C> {
     sink: Arc<EngineSink>,
     shutdown: OnceLock<CancellationToken>,
     discover: bool,
+    pub ws: Option<Arc<FeishuWs>>,
 }
 impl<C: ReadinessProbe> ReadinessProbe for Binding<C> {
     fn component_name(&self) -> &'static str {
@@ -35,6 +37,7 @@ impl<C: ReadinessProbe> ReadinessProbe for Binding<C> {
             .is_some_and(|token| !token.is_cancelled())
             && self.sink.engine().is_some()
             && self.channel.is_ready()
+            && self.ws.as_ref().is_none_or(|ws| ws.is_ready())
     }
 }
 
@@ -45,6 +48,7 @@ impl<C> Binding<C> {
             sink,
             shutdown: OnceLock::new(),
             discover: false,
+            ws: None,
         }
     }
     pub fn activate(&self, shutdown: &CancellationToken) {
@@ -102,8 +106,13 @@ pub(super) async fn assemble(
     let channel = Arc::new(channel);
     // ControlPlaneState probes this binding directly; do not also probe it via the router.
     router.register_outbound("Feishu", channel.clone(), None);
-    router.register_webhook(channel.clone());
+    if config.mode == FeishuConnectionMode::Webhook {
+        router.register_webhook(channel.clone());
+    }
     let mut binding = Binding::new(channel, sink);
+    if config.mode == FeishuConnectionMode::LongConnection {
+        binding.ws = Some(Arc::new(FeishuWs::for_channel(&binding.channel)?));
+    }
     binding.discover = config.bot_open_id.is_none();
     Ok(Some(Arc::new(binding)))
 }
@@ -135,6 +144,34 @@ async fn refresh(channel: &FeishuChannel, shutdown: &CancellationToken) -> Optio
     }
 }
 
+/// Exclusive lifecycle boundary for the Feishu long-connection transport.
+///
+/// Constructed only when `FeishuConfig.mode == LongConnection`; the webhook path never
+/// starts it, and long-connection mode never mounts the HTTP webhook route. The task runs
+/// under its own child cancellation token and [`Self::stop`] cancels and joins it.
+pub(super) struct LongConnection {
+    shutdown: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl LongConnection {
+    /// Spawns the long-connection loop on a child of the runtime shutdown token.
+    pub fn start(client: &Arc<FeishuWs>, shutdown: &CancellationToken) -> Self {
+        let token = shutdown.child_token();
+        let handle = client.spawn(token.clone());
+        Self::new(token, handle)
+    }
+    fn new(shutdown: CancellationToken, handle: JoinHandle<()>) -> Self {
+        Self { shutdown, handle }
+    }
+
+    /// Cancels the child token and joins the transport task deterministically.
+    pub async fn stop(self) {
+        self.shutdown.cancel();
+        shutdown_join::observe_join(self.handle.await, "feishu_long_connection");
+    }
+}
+
 pub(super) struct Refresh {
     channel: Arc<FeishuChannel>,
     shutdown: CancellationToken,
@@ -154,5 +191,31 @@ impl Refresh {
                 self.delay = delay;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LongConnection;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn long_connection_stop_cancels_and_joins_task() {
+        let parent = CancellationToken::new();
+        let token = parent.child_token();
+        let task_token = token.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::clone(&finished);
+        let handle = tokio::spawn(async move {
+            task_token.cancelled().await;
+            task_flag.store(true, Ordering::Release);
+        });
+        let connection = LongConnection::new(token, handle);
+        connection.stop().await;
+        assert!(finished.load(Ordering::Acquire));
     }
 }

@@ -16,7 +16,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Ratchet only shrinks: growing fails, and entries at or below MAX_LINES must be removed.
 LEGACY_WHITELIST: dict[str, int] = {
     "crates/solen_channels/src/feishu/tests.rs": 1012,
-    "crates/solen_channels/src/onebot/mod.rs": 1058,
     "crates/solen_channels/src/qq_official/protocol.rs": 1062,
     "crates/solen_channels/src/qq_official/tests.rs": 2151,
     "crates/solen_channels/src/token_cache.rs": 1202,
@@ -24,8 +23,7 @@ LEGACY_WHITELIST: dict[str, int] = {
     "crates/solen_engine/src/tests/webhook.rs": 4011,
     "crates/solen_plugins/src/builtin/mod.rs": 1099,
     "crates/solen_providers/src/wire.rs": 1105,
-    "crates/solen_server/tests/e2e_phase3_onebot_memory_and_stability.rs": 1615,
-    "crates/solen_server/tests/e2e_phase3b_feishu.rs": 1811,
+    "crates/solen_server/tests/e2e_phase3_onebot_memory_and_stability.rs": 1607,
     "crates/solen_storage/src/lib.rs": 2175,
 }
 

@@ -1,9 +1,11 @@
 //! Feishu v2 callback, actor-side enrichment and conversation-bound delivery.
 mod crypto;
+pub mod pbbp2;
 mod protocol;
 mod replay;
 #[cfg(test)]
 mod tests;
+pub mod ws;
 use crate::{
     ImageFetchError, ImageFetchPort, ImageFetcher, cancelled,
     endpoint_policy::{Endpoint, Purpose},
@@ -17,7 +19,7 @@ use replay::NonceReplayCache;
 use serde_json::{Value, json};
 use solen_core::{
     channel::ChannelKind,
-    config::FeishuConfig,
+    config::{FeishuConfig, FeishuConnectionMode},
     content::{BoundedImage, ContentBlock},
     error::{ErrorKind, SolenError},
     ports::{
@@ -39,6 +41,10 @@ use url::Url;
 /// In-process transport for synthetic integration fixtures. No endpoint override is exposed.
 #[doc(hidden)]
 pub trait SyntheticApi: ImageFetchPort {
+    #[cfg(any(test, feature = "test-support"))]
+    fn discovery_port(&self) -> Option<u16> {
+        None
+    }
     /// Simulate a Feishu API response for a validated relative path.
     fn respond<'a>(
         &'a self,
@@ -146,6 +152,38 @@ struct Verified {
     payload: Value,
     nonce: Option<(i64, String)>,
 }
+/// Transport-independent verdict for an admitted `Feishu` event payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventVerdict {
+    /// Persistent dedup recorded the event and the engine mailbox accepted it.
+    Accepted,
+    /// Event or one of its atomic alias keys was already admitted.
+    Duplicate,
+    /// Valid event intentionally ignored (non-message type, filtered sender, or policy denial).
+    Ignored {
+        /// Stable machine-readable reason shared with the HTTP `msg` reply.
+        reason: &'static str,
+    },
+}
+impl EventVerdict {
+    /// Reply label shared by the webhook JSON body and the long-connection ACK payload.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Duplicate => "duplicate",
+            Self::Ignored { reason } => reason,
+        }
+    }
+}
+/// Transport-independent admission failure; callers map it to `400` or retryable `5xx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventRejection {
+    /// Structurally invalid event payload (`400` on the webhook transport).
+    Malformed,
+    /// Mailbox busy, engine closing, storage failure, or caller-enforced timeout (`5xx`/ACK `500`).
+    Retryable,
+}
 impl FeishuChannel {
     /// # Errors
     /// Rejects missing app credentials, ambiguous verification modes or untrusted endpoints.
@@ -165,10 +203,12 @@ impl FeishuChannel {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(denied)?;
-        if config.encrypt_key_ref.is_some() == config.allow_unencrypted_verification_token
-            || (config.encrypt_key_ref.is_none() && config.verification_token_ref.is_none())
-            || config.bot_open_id.as_ref().is_some_and(|id| !safe(id))
-        {
+        // Long-connection mode authenticates through app credentials; webhook verification
+        // material stays optional and is never consulted by the WS transport.
+        let webhook_credentials = config.mode == FeishuConnectionMode::LongConnection
+            || (config.encrypt_key_ref.is_some() != config.allow_unencrypted_verification_token
+                && (config.encrypt_key_ref.is_some() || config.verification_token_ref.is_some()));
+        if !webhook_credentials || config.bot_open_id.as_ref().is_some_and(|id| !safe(id)) {
             return Err(denied());
         }
         let tokens = SingleflightTokenCache::new(
@@ -302,10 +342,7 @@ impl FeishuChannel {
                 nonce: None,
             });
         }
-        if payload.get("schema").and_then(Value::as_str) != Some("2.0")
-            || payload.pointer("/header/app_id").and_then(Value::as_str)
-                != self.config.app_id.as_deref()
-        {
+        if !self.matches_application(&payload) {
             return Err(unauthorized);
         }
         Ok(Verified { payload, nonce })
@@ -336,41 +373,65 @@ impl FeishuChannel {
         } else {
             None
         };
-        let bot = self.config.bot_open_id.clone().or_else(|| {
+        let msg = match self.admit_event(&payload).await {
+            Ok(verdict) => verdict.label(),
+            Err(EventRejection::Malformed) => return Err(Status::BadRequest),
+            Err(EventRejection::Retryable) => return Err(Status::ServiceUnavailable),
+        };
+        if let Some(ticket) = ticket {
+            ticket.accept();
+        }
+        Ok(ok(msg))
+    }
+    fn resolved_bot(&self) -> Option<String> {
+        self.config.bot_open_id.clone().or_else(|| {
             self.bot
                 .lock()
                 .ok()?
                 .as_ref()
                 .filter(|(_, until)| self.now() < *until)
                 .map(|(id, _)| id.clone())
-        });
-        let msg =
-            match protocol::inbound(&payload, bot.as_deref(), self.config.max_images_per_message) {
-                Err(reason) => reason,
-                Ok((mut req, binding)) => {
-                    req.on_admitted = Some(Arc::new(Commit(
-                        self.bindings.clone(),
-                        req.message.conversation_key.as_str().to_owned(),
-                        req.message
-                            .platform_msg_id
-                            .clone()
-                            .ok_or(Status::BadRequest)?,
-                        binding,
-                    )));
-                    match self.deps.ingress.admit_webhook(req).await {
-                        Ok(Admission::Accepted) => "accepted",
-                        Ok(Admission::Duplicate) => "duplicate",
-                        Ok(Admission::Ignored { .. }) => "ignored",
-                        Ok(Admission::Busy { .. } | Admission::Closing) | Err(_) => {
-                            return Err(Status::ServiceUnavailable);
-                        }
-                    }
-                }
+        })
+    }
+    /// Shared transport-independent event admission used by webhook callbacks and the
+    /// long-connection transport: parse `payload`, register the binding commit hook, and
+    /// delegate dedup and mailbox enqueue to [`InboundDispatchPort::admit_webhook`].
+    ///
+    /// Callers authenticate first, wrap this call in their own deadline (mapping a timeout to
+    /// [`EventRejection::Retryable`]), and retry only transient failures.
+    ///
+    /// # Errors
+    /// Returns [`EventRejection::Malformed`] for a payload missing its message id and
+    /// [`EventRejection::Retryable`] for busy, closing, storage or internal failures.
+    pub async fn admit_event(&self, payload: &Value) -> Result<EventVerdict, EventRejection> {
+        let bot = self.resolved_bot();
+        let (mut req, binding) =
+            match protocol::inbound(payload, bot.as_deref(), self.config.max_images_per_message) {
+                Ok(pair) => pair,
+                Err(reason) => return Ok(EventVerdict::Ignored { reason }),
             };
-        if let Some(ticket) = ticket {
-            ticket.accept();
+        let Some(msg_id) = req.message.platform_msg_id.clone() else {
+            return Err(EventRejection::Malformed);
+        };
+        req.on_admitted = Some(Arc::new(Commit(
+            self.bindings.clone(),
+            req.message.conversation_key.as_str().to_owned(),
+            msg_id,
+            binding,
+        )));
+        match self.deps.ingress.admit_webhook(req).await {
+            Ok(Admission::Accepted) => Ok(EventVerdict::Accepted),
+            Ok(Admission::Duplicate) => Ok(EventVerdict::Duplicate),
+            Ok(Admission::Ignored { .. }) => Ok(EventVerdict::Ignored { reason: "ignored" }),
+            Ok(Admission::Busy { .. } | Admission::Closing) | Err(_) => {
+                Err(EventRejection::Retryable)
+            }
         }
-        Ok(ok(msg))
+    }
+    fn matches_application(&self, payload: &Value) -> bool {
+        payload.get("schema").and_then(Value::as_str) == Some("2.0")
+            && payload.pointer("/header/app_id").and_then(Value::as_str)
+                == self.config.app_id.as_deref()
     }
     fn binding(&self, key: &str, id: &str) -> Result<Binding, SolenError> {
         self.bindings
@@ -590,9 +651,25 @@ impl FeishuChannel {
                     )
                     .await
                 {
-                    Ok(v) => protocol::preview(&v, &parent, &binding.chat),
+                    Ok(v) => {
+                        let preview = protocol::preview(&v, &parent, &binding.chat);
+                        if preview.is_none() {
+                            aster_forge_logging::debug!(
+                                event = "feishu_quote_preview_unavailable",
+                                "quote preview omitted: missing, deleted, foreign-chat or unsupported content"
+                            );
+                        }
+                        preview
+                    }
                     Err(err) if err.kind() == ErrorKind::Cancelled => return Err(err),
-                    Err(_) => None,
+                    Err(err) => {
+                        aster_forge_logging::warn!(
+                            event = "feishu_quote_preview_failed",
+                            error_kind = err.kind().as_str(),
+                            "quote preview fetch failed; continuing without preview"
+                        );
+                        None
+                    }
                 }
             } else {
                 None
@@ -794,3 +871,6 @@ impl ChannelOutboundPort for FeishuChannel {
         })
     }
 }
+
+#[cfg(test)]
+mod ingress_tests;

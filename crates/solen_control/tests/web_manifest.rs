@@ -344,7 +344,17 @@ fn create_file_symlink(target: &Path, link: &Path) {
 
 #[cfg(windows)]
 fn create_file_symlink(target: &Path, link: &Path) {
-    std::os::windows::fs::symlink_file(target, link).expect("symlink");
+    // Restricted Windows test processes may need a pre-created relative symlink fixture.
+    if let Some(fixture) = std::env::var_os("SOLEN_TEST_WEB_SYMLINK") {
+        fs::hard_link(fixture, link).expect("link symlink fixture");
+    } else {
+        std::os::windows::fs::symlink_file(target, link).expect("symlink");
+    }
+    assert!(link.is_symlink());
+    assert_eq!(
+        fs::canonicalize(link).expect("link"),
+        fs::canonicalize(target).expect("target")
+    );
 }
 
 #[test]

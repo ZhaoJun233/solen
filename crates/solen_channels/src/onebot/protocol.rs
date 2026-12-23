@@ -6,6 +6,8 @@ use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
 use solen_core::policy::ChatVisibility;
 
+use super::envelope::validate_onebot_api_envelope;
+
 /// Normalized `OneBot` v11 message segment extracted from either array or CQ-code payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneBotSegment {
@@ -156,53 +158,73 @@ pub struct OneBotApiResponse {
 pub enum OneBotFrame {
     /// Inbound user/group message event.
     Message(OneBotMessageEvent),
-    /// Heartbeat or lifecycle meta event.
+    /// Valid heartbeat or lifecycle meta event.
     Meta(OneBotMetaEvent),
-    /// Correlated response to a `WebSocket` API action request.
+    /// Correlated response whose envelope passed Fail-Closed validation.
     ApiResponse(OneBotApiResponse),
-    /// Non-message, notice, request, or unrecognized/malformed frame safely ignored.
-    Ignored,
+    /// Structurally complete correlated response rejected by Fail-Closed envelope rules
+    /// (unexpected status or non-zero `retcode`); still valid protocol traffic for liveness.
+    ApiFailure {
+        /// Correlation token recovered from `echo` so the waiting caller fails immediately.
+        echo: String,
+        /// Safe validation detail (never contains raw payloads or secrets).
+        detail: String,
+    },
+    /// Correlated response missing required envelope fields (malformed bad frame).
+    InvalidApiResponse {
+        /// Correlation token recovered from `echo` so the waiting caller fails immediately.
+        echo: String,
+        /// Safe validation detail (never contains raw payloads or secrets).
+        detail: String,
+    },
+    /// Structurally valid non-message protocol frame (`notice`, `request`, etc.).
+    NonMessage,
+    /// Malformed JSON, wrong shape, or invalid message/envelope frame.
+    Malformed,
 }
 
 /// Parses a raw UTF-8 `OneBot` v11 JSON frame safely without ever panicking.
 #[must_use]
 pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return OneBotFrame::Ignored;
+        return OneBotFrame::Malformed;
     };
     let Some(obj) = value.as_object() else {
-        return OneBotFrame::Ignored;
+        return OneBotFrame::Malformed;
     };
 
-    // Correlated WebSocket API action response carries `echo` + `retcode`.
-    if let Some(echo) = obj.get("echo").and_then(json_scalar_to_string)
-        && !echo.is_empty()
-        && obj.contains_key("retcode")
+    if let Some(post_type) = obj.get("post_type").and_then(Value::as_str) {
+        return match post_type {
+            "meta_event" => parse_meta_event(obj),
+            "message" => {
+                parse_message_event(obj).map_or(OneBotFrame::Malformed, OneBotFrame::Message)
+            }
+            _ => OneBotFrame::NonMessage,
+        };
+    }
+
+    // Correlated WebSocket API action response is detected by non-empty `echo`.
+    if let Some(echo) = obj
+        .get("echo")
+        .and_then(json_scalar_to_string)
+        .filter(|token| !token.is_empty())
     {
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("failed")
-            .to_owned();
-        let retcode = obj.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
-        let data = obj.get("data").cloned().unwrap_or(Value::Null);
-        return OneBotFrame::ApiResponse(OneBotApiResponse {
-            echo,
-            status,
-            retcode,
-            data,
-        });
+        return match validate_onebot_api_envelope("ws", &value) {
+            Ok(resp) => OneBotFrame::ApiResponse(resp),
+            Err(err) => {
+                let detail = err.to_string();
+                let complete = obj.get("status").and_then(Value::as_str).is_some()
+                    && obj.get("retcode").and_then(Value::as_i64).is_some();
+                if complete {
+                    OneBotFrame::ApiFailure { echo, detail }
+                } else {
+                    OneBotFrame::InvalidApiResponse { echo, detail }
+                }
+            }
+        };
     }
 
-    let Some(post_type) = obj.get("post_type").and_then(Value::as_str) else {
-        return OneBotFrame::Ignored;
-    };
-
-    match post_type {
-        "meta_event" => parse_meta_event(obj),
-        "message" => parse_message_event(obj).map_or(OneBotFrame::Ignored, OneBotFrame::Message),
-        _ => OneBotFrame::Ignored,
-    }
+    OneBotFrame::Malformed
 }
 
 fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
@@ -513,10 +535,7 @@ pub fn resolve_outbound_target(
         let group_id = parse_positive_id(id_str, "group_id")?;
         return Ok(("send_group_msg", "group_id", group_id));
     }
-    if let Some(id_str) = raw
-        .strip_prefix("dm:")
-        .or_else(|| raw.strip_prefix("private:"))
-    {
+    if let Some(id_str) = raw.strip_prefix("dm:") {
         let user_id = parse_positive_id(id_str, "user_id")?;
         return Ok(("send_private_msg", "user_id", user_id));
     }
@@ -555,7 +574,7 @@ pub fn encode_outbound_segments(reply_to_message_id: Option<&str>, text: &str) -
     Value::Array(segs)
 }
 
-fn json_scalar_to_string(value: &Value) -> Option<String> {
+pub(super) fn json_scalar_to_string(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -666,11 +685,17 @@ mod tests {
     }
 
     #[test]
-    fn safely_ignores_malformed_and_unknown_frames_and_rejects_official_targets() {
-        assert_eq!(parse_onebot_frame("{not-json"), OneBotFrame::Ignored);
+    fn safely_classifies_malformed_non_message_and_invalid_envelope_frames() {
+        assert_eq!(parse_onebot_frame("{not-json"), OneBotFrame::Malformed);
+        assert_eq!(parse_onebot_frame("{}"), OneBotFrame::Malformed);
+        assert_eq!(parse_onebot_frame("[]"), OneBotFrame::Malformed);
+        assert_eq!(
+            parse_onebot_frame(r#"{"post_type":"message","message_type":"group"}"#),
+            OneBotFrame::Malformed
+        );
         assert_eq!(
             parse_onebot_frame(r#"{"post_type":"notice","notice_type":"group_increase"}"#),
-            OneBotFrame::Ignored
+            OneBotFrame::NonMessage
         );
         assert!(matches!(
             parse_onebot_frame(
@@ -684,9 +709,35 @@ mod tests {
             ),
             OneBotFrame::ApiResponse(_)
         ));
+        for invalid in [
+            r#"{"echo":"req-1","status":"ok"}"#,
+            r#"{"echo":"req-1","retcode":0}"#,
+            r#"{"echo":"req-1","status":"ok","retcode":"0"}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_onebot_frame(invalid),
+                    OneBotFrame::InvalidApiResponse { .. }
+                ),
+                "must reject malformed envelope: {invalid}"
+            );
+        }
+        for failed in [
+            r#"{"echo":"req-1","status":"failed","retcode":0}"#,
+            r#"{"echo":"req-1","status":"async","retcode":0}"#,
+            r#"{"echo":"req-1","status":"ok","retcode":1}"#,
+            r#"{"echo":"req-1","status":"ok","retcode":-1}"#,
+        ] {
+            assert!(
+                matches!(parse_onebot_frame(failed), OneBotFrame::ApiFailure { .. }),
+                "must reject failed envelope: {failed}"
+            );
+        }
 
         let official = ConversationKey::parse("official:group:10001").expect("official key");
         assert!(resolve_outbound_target(&official).is_err());
+        let foreign = ConversationKey::parse("feishu:dm:10001").expect("foreign key");
+        assert!(resolve_outbound_target(&foreign).is_err());
 
         let group = ConversationKey::parse("group:10001").expect("group key");
         assert_eq!(

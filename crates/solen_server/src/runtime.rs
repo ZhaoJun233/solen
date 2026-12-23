@@ -23,7 +23,7 @@ use solen_control::{ControlPlaneState, build_router};
 use solen_core::channel::ChannelKind;
 #[cfg(feature = "web-ui")]
 use solen_core::config::ConfigError;
-use solen_core::config::{OneBotConnectionMode, PortPolicy, SolenConfig};
+use solen_core::config::{FeishuConnectionMode, OneBotConnectionMode, PortPolicy, SolenConfig};
 use solen_core::error::SolenError;
 #[cfg(feature = "reminders")]
 use solen_core::ports::ReminderStorePort;
@@ -235,6 +235,7 @@ pub(crate) async fn prepare(
     if let Some(binding) = hooks.qq {
         binding.activate(&shutdown_token);
     }
+    let feishu_ws = hooks.feishu.as_ref().and_then(|binding| binding.ws.clone());
     let bot_refresh = if let Some(binding) = hooks.feishu {
         binding.start(&shutdown_token).await
     } else {
@@ -263,6 +264,7 @@ pub(crate) async fn prepare(
         #[cfg(feature = "reminders")]
         reminder_task: reminders.task,
         bot_refresh,
+        feishu_ws,
         onebot_channel,
         onebot_forward_task,
         budget_pruner: pruner,
@@ -358,11 +360,15 @@ async fn start_local_ipc_or_abort(
 
 #[cfg(feature = "web-ui")]
 fn validate_web_ui_mounts(config: &SolenConfig) -> Result<(), ConfigError> {
-    for path in [
-        config.channels.feishu.webhook_path.as_str(),
+    let feishu_webhook = config.channels.feishu.mode == FeishuConnectionMode::Webhook;
+    let mut paths = vec![
         config.channels.qq_official.webhook_path.as_str(),
         config.channels.onebot_v11.reverse_ws_path.as_str(),
-    ] {
+    ];
+    if feishu_webhook {
+        paths.push(config.channels.feishu.webhook_path.as_str());
+    }
+    for path in paths {
         if solen_control::web_ui_mount_conflict(path) {
             return Err(ConfigError::InvalidChannelSetting {
                 detail: "channel mount path conflicts with embedded web UI".to_owned(),
@@ -610,7 +616,9 @@ async fn setup_http_plane(
     if let Some(binding) = &hooks.qq {
         state = state.with_webhook(binding.channel.clone())?;
     }
-    if let Some(binding) = &hooks.feishu {
+    if let Some(binding) = &hooks.feishu
+        && config.channels.feishu.mode == FeishuConnectionMode::Webhook
+    {
         state = state.with_webhook(binding.channel.clone())?;
     }
     let listener = bind_tcp_listener(config.server.socket_addr()?)?;
@@ -726,30 +734,29 @@ fn build_http_runtime(
         .with_control_admin(Arc::new(facade));
     let router = build_router(control_state.clone(), metrics);
     let ready_flag = control_state.clone();
-    let runtime = builder
-        .component(try_runtime_component_with_shutdown(
-            move |shutdown: CancellationToken| -> io::Result<RuntimeServiceComponent<HttpServiceFuture>> {
-                let stop = shutdown.clone();
-                let service: HttpServiceFuture = Box::pin(async move {
-                    axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(async move {
-                        stop.cancelled().await;
-                        ready_flag.stop_channel_ingress();
-                    })
-                    .await
-                });
-                Ok(RuntimeServiceComponent::new(
-                    "http",
-                    RuntimeComponentKind::Core,
-                    service,
-                    shutdown,
-                    || async {},
-                ))
-            },
-        ))?
-        .build()?;
+    let builder = builder.component(try_runtime_component_with_shutdown(
+        move |shutdown: CancellationToken| -> io::Result<RuntimeServiceComponent<HttpServiceFuture>> {
+            let stop = shutdown.clone();
+            let service: HttpServiceFuture = Box::pin(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    stop.cancelled().await;
+                    ready_flag.stop_channel_ingress();
+                })
+                .await
+            });
+            Ok(RuntimeServiceComponent::new(
+                "http",
+                RuntimeComponentKind::Core,
+                service,
+                shutdown,
+                || async {},
+            ))
+        },
+    ))?;
+    let runtime = builder.build()?;
     Ok((runtime, shutdown_token, control_state))
 }

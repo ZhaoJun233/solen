@@ -237,7 +237,7 @@ pub trait ImageFetchPort: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopbackMode {
     Deny,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     AllowForTest,
 }
 
@@ -290,7 +290,7 @@ impl ImageFetcher {
     }
 
     /// Test-only hook permitting loopback targets against local mock image servers.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) const fn with_allow_loopback_for_test(mut self) -> Self {
         self.loopback_mode = LoopbackMode::AllowForTest;
@@ -448,7 +448,7 @@ impl ImageFetcher {
     fn validate_ip(&self, ip: IpAddr) -> Result<(), ImageFetchError> {
         match self.loopback_mode {
             LoopbackMode::Deny => Ok(validate_public_ip(ip)?),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             LoopbackMode::AllowForTest => {
                 if ip.is_loopback() {
                     Ok(())

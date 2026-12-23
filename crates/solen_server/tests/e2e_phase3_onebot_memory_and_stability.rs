@@ -56,14 +56,8 @@ impl solen_core::ports::InboundDispatchPort for CaptureWs {
 
 fn ws_message(id: i64, message: impl Into<Value>) -> ClientWsMsg {
     let message = message.into();
-    ClientWsMsg::Text(
-        json!({
-            "post_type":"message", "message_type":"private", "self_id":10000,
-            "user_id":id, "message_id":id, "message":message
-        })
-        .to_string()
-        .into(),
-    )
+    let payload = json!({"post_type":"message","message_type":"private","self_id":10000,"user_id":id,"message_id":id,"message":message});
+    ClientWsMsg::Text(payload.to_string().into())
 }
 
 async fn exchange_quote<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -333,21 +327,8 @@ fn test_storage_options() -> StorageOpenOptions {
 }
 
 fn openai_sse_reply(text: &str) -> String {
-    let chunk = json!({
-        "id": "chatcmpl-p3",
-        "object": "chat.completion.chunk",
-        "choices": [{
-            "index": 0,
-            "delta": { "role": "assistant", "content": text },
-            "finish_reason": null
-        }]
-    });
-    let done = json!({
-        "id": "chatcmpl-p3",
-        "object": "chat.completion.chunk",
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
-        "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
-    });
+    let chunk = json!({"id":"chatcmpl-p3","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]});
+    let done = json!({"id":"chatcmpl-p3","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8}});
     format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
 }
 
@@ -497,16 +478,13 @@ async fn spawn_mock_onebot_http(
                 async move {
                     count.fetch_add(1, Ordering::AcqRel);
                     let id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
-                    Json(json!({
-                        "status":"ok",
-                        "retcode":0,
-                        "data":{
-                            "message_id": id,
-                            "message":[{"type":"text","data":{"text":"original quoted question"}}]
-                        }
-                    }))
+                    Json(json!({"status":"ok","retcode":0,"data":{"message_id":id,"message":[{"type":"text","data":{"text":"original quoted question"}}]}}))
                 }
             }),
+        )
+        .route(
+            "/bad_envelope",
+            post(|| async { Json(json!({"status":"ok","data":{}})) }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -652,13 +630,7 @@ async fn drive_reverse_ws_message_roundtrip(
         .await
         .expect("authorized reverse ws");
 
-    let heartbeat = json!({
-        "post_type": "meta_event",
-        "meta_event_type": "heartbeat",
-        "self_id": 10000,
-        "interval": 5000,
-        "status": {"online": true}
-    });
+    let heartbeat = json!({"post_type":"meta_event","meta_event_type":"heartbeat","self_id":10000,"interval":5000,"status":{"online":true}});
     ws_client
         .send(ClientWsMsg::Text(heartbeat.to_string().into()))
         .await
@@ -671,30 +643,10 @@ async fn drive_reverse_ws_message_roundtrip(
         .expect("readyz");
     assert_eq!(ready_res.status(), StatusCode::OK);
 
-    let msg_event = json!({
-        "post_type": "message",
-        "message_type": "group",
-        "self_id": 10000,
-        "group_id": 10001,
-        "user_id": 10002,
-        "message_id": 5501,
-        "sender": {"nickname": "MemberA"},
-        "message": [
-            {"type": "reply", "data": {"id": "5500"}},
-            {"type": "at", "data": {"qq": "10000"}},
-            {"type": "text", "data": {"text": " explain this"}},
-            {"type": "image", "data": {"url": "http://169.254.169.254/latest/meta-data/"}}
-        ]
-    });
-    let self_echo = json!({
-        "post_type": "message",
-        "message_type": "group",
-        "self_id": 10000,
-        "group_id": 10001,
-        "user_id": 10000,
-        "message_id": 5502,
-        "message": "self echo"
-    });
+    let msg_event = json!({"post_type":"message","message_type":"group","self_id":10000,"group_id":10001,"user_id":10002,"message_id":5501,"sender":{"nickname":"MemberA"},
+        "message":[{"type":"reply","data":{"id":"5500"}},{"type":"at","data":{"qq":"10000"}},{"type":"text","data":{"text":" explain this"}},
+        {"type":"image","data":{"url":"http://169.254.169.254/latest/meta-data/"}}]});
+    let self_echo = json!({"post_type":"message","message_type":"group","self_id":10000,"group_id":10001,"user_id":10000,"message_id":5502,"message":"self echo"});
     for payload in [&msg_event, &msg_event, &self_echo] {
         ws_client
             .send(ClientWsMsg::Text(payload.to_string().into()))
@@ -762,6 +714,7 @@ async fn e2e_onebot_reverse_ws_auth_quote_ssrf_chunking_dedup_self_loop_and_asse
     let addr = server.local_addr();
     let shutdown = server.shutdown_token();
     let onebot = Arc::clone(server.onebot_channel().expect("onebot enabled"));
+    let engine = server.engine().clone();
     let run_handle = tokio::spawn(async move { server.run().await });
 
     verify_assets_guard_and_unauth_ws(addr).await;
@@ -778,6 +731,45 @@ async fn e2e_onebot_reverse_ws_auth_quote_ssrf_chunking_dedup_self_loop_and_asse
         .to_string();
     assert!(llm_payload.contains("original quoted question"));
     assert!(llm_payload.contains("blocked_by_ssrf_policy"));
+
+    // Non-mention group message is suppressed with zero reply and zero added LLM requests.
+    let ambient = InboundMessage {
+        channel: ChannelKind::QqPrivate,
+        conversation_key: ConversationKey::parse("group:10001").expect("group key"),
+        event_id: "onebot:msg:5999".to_owned(),
+        platform_msg_id: Some("5999".to_owned()),
+        sender_id: "10002".to_owned(),
+        sender_name: "MemberB".to_owned(),
+        visibility: ChatVisibility::Group,
+        mentions_bot: false,
+        blocks: vec![ContentBlock::Text {
+            text: "ambient-no-mention-10001".to_owned(),
+        }],
+        model_alias: None,
+    };
+    let ambient_outcome = engine
+        .handle_message(ambient, None, None)
+        .await
+        .expect("ambient turn");
+    assert_eq!(
+        ambient_outcome,
+        TurnOutcome::Suppressed(PacingDecision::SuppressedPacing)
+    );
+    assert_eq!(
+        llm_state.requests.lock().expect("lock").len(),
+        1,
+        "non-mention group message must add zero LLM requests"
+    );
+    assert_eq!(
+        sent_http.lock().expect("lock").len(),
+        2,
+        "non-mention group message must not produce outbound replies"
+    );
+    let envelope_err = onebot
+        .call_action("bad_envelope", json!({}))
+        .await
+        .expect_err("missing retcode envelope must fail closed");
+    assert_eq!(envelope_err.kind(), ErrorKind::Permanent);
 
     shutdown.cancel();
     run_handle.await.expect("join").expect("clean shutdown");

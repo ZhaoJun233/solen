@@ -116,6 +116,7 @@ pub struct PreparedServer {
     reminder_dispatcher: Option<Arc<ReminderDispatcher>>,
     #[cfg(feature = "reminders")]
     reminder_task: Option<(CancellationToken, JoinHandle<()>)>,
+    feishu_ws: Option<Arc<solen_channels::feishu::ws::FeishuWs>>,
     bot_refresh: Option<webhooks::Refresh>,
     onebot_channel: Option<Arc<OneBotV11Channel>>,
     onebot_forward_task: Option<(CancellationToken, JoinHandle<()>)>,
@@ -190,6 +191,9 @@ impl PreparedServer {
     pub async fn run(self) -> Result<(), ServerError> {
         let control_state = self.control_state;
         let refresh = self.bot_refresh.map(webhooks::Refresh::spawn);
+        let connection = self
+            .feishu_ws
+            .map(|client| webhooks::LongConnection::start(&client, &self.shutdown_token));
         let run_result = self.runtime.run().await;
         let shutdown_started = tokio::time::Instant::now();
         self.shutdown_token.cancel();
@@ -200,6 +204,9 @@ impl PreparedServer {
         control_state.mark_ready(ReadinessState::NotReady);
         // Release webhook adapters stuck in first-permission reads before draining leases.
         self.engine.cancel_admission();
+        if let Some(connection) = connection {
+            connection.stop().await;
+        }
         control_state.drain_channel_ingress().await;
         self.reload.drain().await;
 

@@ -609,6 +609,7 @@ async fn live_mute_while_waiting_prevents_qq_image_download() {
     let dir = TempDir::new().expect("dir");
     let mut c = config(&dir);
     c.engine.max_inflight_turns = 1;
+    c.engine.actor_idle_evict_secs = 0;
     let p = Arc::new(Platform::default());
     let first = model(&mut c, p.clone()).await;
     first.abort();
@@ -649,11 +650,18 @@ async fn live_mute_while_waiting_prevents_qq_image_download() {
         .expect("touch");
     let base = format!("http://{}", server.local_addr());
     let stop = server.shutdown_token();
+    let engine = server.engine().clone();
     let run = tokio::spawn(server.run());
     DM.ack(&base).await;
     wait(&p.paused).await;
     GROUP.ack(&base).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    timeout(Duration::from_secs(5), async {
+        while engine.active_actor_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both conversations registered");
     assert_eq!(p.images.load(Ordering::Acquire), 0);
     store
         .set_muted(&key(GROUP_KEY), MuteState::Muted)
@@ -661,6 +669,16 @@ async fn live_mute_while_waiting_prevents_qq_image_download() {
         .expect("mute");
     drop(store);
     p.resume.notify_one();
+    timeout(Duration::from_secs(5), async {
+        while engine.active_actor_count() > 0 {
+            let _ = engine.reap_idle_actors().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both turns settled before shutdown");
+    assert_eq!(p.images.load(Ordering::Acquire), 0);
+    assert_eq!(p.prompts.lock().expect("prompts").len(), 1);
     stop.cancel();
     timeout(Duration::from_secs(5), run)
         .await

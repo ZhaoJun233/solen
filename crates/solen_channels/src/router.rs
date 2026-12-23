@@ -87,8 +87,7 @@ impl ChannelRouter {
             Some(ChannelKind::Local)
         } else if raw.starts_with("feishu:") {
             Some(ChannelKind::Feishu)
-        } else if raw.starts_with("group:") || raw.starts_with("dm:") || raw.starts_with("private:")
-        {
+        } else if raw.starts_with("group:") || raw.starts_with("dm:") {
             Some(ChannelKind::QqPrivate)
         } else {
             None
