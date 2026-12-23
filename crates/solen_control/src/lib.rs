@@ -546,7 +546,7 @@ mod tests {
             flag: AtomicBool::new(true),
         });
         let state = ControlPlaneState::with_probes(
-            "0.1.0-alpha.1",
+            "0.1.0",
             Arc::new(SystemClock),
             vec![
                 Arc::clone(&db_probe) as Arc<dyn ReadinessProbe>,
@@ -690,7 +690,7 @@ mod tests {
             disconnected: AtomicBool::new(false),
         });
         let shutdown = CancellationToken::new();
-        let state = ControlPlaneState::new("0.1.0-alpha.1", Arc::new(SystemClock))
+        let state = ControlPlaneState::new("0.1.0", Arc::new(SystemClock))
             .with_reverse_ws(Arc::clone(&mock_ws) as Arc<dyn ReverseWsIngressPort>)
             .with_shutdown_token(shutdown.clone());
         let metrics = MetricsProvider::builder()

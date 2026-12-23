@@ -5,21 +5,21 @@ import { createStatusPoller } from '../../src/composables/useStatusPoller';
 const HEALTH_DTO = {
   status: 'ok',
   service: 'solend',
-  version: '0.1.0-alpha.1',
+  version: '0.1.0',
   timestamp_unix: 1_766_140_000,
 };
 
 const READY_DTO = {
   status: 'ready',
   service: 'solend',
-  version: '0.1.0-alpha.1',
+  version: '0.1.0',
   timestamp_unix: 1_766_140_000,
   components: { storage: true },
 };
 
 const STATUS_DTO = {
   service: 'solend',
-  version: '0.1.0-alpha.1',
+  version: '0.1.0',
   timestamp_unix: 1_766_140_000,
   ready: true,
   components: { storage: true },

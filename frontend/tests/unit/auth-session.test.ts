@@ -18,7 +18,7 @@ import { THEME_STORAGE_KEY, setThemePreference } from '../../src/state/theme';
 const SYNTHETIC_TOKEN = 'synthetic-control-token-10001';
 const SYNTHETIC_STATUS = {
   service: 'solend',
-  version: '0.1.0-alpha.1',
+  version: '0.1.0',
   timestamp_unix: 1_766_140_000,
   ready: true,
   components: { storage: true },
@@ -218,7 +218,7 @@ describe('authEpoch, non-persistence, and 401/503 session boundaries (M5)', () =
         {
           status: 'not_ready',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_001,
           components: { storage: false },
         },

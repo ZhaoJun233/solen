@@ -854,7 +854,7 @@ mod tests {
                 "feature off",
             ),
         ];
-        let report = OnlineDoctorReport::new("0.1.0-alpha.1", 1_700_000_000, checks);
+        let report = OnlineDoctorReport::new("0.1.0", 1_700_000_000, checks);
         assert_eq!(report.summary.pass, 1);
         assert_eq!(report.summary.warn, 1);
         assert_eq!(report.summary.fail, 1);
@@ -864,7 +864,7 @@ mod tests {
         let value = serde_json::to_value(&report).expect("doctor report json");
         assert_eq!(
             value.get("daemon_version"),
-            Some(&serde_json::json!("0.1.0-alpha.1"))
+            Some(&serde_json::json!("0.1.0"))
         );
         let checks = value
             .get("checks")

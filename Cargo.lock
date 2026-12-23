@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "solen_channels"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_http",
  "aster_forge_logging",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "solen_cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_crypto",
  "aster_forge_db",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "solen_control"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_logging",
  "aster_forge_metrics",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "solen_core"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3436,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "solen_engine"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_logging",
  "aster_forge_utils",
@@ -3451,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "solen_plugins"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_http",
  "aster_forge_logging",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "solen_providers"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_http",
  "aster_forge_logging",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "solen_server"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster_forge_crypto",
  "aster_forge_logging",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "solen_storage"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aster-fs",
  "aster_forge_crypto",

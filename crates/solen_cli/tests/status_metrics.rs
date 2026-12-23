@@ -141,7 +141,7 @@ async fn status_projects_rss_and_full_token_budget_window_fields() {
                 StatusCode::OK,
                 Json(json!({
                     "service": "solen",
-                    "version": "0.1.0-alpha.1",
+                    "version": "0.1.0",
                     "timestamp_unix": 1_700_000_000,
                     "ready": true,
                     "components": {"engine": true, "storage": true},
@@ -191,7 +191,7 @@ async fn status_projects_rss_and_full_token_budget_window_fields() {
     assert_eq!(json_out.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&json_out.stdout).contains(TOKEN));
     let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("status json");
-    assert_eq!(parsed.pointer("/version"), Some(&json!("0.1.0-alpha.1")));
+    assert_eq!(parsed.pointer("/version"), Some(&json!("0.1.0")));
     assert_eq!(
         parsed.pointer("/timestamp_unix"),
         Some(&json!(1_700_000_000))
@@ -240,7 +240,7 @@ async fn status_projects_exact_mixed_reserved_and_unresolved_tokens() {
                 StatusCode::OK,
                 Json(json!({
                     "service": "solen",
-                    "version": "0.1.0-alpha.1",
+                    "version": "0.1.0",
                     "timestamp_unix": 1_700_000_000,
                     "ready": true,
                     "components": {"engine": true, "storage": true},

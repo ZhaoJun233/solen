@@ -8,7 +8,7 @@ import UnlockView from '../../src/views/UnlockView.vue';
 
 const SAMPLE_STATUS: StatusResponse = {
   service: 'solend',
-  version: '0.1.0-alpha.1',
+  version: '0.1.0',
   timestamp_unix: 1_766_140_000,
   ready: true,
   components: {
@@ -93,14 +93,14 @@ describe('O2, O4, and S3 invariants across navigation and overview', () => {
         ready: {
           status: 'ready',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_000,
           components: { storage: true, engine: true },
         },
         health: {
           status: 'ok',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_000,
         },
         loading: false,
@@ -129,14 +129,14 @@ describe('O2, O4, and S3 invariants across navigation and overview', () => {
         ready: {
           status: 'ready',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_000,
           components: { storage: true, engine: true },
         },
         health: {
           status: 'ok',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_000,
         },
         loading: false,
@@ -167,7 +167,7 @@ describe('O2, O4, and S3 invariants across navigation and overview', () => {
         JSON.stringify({
           status: 'ok',
           service: 'solend',
-          version: '0.1.0-alpha.1',
+          version: '0.1.0',
           timestamp_unix: 1_766_140_000,
         }),
         { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },

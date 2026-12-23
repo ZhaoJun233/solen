@@ -483,7 +483,7 @@ mod unix_tests {
             let (mut stream, _) = listener.accept().await.expect("accept doctor");
             let request = read_request(&mut stream).await;
             let report = OnlineDoctorReport::new(
-                "0.1.0-alpha.1",
+                "0.1.0",
                 1_700_000_000,
                 vec![
                     OnlineDoctorCheck::new(
