@@ -47,11 +47,6 @@ impl SolenStorage {
             return Err(StorageError::Closed);
         }
         let validated = validate_backup_target(self.layout.database_path(), target)?;
-        if let Some(parent) = validated.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let stage_parent = validated
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -492,6 +487,30 @@ async fn verify_consistent_snapshot(
     })
 }
 
+fn validate_backup_parent(parent: &Path) -> Result<(), StorageError> {
+    let meta = std::fs::symlink_metadata(parent)?;
+    if !meta.is_dir() {
+        return Err(StorageError::InvalidBackupTarget {
+            path: parent.to_path_buf(),
+            reason: "backup parent must be an existing directory, not a symlink",
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // Obtain kernel credentials without creating a probe file in the destination.
+        let (socket, _peer) = tokio::net::UnixStream::pair()?;
+        let uid = socket.peer_cred()?.uid();
+        if (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
+            return Err(StorageError::InvalidBackupTarget {
+                path: parent.to_path_buf(),
+                reason: "backup parent must be owned by the current user or root and not writable by group or others",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, StorageError> {
     if target.as_os_str().is_empty() {
         return Err(StorageError::InvalidBackupTarget {
@@ -505,7 +524,12 @@ fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, St
             reason: "backup target path contains NUL byte",
         });
     }
-    if target.exists() {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    validate_backup_parent(parent)?;
+    if target.try_exists()? || target.is_symlink() {
         return Err(StorageError::InvalidBackupTarget {
             path: target.to_path_buf(),
             reason: "backup destination already exists; specify a fresh file path",

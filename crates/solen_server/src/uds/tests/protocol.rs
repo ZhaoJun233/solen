@@ -376,6 +376,19 @@ async fn backpressure_rejects_when_concurrency_and_queue_are_full() {
     stop_with_mock(server, mock_handle).await;
 }
 
+async fn check_backup_parent_permissions(
+    socket: &std::path::Path,
+    backups: &std::path::Path,
+    request: &LocalIpcRequest,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(backups, std::fs::Permissions::from_mode(0o777)).expect("shared");
+    let rejected = ipc_request(socket, request).await;
+    assert_eq!(expect_error_code(rejected), "invalid_backup_target");
+    assert_eq!(std::fs::read_dir(backups).expect("inspect").count(), 0);
+    std::fs::set_permissions(backups, std::fs::Permissions::from_mode(0o700)).expect("private");
+}
+
 #[tokio::test]
 async fn backup_and_doctor_over_uds_commit_verified_artifacts_without_billed_llm_calls() {
     let (addr, mock_handle, mock) = spawn_mock_llm(MockMode::Echo {
@@ -392,6 +405,7 @@ async fn backup_and_doctor_over_uds_commit_verified_artifacts_without_billed_llm
     let request = LocalIpcRequest::Backup(LocalIpcBackupRequest {
         target_path: target_path.clone(),
     });
+    check_backup_parent_permissions(&server.socket, &backups, &request).await;
     let receipt = match ipc_request(&server.socket, &request).await {
         LocalIpcResponse::Backup(receipt) => receipt,
         other @ (LocalIpcResponse::Chat(_)

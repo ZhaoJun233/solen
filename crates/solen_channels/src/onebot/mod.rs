@@ -237,6 +237,17 @@ impl OneBotV11Channel {
         connection_id: u64,
         raw: &str,
     ) -> Result<Option<OneBotMessageEvent>, SolenError> {
+        self.route_inbound(connection_id, raw)
+            .map(|(_, event)| event)
+    }
+
+    // Control frames and rejected frames both produce no dispatch work. Only valid traffic
+    // extends the forward session deadline and resets reconnect backoff.
+    fn route_inbound(
+        &self,
+        connection_id: u64,
+        raw: &str,
+    ) -> Result<(bool, Option<OneBotMessageEvent>), SolenError> {
         if raw.len() > self.config.max_ws_frame_bytes {
             return Err(SolenError::PolicyDenied {
                 component: "channels",
@@ -246,18 +257,18 @@ impl OneBotV11Channel {
         match parse_onebot_frame(raw) {
             OneBotFrame::Message(event) => {
                 self.touch_heartbeat();
-                Ok(Some(event))
+                Ok((true, Some(event)))
             }
             OneBotFrame::Meta(meta) => {
                 self.touch_heartbeat();
                 self.handle_meta_event(&meta);
-                Ok(None)
+                Ok((true, None))
             }
             OneBotFrame::ApiResponse(resp) => {
                 self.touch_heartbeat();
                 let echo = resp.echo.clone();
                 self.resolve_pending_action(&echo, Ok(resp))?;
-                Ok(None)
+                Ok((true, None))
             }
             OneBotFrame::ApiFailure { echo, detail } => {
                 self.touch_heartbeat();
@@ -268,7 +279,7 @@ impl OneBotV11Channel {
                         detail,
                     }),
                 )?;
-                Ok(None)
+                Ok((true, None))
             }
             OneBotFrame::InvalidApiResponse { echo, detail } => {
                 self.record_bad_frame(connection_id, "invalid_api_envelope");
@@ -279,15 +290,15 @@ impl OneBotV11Channel {
                         detail,
                     }),
                 )?;
-                Ok(None)
+                Ok((false, None))
             }
             OneBotFrame::NonMessage => {
                 self.touch_heartbeat();
-                Ok(None)
+                Ok((true, None))
             }
             OneBotFrame::Malformed => {
                 self.record_bad_frame(connection_id, "malformed_frame");
-                Ok(None)
+                Ok((false, None))
             }
         }
     }
@@ -761,6 +772,72 @@ mod tests {
             },
         )
         .expect("channel")
+    }
+
+    #[test]
+    fn malformed_events_cannot_revive_expired_reverse_ws() {
+        use solen_core::ports::{ReadinessProbe as _, ReverseWsIngressPort as _};
+        let clock = Arc::new(TestClock::new(100));
+        let mut channel = build_channel(clock.clone());
+        channel.config.heartbeat_timeout_secs = 10;
+        let channel = Arc::new(channel);
+        let id = channel.on_connected(Arc::new(NoopSender));
+        clock.set(120);
+        assert!(!channel.is_ready());
+        let mut bad = 0_u32;
+        for frame in [
+            r#"{"post_type":""}"#,
+            r#"{"post_type":"meta_event"}"#,
+            r#"{"post_type":"meta_event","meta_event_type":false}"#,
+            r#"{"post_type":"unknown"}"#,
+            r#"{"post_type":"notice"}"#,
+            r#"{"post_type":"request","request_type":" "}"#,
+            r#"{"post_type":"meta_event","meta_event_type":"heartbeat","self_id":10001}"#,
+            r#"{"post_type":false,"echo":"r","status":"ok","retcode":0}"#,
+        ] {
+            assert!(
+                channel
+                    .clone()
+                    .prepare_text_frame(id, frame.to_owned())
+                    .expect("consume")
+                    .is_none()
+            );
+            let metrics = channel.metrics_snapshot();
+            assert_eq!(
+                (
+                    channel.is_ready(),
+                    metrics.last_heartbeat_unix,
+                    metrics.heartbeats
+                ),
+                (false, 100, 0)
+            );
+            bad = bad.saturating_add(1);
+            assert_eq!(
+                channel.bad_frames.lock().expect("lock").get(&id),
+                Some(&bad)
+            );
+        }
+        let valid = r#"{"post_type":"meta_event","meta_event_type":"heartbeat","self_id":10001,"interval":5000,"status":{"online":true}}"#;
+        assert!(
+            channel
+                .clone()
+                .prepare_text_frame(id, valid.to_owned())
+                .expect("heartbeat")
+                .is_none()
+        );
+        let metrics = channel.metrics_snapshot();
+        assert_eq!(
+            (
+                channel.is_ready(),
+                metrics.last_heartbeat_unix,
+                metrics.heartbeats
+            ),
+            (true, 120, 1)
+        );
+        assert_eq!(
+            channel.bad_frames.lock().expect("lock").get(&id),
+            Some(&bad)
+        );
     }
 
     #[test]

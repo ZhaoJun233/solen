@@ -193,13 +193,24 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
         return OneBotFrame::Malformed;
     };
 
-    if let Some(post_type) = obj.get("post_type").and_then(Value::as_str) {
+    if let Some(value) = obj.get("post_type") {
+        let Some(post_type) = value.as_str() else {
+            return OneBotFrame::Malformed;
+        };
         return match post_type {
             "meta_event" => parse_meta_event(obj),
             "message" => {
                 parse_message_event(obj).map_or(OneBotFrame::Malformed, OneBotFrame::Message)
             }
-            _ => OneBotFrame::NonMessage,
+            "notice" | "request"
+                if obj
+                    .get(&format!("{post_type}_type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| !kind.trim().is_empty()) =>
+            {
+                OneBotFrame::NonMessage
+            }
+            _ => OneBotFrame::Malformed,
         };
     }
 
@@ -228,22 +239,36 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
 }
 
 fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
-    let self_id = obj.get("self_id").and_then(json_scalar_to_string);
-    let sub_type = obj
-        .get("meta_event_type")
-        .or_else(|| obj.get("sub_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
+    let Some(self_id) = obj
+        .get("self_id")
+        .and_then(json_scalar_to_string)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return OneBotFrame::Malformed;
+    };
     let interval_ms = obj.get("interval").and_then(Value::as_u64);
     let online = obj.get("status").and_then(Value::as_object).and_then(|st| {
         st.get("online")
             .and_then(Value::as_bool)
             .or_else(|| st.get("good").and_then(Value::as_bool))
     });
+    let sub_type = match obj.get("meta_event_type").and_then(Value::as_str) {
+        Some("heartbeat") if interval_ms.is_some_and(|ms| ms > 0) && online.is_some() => {
+            "heartbeat"
+        }
+        Some("lifecycle")
+            if matches!(
+                obj.get("sub_type").and_then(Value::as_str),
+                Some("connect" | "enable" | "disable")
+            ) =>
+        {
+            "lifecycle"
+        }
+        _ => return OneBotFrame::Malformed,
+    };
     OneBotFrame::Meta(OneBotMetaEvent {
-        self_id,
-        sub_type,
+        self_id: Some(self_id),
+        sub_type: sub_type.to_owned(),
         interval_ms,
         online,
     })

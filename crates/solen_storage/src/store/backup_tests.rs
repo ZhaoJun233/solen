@@ -104,6 +104,30 @@ async fn backup_artifact_integrity_failure_deletes_corrupt_file() {
     assert!(!corrupt.exists(), "corrupt backup artifact must be deleted");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_requires_existing_trusted_parent_before_staging() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = TempDir::new().expect("tempdir");
+    let storage = open_storage(&root.path().join("data")).await;
+    let parent = root.path().join("backups");
+    let target = parent.join("control.db");
+    assert!(storage.backup_to(&target).await.is_err());
+    assert!(!parent.exists());
+    std::fs::create_dir(&parent).expect("mkdir");
+    for mode in [0o777, 0o770] {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).expect("shared");
+        assert!(matches!(
+            storage.backup_to(&target).await,
+            Err(StorageError::InvalidBackupTarget { .. })
+        ));
+        assert_eq!(std::fs::read_dir(&parent).expect("inspect").count(), 0);
+    }
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).expect("private");
+    storage.backup_to(&target).await.expect("trusted backup");
+    assert!(target.is_file());
+}
+
 #[tokio::test]
 async fn backup_to_writes_integrity_verified_artifact() {
     let root = TempDir::new().expect("tempdir");

@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use http::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use solen_core::error::SolenError;
-use solen_core::ports::{ReverseWsIngressPort, WsFrameSender};
+use solen_core::ports::WsFrameSender;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -189,6 +189,8 @@ impl OneBotV11Channel {
         let conn_id = self.register_ws_connection(sender);
         let heartbeat_timeout = Duration::from_secs(self.config.heartbeat_timeout_secs.max(5));
         let mut had_traffic = false;
+        let deadline = tokio::time::sleep(heartbeat_timeout);
+        tokio::pin!(deadline);
         let mut inbound = JoinSet::new();
 
         loop {
@@ -196,6 +198,10 @@ impl OneBotV11Channel {
                 biased;
                 () = session_cancel.cancelled() => {
                     drop(tokio::time::timeout(Duration::from_millis(500), ws_sink.send(WsMessage::Close(None))).await);
+                    break;
+                }
+                () = &mut deadline => {
+                    aster_forge_logging::warn!("onebot forward_ws heartbeat timeout elapsed; reconnecting");
                     break;
                 }
                 Some(_) = inbound.join_next(), if !inbound.is_empty() => {}
@@ -207,17 +213,14 @@ impl OneBotV11Channel {
                         break;
                     }
                 }
-                timed_in = tokio::time::timeout(heartbeat_timeout, ws_read.next()) => {
-                    let Ok(Some(frame_res)) = timed_in else {
-                        if timed_in.is_err() {
-                            aster_forge_logging::warn!("onebot forward_ws heartbeat timeout elapsed; reconnecting");
-                        }
-                        break;
-                    };
-                    if session_cancel.run_until_cancelled(self.process_ws_frame(
-                        frame_res, &mut ws_sink, &mut had_traffic, &mut inbound, conn_id
-                    )).await != Some(true) {
-                        break;
+                frame = ws_read.next() => {
+                    let Some(frame_res) = frame else {break;};
+                    let Some(Some(valid)) = session_cancel.run_until_cancelled(self.process_ws_frame(
+                        frame_res, &mut ws_sink, &mut inbound, conn_id
+                    )).await else {break;};
+                    if valid {
+                        had_traffic = true;
+                        deadline.set(tokio::time::sleep(heartbeat_timeout));
                     }
                 }
             }
@@ -236,53 +239,60 @@ impl OneBotV11Channel {
         self: &Arc<Self>,
         frame_res: Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
         ws_sink: &mut S,
-        had_traffic: &mut bool,
         inbound: &mut JoinSet<()>,
         conn_id: u64,
-    ) -> bool
+    ) -> Option<bool>
     where
         S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     {
         match frame_res {
             Ok(WsMessage::Text(text)) => {
-                *had_traffic = true;
-                match Arc::clone(self).prepare_text_frame(conn_id, text.to_string()) {
-                    Ok(Some(work)) if inbound.len() < solen_core::ports::MAX_WS_INBOUND_TASKS => {
+                let (valid, event) = match self.route_inbound(conn_id, &text) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        aster_forge_logging::warn!(
+                            error_kind = err.kind().as_str(),
+                            "invalid onebot frame"
+                        );
+                        return Some(false);
+                    }
+                };
+                if let Some(event) = event {
+                    if inbound.len() < solen_core::ports::MAX_WS_INBOUND_TASKS {
+                        let channel = Arc::clone(self);
                         inbound.spawn(async move {
-                            if let Err(err) = work.await {
+                            if let Err(err) = channel.handle_message_event(event).await {
                                 aster_forge_logging::warn!(
                                     error_kind = err.kind().as_str(),
                                     "onebot inbound dispatch failed"
                                 );
                             }
                         });
+                    } else {
+                        aster_forge_logging::warn!(
+                            "onebot inbound capacity exceeded; dropping message"
+                        );
                     }
-                    Ok(Some(_)) => aster_forge_logging::warn!(
-                        "onebot inbound capacity exceeded; dropping message"
-                    ),
-                    Ok(None) => {}
-                    Err(err) => aster_forge_logging::warn!(
-                        error_kind = err.kind().as_str(),
-                        "invalid onebot frame"
-                    ),
                 }
-                true
+                Some(valid)
             }
             Ok(WsMessage::Ping(data)) => {
-                *had_traffic = true;
                 self.touch_heartbeat();
-                ws_sink.send(WsMessage::Pong(data)).await.is_ok()
+                ws_sink
+                    .send(WsMessage::Pong(data))
+                    .await
+                    .ok()
+                    .map(|()| true)
             }
             Ok(WsMessage::Pong(_)) => {
-                *had_traffic = true;
                 self.touch_heartbeat();
-                true
+                Some(true)
             }
-            Ok(WsMessage::Close(_)) => false,
-            Ok(WsMessage::Binary(_) | WsMessage::Frame(_)) => true,
+            Ok(WsMessage::Close(_)) => None,
+            Ok(WsMessage::Binary(_) | WsMessage::Frame(_)) => Some(false),
             Err(err) => {
                 aster_forge_logging::warn!(error = %err, "onebot forward_ws read error");
-                false
+                None
             }
         }
     }
@@ -435,6 +445,43 @@ mod tests {
             )
             .expect("channel"),
         )
+    }
+
+    #[tokio::test]
+    async fn invalid_traffic_neither_renews_deadline_nor_resets_backoff() {
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_util::sync::CancellationToken;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("addr"));
+        let mut ch = channel(10000);
+        Arc::get_mut(&mut ch)
+            .expect("unique")
+            .config
+            .heartbeat_timeout_secs = 5;
+        let cancel = CancellationToken::new();
+        let session = ch.run_single_forward_session(&url, &cancel);
+        let flood = async {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut peer = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upgrade");
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tick.tick().await;
+                peer.send(Message::text(r#"{"post_type":"meta_event"}"#))
+                    .await
+                    .expect("send");
+            }
+        };
+        tokio::select! {
+            outcome = session => assert_eq!(outcome, super::SessionExit::ImmediateFailure),
+            () = flood => panic!("flood ended"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("bad frames renewed deadline"),
+        }
+        assert!(ch.metrics_snapshot().last_heartbeat_unix > 0);
     }
 
     fn pending_len(channel: &OneBotV11Channel) -> usize {

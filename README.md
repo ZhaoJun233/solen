@@ -42,7 +42,7 @@
 | Layer | Crate | Role |
 | :---: | :--- | :--- |
 | **L0** | `solen_core` | Pure domain models, multimodal blocks, typed errors, RBAC policy, config DTOs, redaction, and port traits (zero IO) |
-| **L1** | `solen_storage` | SQLite WAL persistence (`10 + 1` tables), dual-track secrets, `VACUUM INTO` hot backups, and read-only legacy migration (`v14..=v20`) guards |
+| **L1** | `solen_storage` | SQLite WAL persistence (`11 + 1` tables), dual-track secrets, `VACUUM INTO` hot backups, and read-only legacy migration (`v14..=v20`) guards |
 | **L1** | `solen_providers` | Multi-provider LLM HTTP/SSE routing, failover, circuit breaker, and token accounting |
 | **L1** | `solen_channels` | Four channel adapters: `Local`, `OneBot v11`, `Feishu`, and `QQ Official` (`official:` isolation, disabled by default) |
 | **L1** | `solen_plugins` | Unified `ToolProvider` host (native Rust tools + SSRF-guarded MCP client) |
@@ -86,7 +86,7 @@ export SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18245/readyz > /dev/null 2>&1 && break; sleep 0.2; done
 curl -fsS http://127.0.0.1:18245/readyz > /dev/null
 
-# 4. Online diagnostics and status probes (loopback HTTP)
+# 4. Online diagnostics (doctor over UDS) and status (loopback HTTP)
 ./solen doctor --config ./config.toml
 ./solen status --probe healthz
 ./solen status

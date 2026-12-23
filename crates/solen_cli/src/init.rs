@@ -99,9 +99,9 @@ pub struct InitArgs {
     /// (defaults to `${SOLEN_CONTROL_TOKEN}`).
     #[arg(long)]
     pub(crate) control_token_ref: Option<String>,
-    /// Read the control token from stdin and store it AEAD-encrypted in `solen.db`.
+    /// Read the control token from non-terminal stdin and store it AEAD-encrypted in `solen.db`.
     #[arg(long)]
-    pub(crate) control_token_stdin: bool,
+    pub control_token_stdin: bool,
     /// Never prompt; all required values must be supplied by flags or defaults.
     #[arg(long)]
     pub(crate) non_interactive: bool,

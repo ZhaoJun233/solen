@@ -12,7 +12,7 @@
     )
 )]
 
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -21,6 +21,15 @@ use solen_storage::{StorageOpenOptions, env_overrides_from_process};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(&cli.command, solen_cli::Command::Init(args) if args.control_token_stdin)
+        && io::stdin().is_terminal()
+    {
+        drop(writeln!(
+            io::stderr().lock(),
+            "solen error: --control-token-stdin requires a pipe or redirected file; refusing terminal input"
+        ));
+        return ExitCode::FAILURE;
+    }
     let env = env_overrides_from_process();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
