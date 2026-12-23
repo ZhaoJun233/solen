@@ -718,6 +718,8 @@ fn read_now_unix(source: &dyn TimeSource) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod liveness;
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
 

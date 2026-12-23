@@ -246,16 +246,24 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
     else {
         return OneBotFrame::Malformed;
     };
-    let interval_ms = obj.get("interval").and_then(Value::as_u64);
-    let online = obj.get("status").and_then(Value::as_object).and_then(|st| {
-        st.get("online")
-            .and_then(Value::as_bool)
-            .or_else(|| st.get("good").and_then(Value::as_bool))
-    });
+    let interval_ms = match obj.get("interval") {
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms > 0 => Some(ms),
+            _ => return OneBotFrame::Malformed,
+        },
+        None => None,
+    };
+    let online = match obj.get("status") {
+        Some(Value::Object(status)) => match (status.get("online"), status.get("good")) {
+            (Some(Value::Bool(online)), None | Some(Value::Bool(_))) => Some(*online),
+            (None, Some(Value::Bool(good))) => Some(*good),
+            _ => return OneBotFrame::Malformed,
+        },
+        Some(_) => return OneBotFrame::Malformed,
+        None => None,
+    };
     let sub_type = match obj.get("meta_event_type").and_then(Value::as_str) {
-        Some("heartbeat") if interval_ms.is_some_and(|ms| ms > 0) && online.is_some() => {
-            "heartbeat"
-        }
+        Some("heartbeat") if interval_ms.is_some() && online.is_some() => "heartbeat",
         Some("lifecycle")
             if matches!(
                 obj.get("sub_type").and_then(Value::as_str),
@@ -296,38 +304,31 @@ fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMes
     if message_id.is_empty() {
         return None;
     }
-    let self_id = obj
-        .get("self_id")
-        .and_then(json_scalar_to_string)
-        .unwrap_or_default();
-
-    let sender_name = obj
-        .get("sender")
-        .and_then(Value::as_object)
-        .and_then(|sender| {
-            sender
-                .get("card")
-                .and_then(Value::as_str)
+    let self_id = match obj.get("self_id") {
+        Some(value) => json_scalar_to_string(value).filter(|id| !id.trim().is_empty())?,
+        None => String::new(),
+    };
+    let sender_name = match obj.get("sender") {
+        Some(value) => {
+            let sender = value.as_object()?;
+            let card = optional_text(sender, "card")?;
+            let nickname = optional_text(sender, "nickname")?;
+            [card, nickname]
+                .into_iter()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    sender
-                        .get("nickname")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-        })
-        .unwrap_or(user_id.as_str())
-        .to_owned();
+                .find(|s| !s.is_empty())
+        }
+        None => None,
+    }
+    .unwrap_or(&user_id)
+    .to_owned();
 
+    let raw = optional_text(obj, "raw_message")?;
     let segments = match obj.get("message") {
-        Some(Value::Array(items)) => parse_array_segments(items),
+        Some(Value::Array(items)) => parse_array_segments(items)?,
         Some(Value::String(cq_text)) => parse_cq_string(cq_text),
-        _ => obj
-            .get("raw_message")
-            .and_then(Value::as_str)
-            .map_or_else(Vec::new, parse_cq_string),
+        Some(_) => return None,
+        None => parse_cq_string(raw),
     };
 
     Some(OneBotMessageEvent {
@@ -340,34 +341,51 @@ fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMes
     })
 }
 
+fn optional_text<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).map_or(Some(""), Value::as_str)
+}
+
 /// Parses an `OneBot` v11 message value (`Value::Array` or `Value::String`) into segments.
 #[must_use]
 pub fn parse_message_value(value: &Value) -> Vec<OneBotSegment> {
     match value {
-        Value::Array(items) => parse_array_segments(items),
+        Value::Array(items) => parse_array_segments(items).unwrap_or_default(),
         Value::String(raw) => parse_cq_string(raw),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => Vec::new(),
     }
 }
 
-fn parse_array_segments(items: &[Value]) -> Vec<OneBotSegment> {
+fn parse_array_segments(items: &[Value]) -> Option<Vec<OneBotSegment>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        let data = obj.get("data").and_then(Value::as_object);
+        let kind = item.get("type")?.as_str()?.trim();
+        if kind.is_empty() {
+            return None;
+        }
+        let data = item.get("data")?.as_object()?;
+        match kind {
+            "text" => {
+                data.get("text")?.as_str()?;
+            }
+            "at" => {
+                json_scalar_to_string(data.get("qq")?)?;
+            }
+            "reply" => {
+                json_scalar_to_string(data.get("id")?)?;
+            }
+            "image" => {
+                optional_text(data, "url")?;
+                optional_text(data, "file")?;
+            }
+            _ => {}
+        }
         if let Some(seg) = classify_segment(kind, |field| {
-            data.and_then(|map| map.get(field))
-                .and_then(json_scalar_to_string)
+            data.get(field).and_then(json_scalar_to_string)
         }) {
             out.push(seg);
         }
     }
-    out
+    Some(out)
 }
 
 /// Parses a CQ-code formatted `OneBot` v11 message string safely without string slicing panics.
@@ -628,6 +646,65 @@ mod tests {
         OneBotFrame, OneBotMessageScope, OneBotSegment, extract_quote_preview, parse_cq_string,
         parse_onebot_frame, resolve_outbound_target, unsupported_segment_placeholder,
     };
+
+    #[test]
+    fn rejects_mistyped_optional_fields_before_fallback() {
+        use serde_json::json;
+        let lifecycle = json!({"post_type":"meta_event","meta_event_type":"lifecycle","self_id":10001,"sub_type":"connect"});
+        let message = json!({"post_type":"message","message_type":"private","user_id":10001,"message_id":1,"raw_message":"fallback"});
+        assert!(matches!(
+            parse_onebot_frame(&message.to_string()),
+            OneBotFrame::Message(_)
+        ));
+        for (base, fields) in [
+            (&lifecycle, json!({"status":false})),
+            (&lifecycle, json!({"status":{"good":null}})),
+            (&lifecycle, json!({"interval":"5000"})),
+            (&message, json!({"self_id":false})),
+            (&message, json!({"sender":[]})),
+            (
+                &message,
+                json!({"sender":{"card":false,"nickname":"fallback"}}),
+            ),
+            (&message, json!({"sender":{"card":"card","nickname":[]}})),
+            (&message, json!({"message":null})),
+            (&message, json!({"message":"ok","raw_message":false})),
+            (&message, json!({"message":[false]})),
+            (&message, json!({"message":[{"type":1}]})),
+            (&message, json!({"message":[{"type":"text","data":false}]})),
+            (
+                &message,
+                json!({"message":[{"type":"text","data":{"text":1}}]}),
+            ),
+            (
+                &message,
+                json!({"message":[{"type":"at","data":{"qq":[]}}]}),
+            ),
+            (
+                &message,
+                json!({"message":[{"type":"reply","data":{"id":null}}]}),
+            ),
+            (
+                &message,
+                json!({"message":[{"type":"image","data":{"url":[],"file":"fallback"}}]}),
+            ),
+            (
+                &message,
+                json!({"message":[{"type":"image","data":{"url":"ok","file":false}}]}),
+            ),
+        ] {
+            let mut frame = base.clone();
+            frame
+                .as_object_mut()
+                .expect("object")
+                .extend(fields.as_object().expect("object").clone());
+            assert_eq!(
+                parse_onebot_frame(&frame.to_string()),
+                OneBotFrame::Malformed,
+                "{fields}"
+            );
+        }
+    }
 
     #[test]
     fn parses_array_and_cq_messages_mentions_replies_images_and_self_loop() {
