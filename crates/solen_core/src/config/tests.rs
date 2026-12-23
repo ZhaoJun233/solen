@@ -361,3 +361,76 @@ fn disabled_webhooks_are_validated_and_enabled_adapters_stay_locked() {
             .contains("duplicate")
     );
 }
+
+#[test]
+fn feishu_mode_defaults_to_webhook_and_parses_long_connection() {
+    let legacy: SolenConfig = serde_json::from_str(r#"{"channels":{"feishu":{"enabled":false}}}"#)
+        .expect("legacy feishu defaults");
+    assert_eq!(
+        legacy.channels.feishu.mode,
+        super::FeishuConnectionMode::Webhook
+    );
+    assert_eq!(
+        legacy.channels.feishu.resolved_ws_endpoint_url(),
+        "https://open.feishu.cn/callback/ws/endpoint"
+    );
+    assert!(legacy.validate_channels().is_ok());
+
+    let cfg: SolenConfig = serde_json::from_str(
+        r#"{"channels":{"feishu":{"mode":"long_connection","ws_endpoint_url":"https://open.feishu.cn/custom/ws","ws_ack_timeout_ms":3000}}}"#,
+    )
+    .expect("long connection feishu");
+    assert_eq!(
+        cfg.channels.feishu.mode,
+        super::FeishuConnectionMode::LongConnection
+    );
+    assert_eq!(cfg.channels.feishu.ws_ack_timeout_ms, 3_000);
+    assert_eq!(cfg.channels.feishu.ws_max_frame_bytes, 1024 * 1024);
+    assert!(cfg.validate_channels().is_ok());
+
+    let serialized = serde_json::to_string(&cfg.channels.feishu).expect("serialize feishu");
+    assert!(serialized.contains("\"mode\":\"long_connection\""));
+    assert!(
+        serde_json::from_str::<SolenConfig>(r#"{"channels":{"feishu":{"mode":"websocket"}}}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn feishu_long_connection_validates_mode_specific_requirements() {
+    let mut cfg = SolenConfig::default();
+    cfg.channels.feishu.mode = super::FeishuConnectionMode::LongConnection;
+    cfg.channels.feishu.enabled = true;
+    assert!(cfg.validate_channels().is_err());
+
+    cfg.channels.feishu.app_id = Some("cli_fixture".into());
+    cfg.channels.feishu.app_secret_ref = Some("${FEISHU_SECRET}".into());
+    assert!(cfg.validate_channels().is_ok());
+
+    // Webhook-only mount validation and plaintext verification opt-in are rejected in this mode.
+    cfg.channels.feishu.webhook_path = "/api".into();
+    cfg.channels.feishu.allow_unencrypted_verification_token = true;
+    assert!(cfg.validate_channels().is_err());
+    cfg.channels.feishu.allow_unencrypted_verification_token = false;
+    assert!(cfg.validate_channels().is_ok());
+
+    cfg.channels.feishu.ws_endpoint_url = Some("https://example.com/callback/ws/endpoint".into());
+    assert!(cfg.validate_channels().is_err());
+    cfg.channels.feishu.allow_custom_endpoints = true;
+    assert!(cfg.validate_channels().is_ok());
+    cfg.channels.feishu.ws_endpoint_url = Some("http://open.feishu.cn/callback/ws/endpoint".into());
+    assert!(cfg.validate_channels().is_err());
+    cfg.channels.feishu.ws_endpoint_url = None;
+    cfg.channels.feishu.allow_custom_endpoints = false;
+    assert!(cfg.validate_channels().is_ok());
+
+    cfg.channels.feishu.ws_ack_timeout_ms = 3_001;
+    assert!(cfg.validate_channels().is_err());
+    cfg.channels.feishu.ws_ack_timeout_ms = 2_500;
+    cfg.channels.feishu.ws_max_frame_bytes = 8 * 1024 * 1024;
+    cfg.channels.feishu.ws_max_message_bytes = 4 * 1024 * 1024;
+    assert!(cfg.validate_channels().is_err());
+    cfg.channels.feishu.ws_max_message_bytes = 8 * 1024 * 1024;
+    cfg.channels.feishu.ws_reconnect_max_ms = 100;
+    assert!(cfg.validate_channels().is_err());
+}

@@ -11,6 +11,10 @@ use crate::redaction::mask_secret_presence;
 pub const MAX_CHANNEL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Default `OneBot` v11 reverse `WebSocket` mount path.
 pub const DEFAULT_ONEBOT_REVERSE_WS_PATH: &str = "/channels/onebot/ws";
+/// Official `Feishu` long-connection endpoint-discovery path appended to `api_base`.
+pub const FEISHU_WS_ENDPOINT_PATH: &str = "/callback/ws/endpoint";
+/// Hard ceiling for the `Feishu` long-connection event ACK deadline (`3s`, including write margin).
+pub const FEISHU_MAX_ACK_TIMEOUT_MS: u64 = 3_000;
 
 /// Transport connection mode for the `OneBot` v11 channel adapter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,7 +122,18 @@ impl std::fmt::Debug for OneBotV11Config {
     }
 }
 
-/// Static `FeishuConfig` webhook settings; credentials are resolved only at startup.
+/// Ingress transport mode for the `Feishu` channel adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeishuConnectionMode {
+    /// Passive HTTP webhook callback mounted on `solen_control`.
+    #[default]
+    Webhook,
+    /// Active outbound `WebSocket` long connection (no webhook route is mounted).
+    LongConnection,
+}
+
+/// Static `FeishuConfig` webhook / long-connection settings; credentials are resolved only at startup.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[expect(
@@ -128,14 +143,33 @@ impl std::fmt::Debug for OneBotV11Config {
 pub struct FeishuConfig {
     /// Enable this platform adapter.
     pub enabled: bool,
-    /// Ingress transport; only `webhook` is supported.
-    pub mode: String,
-    /// Literal callback mount path.
+    /// Ingress transport (`webhook` or `long_connection`); modes are mutually exclusive.
+    pub mode: FeishuConnectionMode,
+    /// Literal callback mount path (webhook mode only).
     pub webhook_path: String,
     /// HTTPS API origin.
     pub api_base: String,
     /// Explicitly trust custom HTTPS origins.
     pub allow_custom_endpoints: bool,
+    /// Optional HTTPS endpoint that exchanges app credentials for a WSS URL (`long_connection` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_endpoint_url: Option<String>,
+    /// Long-connection WSS handshake timeout in milliseconds (`>= 500`, default `10000`).
+    pub ws_connect_timeout_ms: u64,
+    /// Hard maximum inbound long-connection frame byte ceiling (default `1 MiB`).
+    pub ws_max_frame_bytes: usize,
+    /// Hard maximum reassembled long-connection message byte ceiling (`>= ws_max_frame_bytes`, default `4 MiB`).
+    pub ws_max_message_bytes: usize,
+    /// Application-level binary Ping interval in seconds (`>= 5`, default `120`).
+    pub ws_ping_interval_secs: u64,
+    /// Pong deadline after each Ping in seconds (`>= 1`, default `5`).
+    pub ws_pong_timeout_secs: u64,
+    /// Event ACK deadline in milliseconds (`<= 3000`, default `2500`).
+    pub ws_ack_timeout_ms: u64,
+    /// Initial reconnect backoff in milliseconds (`>= 50`, default `1000`).
+    pub ws_reconnect_initial_ms: u64,
+    /// Maximum reconnect backoff ceiling in milliseconds (`>= ws_reconnect_initial_ms`, default `30000`).
+    pub ws_reconnect_max_ms: u64,
     /// Platform application identifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
@@ -180,10 +214,19 @@ impl Default for FeishuConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: "webhook".to_owned(),
+            mode: FeishuConnectionMode::Webhook,
             webhook_path: "/channels/feishu/webhook".to_owned(),
             api_base: "https://open.feishu.cn".to_owned(),
             allow_custom_endpoints: false,
+            ws_endpoint_url: None,
+            ws_connect_timeout_ms: 10_000,
+            ws_max_frame_bytes: 1024 * 1024,
+            ws_max_message_bytes: 4 * 1024 * 1024,
+            ws_ping_interval_secs: 120,
+            ws_pong_timeout_secs: 5,
+            ws_ack_timeout_ms: 2_500,
+            ws_reconnect_initial_ms: 1_000,
+            ws_reconnect_max_ms: 30_000,
             app_id: None,
             app_secret_ref: None,
             encrypt_key_ref: None,
@@ -204,10 +247,23 @@ impl Default for FeishuConfig {
         }
     }
 }
+impl FeishuConfig {
+    /// Resolves the long-connection endpoint-discovery URL (`ws_endpoint_url` or `api_base` + path).
+    #[must_use]
+    pub fn resolved_ws_endpoint_url(&self) -> String {
+        self.ws_endpoint_url.clone().unwrap_or_else(|| {
+            format!(
+                "{}{FEISHU_WS_ENDPOINT_PATH}",
+                self.api_base.trim_end_matches('/')
+            )
+        })
+    }
+}
 impl std::fmt::Debug for FeishuConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FeishuConfig")
             .field("enabled", &self.enabled)
+            .field("mode", &self.mode)
             .field(
                 "app_secret_ref",
                 &mask_secret_presence(self.app_secret_ref.as_deref()),
@@ -334,7 +390,10 @@ impl SolenConfig {
             feishu: f,
             qq_official: q,
         } = &self.channels;
-        validate_channel_mount_path(&f.webhook_path)?;
+        let feishu_webhook = f.mode == FeishuConnectionMode::Webhook;
+        if feishu_webhook {
+            validate_channel_mount_path(&f.webhook_path)?;
+        }
         validate_channel_mount_path(&q.webhook_path)?;
         let mut paths = std::collections::BTreeSet::new();
         for (active, path) in [
@@ -342,7 +401,7 @@ impl SolenConfig {
                 ob.enabled && ob.mode == OneBotConnectionMode::ReverseWs,
                 &ob.reverse_ws_path,
             ),
-            (f.enabled, &f.webhook_path),
+            (f.enabled && feishu_webhook, &f.webhook_path),
             (q.enabled, &q.webhook_path),
         ] {
             if active && !paths.insert(path) {
@@ -418,21 +477,99 @@ pub fn trusted_qq_token_origin(url: &str) -> bool {
     validate_origin(url, &["api.bot.qq.com", "bots.qq.com"]).is_ok()
 }
 
-fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result<(), ConfigError> {
-    if f.mode != "webhook"
-        || !(30..=600).contains(&f.replay_window_secs)
-        || !(500..=2_900).contains(&f.webhook_deadline_ms)
-        || !(200..=950).contains(&f.challenge_deadline_ms)
-        || !(4_096..=1_048_576).contains(&f.max_webhook_body_bytes)
-        || !(4_096..=16_777_216).contains(&f.max_http_response_bytes)
+fn validate_feishu_transport(f: &FeishuConfig) -> Result<(), ConfigError> {
+    if !(4_096..=16_777_216).contains(&f.max_http_response_bytes)
         || !(500..=60_000).contains(&f.http_timeout_ms)
         || !(200..=15_000).contains(&f.enrichment_timeout_ms)
         || !(100..=4_000).contains(&f.max_outbound_chars)
         || !(1..=5_242_880).contains(&f.max_image_bytes)
         || !(0..=8).contains(&f.max_images_per_message)
     {
-        return Err(invalid_channel("FeishuConfig invalid mode or limit"));
+        return Err(invalid_channel("FeishuConfig invalid limit"));
     }
+    match f.mode {
+        FeishuConnectionMode::Webhook => {
+            if !(30..=600).contains(&f.replay_window_secs)
+                || !(500..=2_900).contains(&f.webhook_deadline_ms)
+                || !(200..=950).contains(&f.challenge_deadline_ms)
+                || !(4_096..=1_048_576).contains(&f.max_webhook_body_bytes)
+            {
+                return Err(invalid_channel(
+                    "FeishuConfig invalid webhook mode or limit",
+                ));
+            }
+        }
+        FeishuConnectionMode::LongConnection => {
+            if f.allow_unencrypted_verification_token
+                || !(500..=60_000).contains(&f.ws_connect_timeout_ms)
+                || !(4_096..=MAX_CHANNEL_FRAME_BYTES).contains(&f.ws_max_frame_bytes)
+                || !(4_096..=MAX_CHANNEL_FRAME_BYTES).contains(&f.ws_max_message_bytes)
+                || f.ws_max_message_bytes < f.ws_max_frame_bytes
+                || !(5..=300).contains(&f.ws_ping_interval_secs)
+                || !(1..=60).contains(&f.ws_pong_timeout_secs)
+                || !(500..=FEISHU_MAX_ACK_TIMEOUT_MS).contains(&f.ws_ack_timeout_ms)
+                || f.ws_reconnect_initial_ms < 50
+                || f.ws_reconnect_max_ms < f.ws_reconnect_initial_ms
+            {
+                return Err(invalid_channel(
+                    "FeishuConfig invalid long_connection mode or limit",
+                ));
+            }
+            if let Some(url) = &f.ws_endpoint_url {
+                if f.allow_custom_endpoints {
+                    validate_origin(url, &[])?;
+                } else if !trusted_feishu_origin(url) {
+                    return Err(invalid_channel(
+                        "invalid or untrusted Feishu long-connection endpoint",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_feishu(f: &FeishuConfig, ttl: i64) -> Result<(), ConfigError> {
+    validate_feishu_transport(f)?;
+    if f.allow_custom_endpoints {
+        validate_origin(&f.api_base, &[])?;
+    } else if !trusted_feishu_origin(&f.api_base) {
+        return Err(invalid_channel("invalid or untrusted Feishu endpoint"));
+    }
+    for value in [
+        &f.app_secret_ref,
+        &f.encrypt_key_ref,
+        &f.verification_token_ref,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !valid_reference(value) {
+            return Err(invalid_channel("invalid webhook credential reference"));
+        }
+    }
+    if f.allow_unencrypted_verification_token && f.encrypt_key_ref.is_some() {
+        return Err(invalid_channel("plaintext and encrypted modes conflict"));
+    }
+    let feishu_webhook_credentials_missing = f.mode == FeishuConnectionMode::Webhook
+        && if f.allow_unencrypted_verification_token {
+            f.verification_token_ref.is_none()
+        } else {
+            f.encrypt_key_ref.is_none()
+        };
+    if f.enabled
+        && (ttl < 28_800
+            || f.app_id.as_deref().is_none_or(|v| v.trim().is_empty())
+            || f.app_secret_ref.is_none()
+            || feishu_webhook_credentials_missing)
+    {
+        return Err(invalid_channel("invalid Feishu credentials or retention"));
+    }
+    Ok(())
+}
+
+fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result<(), ConfigError> {
+    validate_feishu(f, ttl)?;
     if q.mode != "webhook"
         || !(30..=600).contains(&q.replay_window_secs)
         || !(500..=2_900).contains(&q.webhook_deadline_ms)
@@ -447,45 +584,16 @@ fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result
     {
         return Err(invalid_channel("QqOfficialConfig invalid mode or limit"));
     }
-
-    if f.allow_custom_endpoints {
-        validate_origin(&f.api_base, &[])?;
-    } else if !trusted_feishu_origin(&f.api_base) {
-        return Err(invalid_channel("invalid or untrusted Feishu endpoint"));
-    }
     if q.allow_custom_endpoints {
         validate_origin(&q.api_base, &[])?;
         validate_origin(&q.token_url, &[])?;
     } else if !trusted_qq_api_origin(&q.api_base, q) || !trusted_qq_token_origin(&q.token_url) {
         return Err(invalid_channel("invalid or untrusted QQ endpoint"));
     }
-    for value in [
-        &f.app_secret_ref,
-        &f.encrypt_key_ref,
-        &f.verification_token_ref,
-        &q.client_secret_ref,
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(value) = &q.client_secret_ref
+        && !valid_reference(value)
     {
-        if !valid_reference(value) {
-            return Err(invalid_channel("invalid webhook credential reference"));
-        }
-    }
-    if f.allow_unencrypted_verification_token && f.encrypt_key_ref.is_some() {
-        return Err(invalid_channel("plaintext and encrypted modes conflict"));
-    }
-    if f.enabled
-        && (ttl < 28_800
-            || f.app_id.as_deref().is_none_or(|v| v.trim().is_empty())
-            || f.app_secret_ref.is_none()
-            || if f.allow_unencrypted_verification_token {
-                f.verification_token_ref.is_none()
-            } else {
-                f.encrypt_key_ref.is_none()
-            })
-    {
-        return Err(invalid_channel("invalid Feishu credentials or retention"));
+        return Err(invalid_channel("invalid webhook credential reference"));
     }
     if q.enabled
         && (ttl < 7200
