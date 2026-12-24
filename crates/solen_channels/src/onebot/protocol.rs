@@ -185,7 +185,7 @@ pub enum OneBotFrame {
     Malformed,
 }
 
-/// Parses a raw UTF-8 `OneBot` v11 JSON frame safely without ever panicking.
+/// Parses an inbound `OneBot` v11 `WebSocket` JSON frame without panicking.
 #[must_use]
 pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
@@ -265,13 +265,11 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
         {
             "heartbeat"
         }
+        // OneBot v11 reserves enable and disable for HTTP POST event delivery.
         Some("lifecycle")
             if interval_ms.is_none()
                 && online.is_none()
-                && matches!(
-                    obj.get("sub_type").and_then(Value::as_str),
-                    Some("connect" | "enable" | "disable")
-                ) =>
+                && obj.get("sub_type").and_then(Value::as_str) == Some("connect") =>
         {
             "lifecycle"
         }

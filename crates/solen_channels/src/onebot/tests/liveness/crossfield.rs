@@ -64,6 +64,9 @@ fn cases() -> Vec<(Value, StreamOutcome)> {
     }
     let lifecycle = json!({"post_type":"meta_event","meta_event_type":"lifecycle","self_id":10001,"sub_type":"connect"});
     for (key, value) in [
+        ("sub_type", json!("enable")),
+        ("sub_type", json!("disable")),
+        ("sub_type", json!("invalid")),
         ("status", json!({"online":true})),
         ("interval", json!(5000)),
     ] {
