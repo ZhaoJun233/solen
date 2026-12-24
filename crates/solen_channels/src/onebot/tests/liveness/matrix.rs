@@ -182,6 +182,7 @@ fn valid_variants_are_not_dropped() {
         json!({"post_type":"notice","notice_type":"group_admin","group_id":10003,"sub_type":"set"}),
         json!({"post_type":"notice","notice_type":"group_decrease","group_id":10003,"sub_type":"leave","operator_id":10002}),
         json!({"post_type":"notice","notice_type":"group_ban","group_id":10003,"sub_type":"lift_ban","operator_id":10004,"duration":0}),
+        // Private poke extension only. Standard group poke carries group_id.
         json!({"post_type":"notice","notice_type":"notify","sub_type":"poke","target_id":10001}),
     ] {
         let obj = fields.as_object_mut().expect("object");

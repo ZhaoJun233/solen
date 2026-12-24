@@ -54,7 +54,7 @@ pub(super) fn valid_common(obj: &Object) -> bool {
 pub(super) fn valid_message(obj: &Object, kind: &str) -> bool {
     let allowed: &[&str] = match kind {
         "group" => &["normal", "anonymous", "notice"],
-        "private" => &["friend", "group", "other"],
+        "private" if !obj.contains_key("group_id") => &["friend", "group", "other"],
         _ => return false,
     };
     if obj.contains_key("sub_type") && !subtype(obj, allowed) {
@@ -92,6 +92,7 @@ pub(super) fn valid_message(obj: &Object, kind: &str) -> bool {
         None | Some(Value::Null) => !subtype(obj, &["anonymous"]),
         Some(Value::Object(a)) => {
             kind == "group"
+                && (!obj.contains_key("sub_type") || subtype(obj, &["anonymous"]))
                 && a.get("id").and_then(id).is_some()
                 && text(a, "name")
                 && text(a, "flag")
@@ -105,7 +106,7 @@ pub(super) fn request(obj: &Object) -> bool {
         && text(obj, "flag")
         && obj.get("comment").is_none_or(Value::is_string)
         && match obj.get("request_type").and_then(Value::as_str) {
-            Some("friend") => !obj.contains_key("sub_type"),
+            Some("friend") => !obj.contains_key("sub_type") && !obj.contains_key("group_id"),
             Some("group") => obj.contains_key("group_id") && subtype(obj, &["add", "invite"]),
             _ => false,
         }
@@ -116,24 +117,53 @@ pub(super) fn notice(obj: &Object) -> bool {
         return false;
     }
     let group = obj.contains_key("group_id");
-    let no_subtype = !obj.contains_key("sub_type");
-    let operator = obj.contains_key("operator_id");
+    // Check v11 variant fields without excluding unrelated adapter extensions.
+    let fields = |required: &[&str]| {
+        [
+            "sub_type",
+            "operator_id",
+            "target_id",
+            "honor_type",
+            "duration",
+            "file",
+            "message_id",
+        ]
+        .iter()
+        .all(|key| obj.contains_key(*key) == required.contains(key))
+    };
     match obj.get("notice_type").and_then(Value::as_str) {
-        Some("friend_add") => no_subtype,
-        Some("friend_recall") => no_subtype && obj.contains_key("message_id"),
-        Some("group_recall") => group && no_subtype && operator && obj.contains_key("message_id"),
-        Some("group_admin") => group && subtype(obj, &["set", "unset"]),
-        Some("group_decrease") => group && operator && subtype(obj, &["leave", "kick", "kick_me"]),
-        Some("group_increase") => group && operator && subtype(obj, &["approve", "invite"]),
+        Some("friend_add") => !group && fields(&[]),
+        Some("friend_recall") => !group && fields(&["message_id"]),
+        Some("group_recall") => group && fields(&["operator_id", "message_id"]),
+        Some("group_admin") => group && fields(&["sub_type"]) && subtype(obj, &["set", "unset"]),
+        Some("group_decrease") => {
+            group
+                && fields(&["sub_type", "operator_id"])
+                && match obj.get("sub_type").and_then(Value::as_str) {
+                    Some("leave") => {
+                        obj.get("operator_id").and_then(id) == obj.get("user_id").and_then(id)
+                    }
+                    Some("kick_me") => {
+                        obj.get("self_id").and_then(id) == obj.get("user_id").and_then(id)
+                    }
+                    Some("kick") => {
+                        obj.get("self_id").and_then(id) != obj.get("user_id").and_then(id)
+                    }
+                    _ => false,
+                }
+        }
+        Some("group_increase") => {
+            group && fields(&["sub_type", "operator_id"]) && subtype(obj, &["approve", "invite"])
+        }
         Some("group_ban") => {
             group
-                && operator
+                && fields(&["sub_type", "operator_id", "duration"])
                 && subtype(obj, &["ban", "lift_ban"])
                 && obj.get("duration").and_then(nonnegative_i64).is_some()
         }
         Some("group_upload") => {
             group
-                && no_subtype
+                && fields(&["file"])
                 && obj
                     .get("file")
                     .and_then(Value::as_object)
@@ -145,10 +175,12 @@ pub(super) fn notice(obj: &Object) -> bool {
                     })
         }
         Some("notify") => match obj.get("sub_type").and_then(Value::as_str) {
-            Some("poke") => obj.contains_key("target_id"),
-            Some("lucky_king") => group && obj.contains_key("target_id"),
+            // Private poke extensions omit group_id. Standard group poke includes it.
+            Some("poke") => fields(&["sub_type", "target_id"]),
+            Some("lucky_king") => group && fields(&["sub_type", "target_id"]),
             Some("honor") => {
                 group
+                    && fields(&["sub_type", "honor_type"])
                     && matches!(
                         obj.get("honor_type").and_then(Value::as_str),
                         Some("talkative" | "performer" | "emotion")

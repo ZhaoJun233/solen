@@ -266,10 +266,12 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
             "heartbeat"
         }
         Some("lifecycle")
-            if matches!(
-                obj.get("sub_type").and_then(Value::as_str),
-                Some("connect" | "enable" | "disable")
-            ) =>
+            if interval_ms.is_none()
+                && online.is_none()
+                && matches!(
+                    obj.get("sub_type").and_then(Value::as_str),
+                    Some("connect" | "enable" | "disable")
+                ) =>
         {
             "lifecycle"
         }

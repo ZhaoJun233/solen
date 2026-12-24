@@ -1,3 +1,4 @@
+mod crossfield;
 mod matrix;
 mod numbers;
 
@@ -107,6 +108,8 @@ async fn forward_ws_valid_heartbeat() {
 enum StreamOutcome {
     Timeout,
     Renewed,
+    Message,
+    NonMessage,
 }
 
 #[test]
@@ -163,7 +166,7 @@ async fn check_stream(frame: Value, expected: StreamOutcome) {
 }
 
 async fn check_frames(frames: &[impl ToString + Sync], expected: StreamOutcome) {
-    let valid = matches!(expected, StreamOutcome::Renewed);
+    let valid = !matches!(expected, StreamOutcome::Timeout);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -226,10 +229,18 @@ async fn check_frames(frames: &[impl ToString + Sync], expected: StreamOutcome) 
     let metrics = channel.metrics_snapshot();
     assert_eq!(metrics.connected, valid);
     assert_eq!(channel.is_ready(), valid);
-    assert_eq!(metrics.messages_in, 0);
+    if matches!(expected, StreamOutcome::Message) {
+        assert!(metrics.messages_in > 25);
+    } else {
+        assert_eq!(metrics.messages_in, 0);
+    }
     assert_eq!(metrics.reconnects, u64::from(!valid));
     if valid {
-        assert!(metrics.heartbeats > 25);
+        if matches!(expected, StreamOutcome::Renewed) {
+            assert!(metrics.heartbeats > 25);
+        } else {
+            assert_eq!(metrics.heartbeats, 0);
+        }
         assert_eq!(metrics.last_heartbeat_unix, 107);
     } else {
         assert!((Duration::from_millis(4800)..Duration::from_secs(6)).contains(&elapsed));
