@@ -244,7 +244,7 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
         return OneBotFrame::Malformed;
     };
     let interval_ms = match obj.get("interval") {
-        Some(value) => match value.as_u64() {
+        Some(value) => match events::nonnegative_i64(value) {
             Some(ms) if ms > 0 => Some(ms),
             _ => return OneBotFrame::Malformed,
         },
@@ -297,6 +297,8 @@ fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMes
     };
     let user_id = events::id(obj.get("user_id")?)?;
     let message_id = json_scalar_to_string(obj.get("message_id")?)?;
+    // Common validation permits int64 recall IDs. Message events declare only int32.
+    message_id.parse::<i32>().ok()?;
     let self_id = events::id(obj.get("self_id")?)?;
     let sender_name = match obj.get("sender") {
         Some(value) => {

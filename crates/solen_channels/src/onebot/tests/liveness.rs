@@ -1,4 +1,5 @@
 mod matrix;
+mod numbers;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,7 +162,7 @@ async fn check_stream(frame: Value, expected: StreamOutcome) {
     check_frames(&[frame], expected).await;
 }
 
-async fn check_frames(frames: &[Value], expected: StreamOutcome) {
+async fn check_frames(frames: &[impl ToString + Sync], expected: StreamOutcome) {
     let valid = matches!(expected, StreamOutcome::Renewed);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -199,6 +200,15 @@ async fn check_frames(frames: &[Value], expected: StreamOutcome) {
                 .await
                 .expect("send matrix");
         }
+        let count = u32::try_from(frames.len()).expect("bounded matrix");
+        timeout(limit, async {
+            while channel.bad_frames.lock().expect("counts").values().next() != Some(&count) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("each malformed frame counted before disconnect");
+        assert!(!channel.is_ready());
     }
     let frame = frames.first().expect("stream frame");
     let mut tick = tokio::time::interval(Duration::from_millis(200));

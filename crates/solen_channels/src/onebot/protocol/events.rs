@@ -3,6 +3,14 @@ use serde_json::{Map, Value};
 
 type Object = Map<String, Value>;
 
+pub(super) fn nonnegative_i64(value: &Value) -> Option<u64> {
+    u64::try_from(value.as_i64()?).ok()
+}
+
+fn int32(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_i64()?).ok()
+}
+
 pub(super) fn positive_id(raw: &str) -> bool {
     raw.parse::<i64>()
         .is_ok_and(|n| n > 0 && n.to_string() == raw)
@@ -64,7 +72,9 @@ pub(super) fn valid_message(obj: &Object, kind: &str) -> bool {
         if !["nickname", "card", "area", "level", "title"]
             .iter()
             .all(|k| fields.get(*k).is_none_or(Value::is_string))
-            || fields.get("age").is_some_and(|v| v.as_u64().is_none())
+            || fields
+                .get("age")
+                .is_some_and(|v| int32(v).is_none_or(|age| age < 0))
             || fields
                 .get("sex")
                 .is_some_and(|v| !matches!(v.as_str(), Some("male" | "female" | "unknown")))
@@ -75,7 +85,7 @@ pub(super) fn valid_message(obj: &Object, kind: &str) -> bool {
             return false;
         }
     }
-    if obj.get("font").is_some_and(|v| v.as_i64().is_none()) {
+    if obj.get("font").is_some_and(|v| int32(v).is_none()) {
         return false;
     }
     match obj.get("anonymous") {
@@ -119,7 +129,7 @@ pub(super) fn notice(obj: &Object) -> bool {
             group
                 && operator
                 && subtype(obj, &["ban", "lift_ban"])
-                && obj.get("duration").and_then(Value::as_u64).is_some()
+                && obj.get("duration").and_then(nonnegative_i64).is_some()
         }
         Some("group_upload") => {
             group
@@ -130,7 +140,7 @@ pub(super) fn notice(obj: &Object) -> bool {
                     .is_some_and(|file| {
                         text(file, "id")
                             && text(file, "name")
-                            && file.get("size").and_then(Value::as_u64).is_some()
+                            && file.get("size").and_then(nonnegative_i64).is_some()
                             && file.get("busid").and_then(Value::as_i64).is_some()
                     })
         }
