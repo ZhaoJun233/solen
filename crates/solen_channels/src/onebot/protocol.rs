@@ -8,7 +8,7 @@ use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
 use solen_core::policy::ChatVisibility;
 
-use super::envelope::validate_onebot_api_envelope;
+use super::envelope::{EnvelopeError, classify_response, echo_token};
 
 /// Normalized `OneBot` v11 message segment extracted from either array or CQ-code payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +147,7 @@ pub struct OneBotMetaEvent {
 pub struct OneBotApiResponse {
     /// Correlation token echoed back by the `OneBot` server.
     pub echo: String,
-    /// Response status (`"ok"` or `"failed"`).
+    /// Response status for a synchronous success.
     pub status: String,
     /// Numeric return code (`0` indicates success).
     pub retcode: i64,
@@ -164,15 +164,14 @@ pub enum OneBotFrame {
     Meta(OneBotMetaEvent),
     /// Correlated response whose envelope passed Fail-Closed validation.
     ApiResponse(OneBotApiResponse),
-    /// Structurally complete correlated response rejected by Fail-Closed envelope rules
-    /// (unexpected status or non-zero `retcode`); still valid protocol traffic for liveness.
+    /// A valid failure or asynchronous acceptance proves liveness without returning a result.
     ApiFailure {
         /// Correlation token recovered from `echo` so the waiting caller fails immediately.
         echo: String,
         /// Safe validation detail (never contains raw payloads or secrets).
         detail: String,
     },
-    /// Correlated response missing required envelope fields (malformed bad frame).
+    /// A malformed or contradictory response fails its caller without renewing liveness.
     InvalidApiResponse {
         /// Correlation token recovered from `echo` so the waiting caller fails immediately.
         echo: String,
@@ -213,30 +212,20 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
         };
     }
 
-    // Correlated WebSocket API action response is detected by non-empty `echo`.
-    if let Some(echo) = obj
-        .get("echo")
-        .and_then(json_scalar_to_string)
-        .filter(|token| !token.trim().is_empty() && token.trim() == token)
-    {
-        return match validate_onebot_api_envelope("ws", &value) {
-            Ok(resp) => OneBotFrame::ApiResponse(resp),
-            Err(err) => {
-                let detail = err.to_string();
-                let complete = matches!(
-                    obj.get("status").and_then(Value::as_str),
-                    Some("ok" | "failed" | "async")
-                ) && obj.get("retcode").and_then(Value::as_i64).is_some();
-                if complete {
-                    OneBotFrame::ApiFailure { echo, detail }
-                } else {
-                    OneBotFrame::InvalidApiResponse { echo, detail }
-                }
-            }
-        };
+    let Some(echo) = obj.get("echo").and_then(echo_token) else {
+        return OneBotFrame::Malformed;
+    };
+    match classify_response(obj, &echo) {
+        Ok(response) => OneBotFrame::ApiResponse(response),
+        Err(err @ EnvelopeError::Failure(_)) => OneBotFrame::ApiFailure {
+            echo,
+            detail: err.detail("ws"),
+        },
+        Err(err @ EnvelopeError::Invalid(_)) => OneBotFrame::InvalidApiResponse {
+            echo,
+            detail: err.detail("ws"),
+        },
     }
-
-    OneBotFrame::Malformed
 }
 
 fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
@@ -796,6 +785,10 @@ mod tests {
             OneBotFrame::ApiResponse(_)
         ));
         for invalid in [
+            r#"{"echo":"req-1","status":"failed","retcode":0}"#,
+            r#"{"echo":"req-1","status":"async","retcode":0}"#,
+            r#"{"echo":"req-1","status":"ok","retcode":1}"#,
+            r#"{"echo":"req-1","status":"ok","retcode":-1}"#,
             r#"{"echo":"req-1","status":"" ,"retcode":0}"#,
             r#"{"echo":"req-1","status":"unknown","retcode":0}"#,
             r#"{"echo":"req-1","status":"ok"}"#,
@@ -811,10 +804,9 @@ mod tests {
             );
         }
         for failed in [
-            r#"{"echo":"req-1","status":"failed","retcode":0}"#,
-            r#"{"echo":"req-1","status":"async","retcode":0}"#,
-            r#"{"echo":"req-1","status":"ok","retcode":1}"#,
-            r#"{"echo":"req-1","status":"ok","retcode":-1}"#,
+            r#"{"echo":"req-1","status":"failed","retcode":1404}"#,
+            r#"{"echo":"req-1","status":"failed","retcode":-1}"#,
+            r#"{"echo":"req-1","status":"async","retcode":1}"#,
         ] {
             assert!(
                 matches!(parse_onebot_frame(failed), OneBotFrame::ApiFailure { .. }),

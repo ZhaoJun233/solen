@@ -892,7 +892,7 @@ mod tests {
         clock.set(1_700_000_025);
         assert!(
             channel
-                .route_frame(7, r#"{"echo":"req","status":"failed","retcode":0}"#)
+                .route_frame(7, r#"{"echo":"req","status":"failed","retcode":1404}"#)
                 .expect("api failure consumed")
                 .is_none()
         );

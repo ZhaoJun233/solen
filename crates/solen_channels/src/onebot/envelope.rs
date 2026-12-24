@@ -1,47 +1,71 @@
-//! Single Fail-Closed `OneBot` v11 API envelope validator shared by HTTP and `WebSocket` actions.
-//! Missing `status`/`retcode`, unexpected status, or non-zero `retcode` are rejected explicitly.
+//! Only synchronous success returns data. Valid failures still prove WS liveness.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use solen_core::error::SolenError;
 
 use super::protocol::{OneBotApiResponse, json_scalar_to_string};
 
-/// Validates a parsed `OneBot` v11 API response envelope. Only `status == "ok"` with
-/// `retcode == 0` and both fields present is accepted.
-///
-/// # Errors
-/// Returns [`SolenError::Permanent`] for non-object bodies, missing or mistyped fields,
-/// unexpected status values, or non-zero return codes.
-pub fn validate_onebot_api_envelope(
+pub(super) enum EnvelopeError {
+    Failure(i64),
+    Invalid(&'static str),
+}
+
+impl EnvelopeError {
+    pub(super) fn detail(&self, action: &str) -> String {
+        match self {
+            Self::Failure(code) => format!("onebot api '{action}' failed (retcode={code})"),
+            Self::Invalid(reason) => format!("onebot api '{action}' invalid envelope: {reason}"),
+        }
+    }
+}
+
+pub(super) fn echo_token(value: &Value) -> Option<String> {
+    json_scalar_to_string(value).filter(|v| !v.is_empty() && v.trim() == v)
+}
+
+pub(super) fn classify_response(
+    obj: &Map<String, Value>,
+    echo: &str,
+) -> Result<OneBotApiResponse, EnvelopeError> {
+    use EnvelopeError::{Failure, Invalid};
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or(Invalid("missing string status"))?;
+    let retcode = obj
+        .get("retcode")
+        .and_then(Value::as_i64)
+        .ok_or(Invalid("missing integer retcode"))?;
+    let data = obj.get("data").unwrap_or(&Value::Null);
+    match (status, retcode) {
+        ("ok", 0) => Ok(OneBotApiResponse {
+            echo: echo.to_owned(),
+            status: status.to_owned(),
+            retcode,
+            data: data.clone(),
+        }),
+        // OneBot v11 async acceptance has no synchronous result payload.
+        ("async", 1) if !data.is_null() => Err(Invalid("unexpected async data")),
+        ("async", 1) => Err(Failure(retcode)),
+        ("failed", code) if !matches!(code, 0 | 1) => Err(Failure(code)),
+        _ => Err(Invalid("inconsistent status and retcode")),
+    }
+}
+
+fn validate_onebot_api_envelope(
     action: &str,
     body: &Value,
 ) -> Result<OneBotApiResponse, SolenError> {
     let Some(obj) = body.as_object() else {
         return Err(invalid_envelope(action, "envelope is not a JSON object"));
     };
-    let Some(status) = obj.get("status").and_then(Value::as_str) else {
-        return Err(invalid_envelope(action, "envelope missing string status"));
-    };
-    let Some(retcode) = obj.get("retcode").and_then(Value::as_i64) else {
-        return Err(invalid_envelope(action, "envelope missing integer retcode"));
-    };
-    if status != "ok" || retcode != 0 {
-        return Err(SolenError::Permanent {
-            component: "channels",
-            detail: format!("onebot api '{action}' failed (retcode={retcode})"),
-        });
-    }
     let echo = match obj.get("echo") {
         None => String::new(),
-        Some(value) => json_scalar_to_string(value)
-            .filter(|v| !v.is_empty() && v.trim() == v)
-            .ok_or_else(|| invalid_envelope(action, "invalid echo"))?,
+        Some(value) => echo_token(value).ok_or_else(|| invalid_envelope(action, "invalid echo"))?,
     };
-    Ok(OneBotApiResponse {
-        echo,
-        status: status.to_owned(),
-        retcode,
-        data: obj.get("data").cloned().unwrap_or(Value::Null),
+    classify_response(obj, &echo).map_err(|err| SolenError::Permanent {
+        component: "channels",
+        detail: err.detail(action),
     })
 }
 
@@ -58,10 +82,10 @@ pub fn parse_onebot_http_response(
     validate_onebot_api_envelope(action, &parsed)
 }
 
-fn invalid_envelope(action: &str, reason: &str) -> SolenError {
+fn invalid_envelope(action: &str, reason: &'static str) -> SolenError {
     SolenError::Permanent {
         component: "channels",
-        detail: format!("onebot api '{action}' invalid envelope: {reason}"),
+        detail: EnvelopeError::Invalid(reason).detail(action),
     }
 }
 
