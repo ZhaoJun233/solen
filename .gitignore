@@ -17,3 +17,11 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+/AGENTS.md
+/CLAUDE.md
+/docs/architecture/*-PLAN.md
+/docs/rfcs/
+/docs/plans/
+/plans/
+/docs/reviews/

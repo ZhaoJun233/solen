@@ -61,7 +61,7 @@
       },
       {
         "label": "Documentation",
-        "paths": ["docs/**", "README.md", "README.zh.md", "AGENTS.md"]
+        "paths": ["docs/**", "README.md", "README.zh.md"]
       },
       {
         "label": "Dependencies",

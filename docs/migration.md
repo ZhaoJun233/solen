@@ -56,5 +56,3 @@ No receipt field carries chat content, secret values, or arbitrary filesystem pa
 ## Related documentation
 
 - [Deployment and legacy cutover scripts](../deploy/README.md)
-- [RFC 0002: Pure Bot Assistant Architecture](rfcs/0002-solen-pure-bot-architecture.md)
-- [Pure Bot Architecture Plan](architecture/PURE-BOT-ARCHITECTURE-PLAN.md)

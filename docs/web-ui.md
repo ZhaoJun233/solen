@@ -2,7 +2,7 @@
 
 Vue 3 · TypeScript · Tailwind CSS · Reka UI · Vite
 
-Solen's default build and the `--no-default-features` (`minimal`) build are **fully headless**: no frontend is compiled, no static assets are embedded, and no Node/Vite build or network dependency is introduced. The console is an explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) mounted at `/ui/` with Hash routing and a deterministic `/web/assets/{*path}` static handler, as defined by [RFC 0003](rfcs/0003-solen-optional-web-ui.md) (limited amendment to [RFC 0002](rfcs/0002-solen-pure-bot-architecture.md) §2.1).
+Solen's default and `--no-default-features` (`minimal`) builds are **fully headless**. They skip frontend compilation and embedded assets, so they require no Node.js, Vite, or network access for the UI. Enable `web-ui` (`web` or `web-minimal`) to serve the console at `/ui/` with hash routing and static assets at `/web/assets/{*path}`.
 
 ## Product Preview
 
@@ -30,10 +30,10 @@ cargo run -p solen_server --bin solend --features web-ui
 ```
 
 - Default and `minimal` builds never compile the frontend or read `frontend/dist`; when `web-ui` is enabled, `solen_control`'s `build.rs` verifies the manifest hashes and path boundaries or aborts the build.
-- `/api/v1/*` remains a single-operator shared Bearer management plane (see [AGENTS.md](../AGENTS.md)); the console keeps the token in memory only and never persists it.
+- The [security model](../README.md#security-model) gives a single operator full control of `/api/v1/*` through a shared Bearer token. The console keeps the token in memory only.
 - Headless builds keep the `/web/assets/*` `404` + `Cache-Control: no-store` guardrail.
 
-## Boundaries (RFC 0003)
+## Boundaries
 
 - **Read-only observability plus controlled lightweight governance**: no online chat, no message replay, no browser-initiated `solend` restart/upgrade, and no raw host log reading.
 - **No long-term memory content**: the browser never requests `/api/v1/memory/facts`; reminder details render only once the server-side redacted metadata projection is ready.

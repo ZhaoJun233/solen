@@ -2,7 +2,7 @@
 
 Vue 3 · TypeScript · Tailwind CSS · Reka UI · Vite
 
-依据 [RFC 0003](../docs/rfcs/0003-solen-optional-web-ui.md)（限定修订 [RFC 0002](../docs/rfcs/0002-solen-pure-bot-architecture.md) §2.1），Solen 的默认构建与 `--no-default-features`（`minimal`）构建**保持完全无头**：不编译前端、不嵌入静态资产、不引入 Node/Vite 构建或联网依赖。
+Solen 的默认构建与 `--no-default-features`（`minimal`）构建均为**无头模式**。这两种构建都不编译前端或嵌入静态资源，也无需安装 Node.js、Vite 或联网下载前端依赖。
 
 前端仅作为**显式 opt-in** 的 `web-ui` feature 变体（`web` / `web-minimal`）交付物，在启用时挂载于 `/ui/`，并采用 Hash 路由与确定性静态资产处理器 `/web/assets/{*path}`。界面说明、边界清单与四张产品截图见 [docs/web-ui.md](../docs/web-ui.md)。
 

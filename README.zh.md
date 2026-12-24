@@ -25,7 +25,7 @@
 
 - **轻量双二进制（`solend` + `solen`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8`、SeaORM `2`（SQLite WAL），并锁定引入全部 11 个 `AsterForge` 通用服务 crate：`aster_forge_config`、`aster_forge_crypto`、`aster_forge_db`、`aster_forge_db_migration`、`aster_forge_http`、`aster_forge_logging`、`aster_forge_metrics`、`aster_forge_observability`、`aster_forge_panic`、`aster_forge_runtime`、`aster_forge_utils`；目标常驻 RSS `< 35–50 MiB`。
 - **默认 Fail-Closed 与编译期护栏**：默认仅绑定回环地址，`official:` 信任域严格隔离，全仓零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`，聊天消息面采用三级权限（`Owner` / `Admin` / `Member` + 显式 `Blocked`）读写分离；`scripts/check-crate-layers.py` 自动守卫 9-Crate 单向无环分层。
-- **默认完全无头**：默认与 `minimal` 构建不编译前端、不嵌入静态资产、不引入 Node/Vite 构建依赖；控制面提供 `/healthz`、`/readyz`、`/metrics`、平台 webhook / 反向 WebSocket 挂载，以及 `18 操作 / 13 路径` 的 JSON 路由清单（含 `/api/v1/*` 与 OpenAPI 3.1），并保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。另提供显式 opt-in 的 `web-ui` 特性变体（`web` / `web-minimal`），以 `/ui/` 挂载轻量同源控制台，详见 [docs/web-ui.md](docs/web-ui.md) 与 [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md)。
+- **默认完全无头**：默认与 `minimal` 构建不编译前端、不嵌入静态资产、不引入 Node/Vite 构建依赖；控制面提供 `/healthz`、`/readyz`、`/metrics`、平台 webhook / 反向 WebSocket 挂载，以及 `18 操作 / 13 路径` 的 JSON 路由清单（含 `/api/v1/*` 与 OpenAPI 3.1），并保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。另提供显式 opt-in 的 `web-ui` 特性变体（`web` / `web-minimal`），以 `/ui/` 挂载轻量同源控制台，详见 [docs/web-ui.md](docs/web-ui.md)。
 - **四通道均已落地且互相隔离**：`Local`、`OneBot v11`、`Feishu` 与 `QQ Official`；`QQ Official` 默认关闭（`enabled = false`），并维持强防护的 `official:` 信任域隔离。
 - **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选工具 `websearch`、`fetch_doc`、`memory_write`（非只读，锁定当前会话作用域）与独立可选 `reminder`；通过统一 `ToolProvider` 接入 SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
 
@@ -155,13 +155,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 - [部署与 Compose 指南](deploy/README.md) — 多架构镜像构建、根目录 `docker-compose.yml`、systemd 单元与旧库切换脚本
 - [可选 Web UI 控制台](docs/web-ui.md) — 产品截图、前端技术栈与 `web-ui` 构建方式
 - [旧库迁移指南](docs/migration.md) — `solen migrate-from-botagent`（`v14..=v20`）
-- [纯净 Bot 助手架构正式规划（v1.0）](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
-- [RFC 0004：本地 UDS 隔离与 SQLite v4 预算账表](docs/rfcs/0004-solen-v010-uds-and-budget-v4.md)
-- [RFC 0003：Solen 可选 Web UI 变体](docs/rfcs/0003-solen-optional-web-ui.md)
-- [RFC 0002：纯净 Bot 助手架构优化与范围收敛](docs/rfcs/0002-solen-pure-bot-architecture.md)
-- [RFC 0001：Phase 0 历史架构基线](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Solen 品牌与视觉规范](docs/brand/BRAND-GUIDE.md)
-- [仓库工程标准与隐私红线（`AGENTS.md`）](AGENTS.md)
 
 ## 开源协议
 

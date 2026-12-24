@@ -26,7 +26,7 @@
 - **Two lean binaries (`solend` + `solen`)** built on Rust Edition 2024 (`MSRV 1.95.0`), Axum `0.8`, SeaORM `2` (SQLite WAL), and 11 pinned `AsterForge` shared service crates: `aster_forge_config`, `aster_forge_crypto`, `aster_forge_db`, `aster_forge_db_migration`, `aster_forge_http`, `aster_forge_logging`, `aster_forge_metrics`, `aster_forge_observability`, `aster_forge_panic`, `aster_forge_runtime`, `aster_forge_utils`.
 - **Fail-Closed by default**: loopback bind by default, strict `official:` trust-domain isolation, compile-time zero-`unsafe` / zero-panic workspace lint floor, and three-tier RBAC (`Owner` / `Admin` / `Member` + explicit `Blocked`) with read/write tool gating for the chat message plane.
 - **9-crate acyclic layered workspace**: strict Layer 0 → Layer 3 boundaries (with isolated Layer 1 `solen_providers` and zero-IO Layer 2 `solen_engine`) enforced automatically in CI via `scripts/check-crate-layers.py`.
-- **Headless by default**: default and `minimal` builds ship zero frontend bundle, no Node/Vite build, and no embedded assets. The control plane serves `/healthz`, `/readyz`, `/metrics`, platform webhook / reverse WebSocket mounts, and an 18-operation / 13-path JSON route manifest (including `/api/v1/*` with OpenAPI 3.1), preserving the `/web/assets/*` `404 no-store` guardrail. An explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) adds a lightweight same-origin console — see [docs/web-ui.md](docs/web-ui.md) and [RFC 0003](docs/rfcs/0003-solen-optional-web-ui.md).
+- **Headless by default**: default and `minimal` builds ship zero frontend bundle, no Node/Vite build, and no embedded assets. The control plane serves `/healthz`, `/readyz`, `/metrics`, platform webhook / reverse WebSocket mounts, and an 18-operation / 13-path JSON route manifest (including `/api/v1/*` with OpenAPI 3.1), preserving the `/web/assets/*` `404 no-store` guardrail. An explicit opt-in `web-ui` feature variant (`web` / `web-minimal`) adds a lightweight same-origin console — see [docs/web-ui.md](docs/web-ui.md).
 - **Four implemented channels, isolated**: `Local`, `OneBot v11`, `Feishu`, and `QQ Official`. `QQ Official` is disabled by default (`enabled = false`) and keeps the hardened `official:` trust domain.
 - **Native Rust tools + standard MCP**: built-in tools `websearch`, `fetch_doc`, `memory_write` (non-read-only, locked to the current conversation scope), and optional `reminder`; a single `ToolProvider` abstraction fronts SSRF-guarded Streamable HTTP / optional stdio MCP.
 
@@ -156,13 +156,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 - [Deployment & Compose Guide](deploy/README.md) — multi-arch image build, root `docker-compose.yml`, systemd unit, and legacy cutover scripts
 - [Optional Web UI Console](docs/web-ui.md) — screenshots, frontend stack, and `web-ui` build
 - [Legacy Migration Guide](docs/migration.md) — `solen migrate-from-botagent` (`v14..=v20`)
-- [Pure Bot Architecture Plan (v1.0)](docs/architecture/PURE-BOT-ARCHITECTURE-PLAN.md)
-- [RFC 0004: Local UDS Isolation and SQLite v4 Budget Ledger](docs/rfcs/0004-solen-v010-uds-and-budget-v4.md)
-- [RFC 0003: Optional `web-ui` Variant](docs/rfcs/0003-solen-optional-web-ui.md)
-- [RFC 0002: Pure Bot Assistant Architecture](docs/rfcs/0002-solen-pure-bot-architecture.md)
-- [RFC 0001: Historical Phase 0 Baseline](docs/rfcs/0001-solen-rust-architecture-baseline.md)
 - [Brand & Visual Guide](docs/brand/BRAND-GUIDE.md)
-- [Engineering Rules (`AGENTS.md`)](AGENTS.md)
 
 ## License
 
