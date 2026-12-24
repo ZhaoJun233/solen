@@ -31,10 +31,12 @@ pub fn validate_onebot_api_envelope(
             detail: format!("onebot api '{action}' failed (retcode={retcode})"),
         });
     }
-    let echo = obj
-        .get("echo")
-        .and_then(json_scalar_to_string)
-        .unwrap_or_default();
+    let echo = match obj.get("echo") {
+        None => String::new(),
+        Some(value) => json_scalar_to_string(value)
+            .filter(|v| !v.is_empty() && v.trim() == v)
+            .ok_or_else(|| invalid_envelope(action, "invalid echo"))?,
+    };
     Ok(OneBotApiResponse {
         echo,
         status: status.to_owned(),
@@ -78,6 +80,8 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::Permanent);
         }
         for value in [
+            json!({"status":"ok","retcode":0,"echo":[]}),
+            json!({"status":"ok","retcode":0,"echo":" "}),
             json!({}),
             json!({"status": "ok"}),
             json!({"retcode": 0}),

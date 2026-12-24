@@ -1,3 +1,5 @@
+mod matrix;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,7 +108,60 @@ enum StreamOutcome {
     Renewed,
 }
 
+#[test]
+fn malformed_matrix_never_dispatches_or_revives_reverse_ws() {
+    use crate::onebot::protocol::{OneBotFrame, parse_onebot_frame};
+    for frame in matrix::malformed() {
+        let raw = frame.to_string();
+        assert_eq!(parse_onebot_frame(&raw), OneBotFrame::Malformed, "{raw}");
+        let clock = Arc::new(TestClock::new(100));
+        let mut channel = build_channel(clock.clone());
+        channel.config.heartbeat_timeout_secs = 10;
+        let channel = Arc::new(channel);
+        let id = channel.on_connected(Arc::new(NoopSender));
+        clock.set(120);
+        assert!(!channel.is_ready());
+        assert!(
+            channel
+                .clone()
+                .prepare_text_frame(id, raw)
+                .expect("consume")
+                .is_none()
+        );
+        let m = channel.metrics_snapshot();
+        assert_eq!(
+            (
+                channel.is_ready(),
+                m.last_heartbeat_unix,
+                m.heartbeats,
+                m.messages_in
+            ),
+            (false, 100, 0, 0)
+        );
+        assert_eq!(channel.bad_frames.lock().expect("lock").get(&id), Some(&1));
+    }
+}
+
+#[tokio::test]
+async fn forward_ws_rejects_missing_body_and_blank_ids() {
+    let [empty, user, group] = matrix::r3();
+    tokio::join!(
+        check_stream(empty, StreamOutcome::Timeout),
+        check_stream(user, StreamOutcome::Timeout),
+        check_stream(group, StreamOutcome::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn forward_ws_rejects_malformed_matrix() {
+    check_frames(&matrix::malformed(), StreamOutcome::Timeout).await;
+}
+
 async fn check_stream(frame: Value, expected: StreamOutcome) {
+    check_frames(&[frame], expected).await;
+}
+
+async fn check_frames(frames: &[Value], expected: StreamOutcome) {
     let valid = matches!(expected, StreamOutcome::Renewed);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -138,6 +193,14 @@ async fn check_stream(frame: Value, expected: StreamOutcome) {
     .expect("registered");
     clock.set(107);
     let start = Instant::now();
+    if frames.len() > 1 {
+        for frame in frames {
+            peer.send(Message::text(frame.to_string()))
+                .await
+                .expect("send matrix");
+        }
+    }
+    let frame = frames.first().expect("stream frame");
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     let window = tokio::time::sleep(Duration::from_millis(6400));
     tokio::pin!(window);
@@ -152,6 +215,8 @@ async fn check_stream(frame: Value, expected: StreamOutcome) {
     let elapsed = start.elapsed();
     let metrics = channel.metrics_snapshot();
     assert_eq!(metrics.connected, valid);
+    assert_eq!(channel.is_ready(), valid);
+    assert_eq!(metrics.messages_in, 0);
     assert_eq!(metrics.reconnects, u64::from(!valid));
     if valid {
         assert!(metrics.heartbeats > 25);

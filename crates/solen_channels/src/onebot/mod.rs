@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(channel.metrics_snapshot().heartbeats, 1);
 
         clock.set(1_700_000_020);
-        let notice = r#"{"post_type":"notice","notice_type":"group_increase"}"#;
+        let notice = r#"{"post_type":"notice","notice_type":"group_increase","self_id":10000,"group_id":10001,"user_id":10002,"operator_id":10003,"sub_type":"approve"}"#;
         assert!(channel.route_frame(7, notice).expect("notice").is_none());
         assert_eq!(
             channel.metrics_snapshot().last_heartbeat_unix,

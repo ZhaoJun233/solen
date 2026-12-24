@@ -14,7 +14,7 @@ use solen_core::ports::{BoxFuture, ChannelOutboundPort, OutboundMessage};
 use super::OneBotV11Channel;
 use super::envelope::parse_onebot_http_response;
 use super::protocol::{
-    encode_outbound_segments, extract_quote_preview, parse_message_value, resolve_outbound_target,
+    encode_outbound_segments, extract_quote_preview, message_segments, resolve_outbound_target,
 };
 use crate::chunking::split_markdown_safe;
 
@@ -32,10 +32,13 @@ impl OneBotV11Channel {
         let data = self
             .call_action("get_msg", json!({ "message_id": id_val }))
             .await?;
-        let Some(msg_field) = data.get("message").or_else(|| data.get("raw_message")) else {
-            return Ok(None);
-        };
-        let segments = parse_message_value(msg_field);
+        let segments =
+            data.as_object()
+                .and_then(message_segments)
+                .ok_or_else(|| SolenError::Permanent {
+                    component: "channels",
+                    detail: "invalid onebot get_msg response body".to_owned(),
+                })?;
         Ok(extract_quote_preview(
             &segments,
             super::MAX_QUOTE_PREVIEW_CHARS,

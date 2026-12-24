@@ -1,6 +1,8 @@
 //! Pure `OneBot` v11 protocol parsing (array segments, CQ-code strings, meta events, API echoes)
 //! and outbound payload encoding. Zero network or filesystem IO.
 
+mod events;
+
 use serde_json::{Value, json};
 use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
@@ -197,19 +199,16 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
         let Some(post_type) = value.as_str() else {
             return OneBotFrame::Malformed;
         };
+        if !events::valid_common(obj) {
+            return OneBotFrame::Malformed;
+        }
         return match post_type {
             "meta_event" => parse_meta_event(obj),
             "message" => {
                 parse_message_event(obj).map_or(OneBotFrame::Malformed, OneBotFrame::Message)
             }
-            "notice" | "request"
-                if obj
-                    .get(&format!("{post_type}_type"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.trim().is_empty()) =>
-            {
-                OneBotFrame::NonMessage
-            }
+            "notice" if events::notice(obj) => OneBotFrame::NonMessage,
+            "request" if events::request(obj) => OneBotFrame::NonMessage,
             _ => OneBotFrame::Malformed,
         };
     }
@@ -218,14 +217,16 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
     if let Some(echo) = obj
         .get("echo")
         .and_then(json_scalar_to_string)
-        .filter(|token| !token.is_empty())
+        .filter(|token| !token.trim().is_empty() && token.trim() == token)
     {
         return match validate_onebot_api_envelope("ws", &value) {
             Ok(resp) => OneBotFrame::ApiResponse(resp),
             Err(err) => {
                 let detail = err.to_string();
-                let complete = obj.get("status").and_then(Value::as_str).is_some()
-                    && obj.get("retcode").and_then(Value::as_i64).is_some();
+                let complete = matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("ok" | "failed" | "async")
+                ) && obj.get("retcode").and_then(Value::as_i64).is_some();
                 if complete {
                     OneBotFrame::ApiFailure { echo, detail }
                 } else {
@@ -239,11 +240,7 @@ pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
 }
 
 fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
-    let Some(self_id) = obj
-        .get("self_id")
-        .and_then(json_scalar_to_string)
-        .filter(|id| !id.trim().is_empty())
-    else {
+    let Some(self_id) = obj.get("self_id").and_then(events::id) else {
         return OneBotFrame::Malformed;
     };
     let interval_ms = match obj.get("interval") {
@@ -263,7 +260,11 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
         None => None,
     };
     let sub_type = match obj.get("meta_event_type").and_then(Value::as_str) {
-        Some("heartbeat") if interval_ms.is_some() && online.is_some() => "heartbeat",
+        Some("heartbeat")
+            if !obj.contains_key("sub_type") && interval_ms.is_some() && online.is_some() =>
+        {
+            "heartbeat"
+        }
         Some("lifecycle")
             if matches!(
                 obj.get("sub_type").and_then(Value::as_str),
@@ -284,30 +285,19 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
 
 fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMessageEvent> {
     let message_type = obj.get("message_type").and_then(Value::as_str)?;
+    if !events::valid_message(obj, message_type) {
+        return None;
+    }
     let scope = match message_type {
-        "group" => {
-            let group_id = obj.get("group_id").and_then(json_scalar_to_string)?;
-            if group_id.is_empty() {
-                return None;
-            }
-            OneBotMessageScope::Group { group_id }
-        }
+        "group" => OneBotMessageScope::Group {
+            group_id: events::id(obj.get("group_id")?)?,
+        },
         "private" => OneBotMessageScope::Private,
         _ => return None,
     };
-
-    let user_id = obj.get("user_id").and_then(json_scalar_to_string)?;
-    if user_id.is_empty() {
-        return None;
-    }
-    let message_id = obj.get("message_id").and_then(json_scalar_to_string)?;
-    if message_id.is_empty() {
-        return None;
-    }
-    let self_id = match obj.get("self_id") {
-        Some(value) => json_scalar_to_string(value).filter(|id| !id.trim().is_empty())?,
-        None => String::new(),
-    };
+    let user_id = events::id(obj.get("user_id")?)?;
+    let message_id = json_scalar_to_string(obj.get("message_id")?)?;
+    let self_id = events::id(obj.get("self_id")?)?;
     let sender_name = match obj.get("sender") {
         Some(value) => {
             let sender = value.as_object()?;
@@ -323,14 +313,7 @@ fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMes
     .unwrap_or(&user_id)
     .to_owned();
 
-    let raw = optional_text(obj, "raw_message")?;
-    let segments = match obj.get("message") {
-        Some(Value::Array(items)) => parse_array_segments(items)?,
-        Some(Value::String(cq_text)) => parse_cq_string(cq_text),
-        Some(_) => return None,
-        None => parse_cq_string(raw),
-    };
-
+    let segments = message_segments(obj)?;
     Some(OneBotMessageEvent {
         self_id,
         message_id,
@@ -339,6 +322,23 @@ fn parse_message_event(obj: &serde_json::Map<String, Value>) -> Option<OneBotMes
         sender_name,
         segments,
     })
+}
+
+pub(super) fn message_segments(obj: &serde_json::Map<String, Value>) -> Option<Vec<OneBotSegment>> {
+    let raw = optional_text(obj, "raw_message")?;
+    if obj.contains_key("raw_message") && raw.trim().is_empty() {
+        return None;
+    }
+    let segments = match obj.get("message") {
+        Some(Value::Array(items)) => parse_array_segments(items)?,
+        Some(Value::String(cq_text)) => checked_cq_string(cq_text)?,
+        Some(_) => return None,
+        None => checked_cq_string(raw)?,
+    };
+    segments
+        .iter()
+        .any(|s| !matches!(s, OneBotSegment::Text(text) if text.trim().is_empty()))
+        .then_some(segments)
 }
 
 fn optional_text<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -358,8 +358,8 @@ pub fn parse_message_value(value: &Value) -> Vec<OneBotSegment> {
 fn parse_array_segments(items: &[Value]) -> Option<Vec<OneBotSegment>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let kind = item.get("type")?.as_str()?.trim();
-        if kind.is_empty() {
+        let kind = item.get("type")?.as_str()?;
+        if kind.is_empty() || kind.chars().any(char::is_whitespace) {
             return None;
         }
         let data = item.get("data")?.as_object()?;
@@ -367,23 +367,15 @@ fn parse_array_segments(items: &[Value]) -> Option<Vec<OneBotSegment>> {
             "text" => {
                 data.get("text")?.as_str()?;
             }
-            "at" => {
-                json_scalar_to_string(data.get("qq")?)?;
-            }
-            "reply" => {
-                json_scalar_to_string(data.get("id")?)?;
-            }
             "image" => {
                 optional_text(data, "url")?;
                 optional_text(data, "file")?;
             }
             _ => {}
         }
-        if let Some(seg) = classify_segment(kind, |field| {
+        out.push(classify_segment(kind, |field| {
             data.get(field).and_then(json_scalar_to_string)
-        }) {
-            out.push(seg);
-        }
+        })?);
     }
     Some(out)
 }
@@ -391,6 +383,10 @@ fn parse_array_segments(items: &[Value]) -> Option<Vec<OneBotSegment>> {
 /// Parses a CQ-code formatted `OneBot` v11 message string safely without string slicing panics.
 #[must_use]
 pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
+    checked_cq_string(input).unwrap_or_default()
+}
+
+fn checked_cq_string(input: &str) -> Option<Vec<OneBotSegment>> {
     let mut segments = Vec::new();
     let mut text_buf = String::new();
     let mut chars = input.chars().peekable();
@@ -412,17 +408,13 @@ pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
                 tag_body.push(next_ch);
             }
             if !closed {
-                text_buf.push_str("[CQ:");
-                text_buf.push_str(&tag_body);
-                continue;
+                return None;
             }
             if !text_buf.is_empty() {
                 segments.push(OneBotSegment::Text(unescape_cq_text(&text_buf)));
                 text_buf.clear();
             }
-            if let Some(seg) = parse_cq_tag_body(&tag_body) {
-                segments.push(seg);
-            }
+            segments.push(parse_cq_tag_body(&tag_body)?);
         } else {
             text_buf.push(ch);
         }
@@ -430,7 +422,7 @@ pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
     if !text_buf.is_empty() {
         segments.push(OneBotSegment::Text(unescape_cq_text(&text_buf)));
     }
-    segments
+    Some(segments)
 }
 
 fn peek_starts_with_cq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
@@ -443,15 +435,17 @@ fn peek_starts_with_cq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
 
 fn parse_cq_tag_body(body: &str) -> Option<OneBotSegment> {
     let mut parts = body.split(',');
-    let kind = parts.next()?.trim();
-    if kind.is_empty() {
+    let kind = parts.next()?;
+    if kind.is_empty() || kind.chars().any(char::is_whitespace) {
         return None;
     }
     let mut params: Vec<(&str, String)> = Vec::new();
     for pair in parts {
-        if let Some((k, v)) = pair.split_once('=') {
-            params.push((k.trim(), unescape_cq_param(v)));
+        let (key, value) = pair.split_once('=')?;
+        if key.trim().is_empty() {
+            return None;
         }
+        params.push((key, unescape_cq_param(value)));
     }
     classify_segment(kind, |field| {
         params
@@ -475,26 +469,12 @@ where
             }
         }
         "at" => {
-            let qq = get_field("qq").unwrap_or_default();
-            let trimmed = qq.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(OneBotSegment::At {
-                    qq: trimmed.to_owned(),
-                })
-            }
+            let qq = get_field("qq")?;
+            (qq == "all" || events::positive_id(&qq)).then_some(OneBotSegment::At { qq })
         }
         "reply" => {
-            let id = get_field("id").unwrap_or_default();
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(OneBotSegment::Reply {
-                    message_id: trimmed.to_owned(),
-                })
-            }
+            let message_id = get_field("id")?;
+            events::message_id(&message_id).then_some(OneBotSegment::Reply { message_id })
         }
         "image" => {
             let candidate = get_field("url")
@@ -651,7 +631,7 @@ mod tests {
     fn rejects_mistyped_optional_fields_before_fallback() {
         use serde_json::json;
         let lifecycle = json!({"post_type":"meta_event","meta_event_type":"lifecycle","self_id":10001,"sub_type":"connect"});
-        let message = json!({"post_type":"message","message_type":"private","user_id":10001,"message_id":1,"raw_message":"fallback"});
+        let message = json!({"post_type":"message","message_type":"private","self_id":10000,"user_id":10001,"message_id":1,"raw_message":"fallback"});
         assert!(matches!(
             parse_onebot_frame(&message.to_string()),
             OneBotFrame::Message(_)
@@ -796,7 +776,9 @@ mod tests {
             OneBotFrame::Malformed
         );
         assert_eq!(
-            parse_onebot_frame(r#"{"post_type":"notice","notice_type":"group_increase"}"#),
+            parse_onebot_frame(
+                r#"{"post_type":"notice","notice_type":"group_increase","self_id":10000,"group_id":10001,"user_id":10002,"operator_id":10003,"sub_type":"approve"}"#
+            ),
             OneBotFrame::NonMessage
         );
         assert!(matches!(
@@ -812,6 +794,8 @@ mod tests {
             OneBotFrame::ApiResponse(_)
         ));
         for invalid in [
+            r#"{"echo":"req-1","status":"" ,"retcode":0}"#,
+            r#"{"echo":"req-1","status":"unknown","retcode":0}"#,
             r#"{"echo":"req-1","status":"ok"}"#,
             r#"{"echo":"req-1","retcode":0}"#,
             r#"{"echo":"req-1","status":"ok","retcode":"0"}"#,
