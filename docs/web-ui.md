@@ -26,8 +26,12 @@ npm ci
 npm run build
 cd ..
 cargo build -p solen_server --features web-ui --locked
-cargo run -p solen_server --bin solend --features web-ui
+read -rsp 'Control token: ' SOLEN_CONTROL_TOKEN && echo
+export SOLEN_CONTROL_TOKEN
+target/debug/solend
 ```
+
+At the hidden Bash prompt, paste a fresh 64-character random hex token from your password manager. With the default configuration, open `http://127.0.0.1:18245/ui/` and enter the same token to unlock the console. Without a configured token, protected API calls return `503 control_auth_unconfigured`. Keep the token out of URLs and shell history. Run `unset SOLEN_CONTROL_TOKEN` after shutdown.
 
 - Default and `minimal` builds never compile the frontend or read `frontend/dist`; when `web-ui` is enabled, `solen_control`'s `build.rs` verifies the manifest hashes and path boundaries or aborts the build.
 - The [security model](../README.md#security-model) gives a single operator full control of `/api/v1/*` through a shared Bearer token. The console keeps the token in memory only.

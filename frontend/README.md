@@ -16,7 +16,7 @@ Solen 的默认构建与 `--no-default-features`（`minimal`）构建均为**无
 
 ## 截图更新
 
-四张 1440 × 900 产品截图位于 `../docs/assets/ui/`，展示与说明收拢在 [docs/web-ui.md](../docs/web-ui.md)。在仓库根目录执行 `cargo build -p solen_server --features web-ui --locked` 并准备最新的 `frontend/dist`；在 `frontend/` 下运行 `npm run test:e2e` 时，设置 `SOLEN_PREVIEW_DIR=../docs/assets/ui` 可更新这四张截图。截图只在测试自行启动的合成实例上生成，使用真实 API，先于故障注入。设置 `SOLEN_HEADED=1` 可显示浏览器窗口。
+四张 1440 × 900 产品截图位于 `../docs/assets/ui/`，展示与说明收拢在 [docs/web-ui.md](../docs/web-ui.md)。先在 `frontend/` 下依次执行 `npm ci` 和 `npm run build` 生成 `frontend/dist`，再回到仓库根目录执行 `cargo build -p solen_server --features web-ui --locked`；在 `frontend/` 下运行 `npm run test:e2e` 时，设置 `SOLEN_PREVIEW_DIR=../docs/assets/ui` 可更新这四张截图。截图只在测试自行启动的合成实例上生成，使用真实 API，先于故障注入。设置 `SOLEN_HEADED=1` 可显示浏览器窗口。
 
 ## 构建纪律
 

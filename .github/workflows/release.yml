@@ -307,7 +307,21 @@ jobs:
           rm -rf dist
           mkdir -p "$dest"
           cp "target/${TARGET}/release/solend" "target/${TARGET}/release/solen" "$dest/"
-          cp config.example.toml README.md LICENSE-MIT LICENSE-APACHE "$dest/"
+          cp config.example.toml LICENSE-MIT LICENSE-APACHE "$dest/"
+          python3 - "$dest/README.md" "$GITHUB_SHA" <<'PY'
+          from pathlib import Path
+          import sys
+
+          dest, sha = sys.argv[1:]
+          readme = Path("README.md").read_text(encoding="utf-8")
+          blob = f"https://github.com/ZhaoJun233/solen/blob/{sha}/"
+          raw = f"https://raw.githubusercontent.com/ZhaoJun233/solen/{sha}/"
+          readme = readme.replace('href="README.zh.md"', f'href="{blob}README.zh.md"')
+          readme = readme.replace('="assets/brand/', f'="{raw}assets/brand/')
+          for folder in ("docs", "deploy"):
+              readme = readme.replace(f"]({folder}/", f"]({blob}{folder}/")
+          Path(dest).write_text(readme, encoding="utf-8")
+          PY
           chmod 0755 "$dest/solend" "$dest/solen"
           tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
             -czf "dist/${top}.tar.gz" -C dist "$top"

@@ -28,7 +28,7 @@ pub struct DoctorArgs {
     /// Optional path to `config.toml` (or `SOLEN_CONFIG`).
     #[arg(long, env = "SOLEN_CONFIG")]
     pub(crate) config: Option<std::path::PathBuf>,
-    /// Run strictly offline diagnostics without touching the network or filesystem (skip online probes).
+    /// Run read-only checks on local configuration, permissions and storage without network access, subprocesses or disk writes.
     #[arg(long)]
     pub(crate) offline: bool,
     /// Output encoding.

@@ -42,7 +42,7 @@
 
 | 语义角色 | Light（Warm Paper） | Dark（Slate Obsidian） | 对比度与用途 |
 | :--- | :---: | :---: | :--- |
-| **Primary（钴蓝信号）** | `#1D4ED8` | `#60A5FA` | 主操作、激活态导航条、标志双母排（对比度 ≥ 7:1） |
+| **Primary（钴蓝信号）** | `#1D4ED8` | `#60A5FA` | 品牌展示与标志双母排。浅色主色对浅色画布约 6.00:1，对浅色卡片约 6.32:1，满足 WCAG 正文 AA 和大字 AAA，未达正文 AAA（7:1）。产品按钮使用 `frontend/src/styles/tokens.css` 中的 `--solen-primary-action`（浅色 `#1E6FA0`，深色 `#5BA4D4`）。 |
 | **Accent（赤铜线圈）** | `#C2572C` | `#EA7A4E` | 受权激发态、标志电枢核、关键警示强调 |
 | **Canvas Background** | `#F6F2E9` | `#0E1117` | 页面底层背景 |
 | **Surface Card** | `#FBF8F2` | `#151A23` | 卡片、侧栏与图标圆角底板 |

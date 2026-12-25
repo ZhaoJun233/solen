@@ -323,6 +323,26 @@ class ReleaseWorkflowContract(unittest.TestCase):
             result = self.run_validator('python3 - "$work/index.json"', data, 'amd64', 'arm64', 'v0.1.0')
             self.assertEqual(result.returncode == 0, not extra, result.stderr)
 
+    def test_packaged_readme_pins_unbundled_links(self):
+        marker = """python3 - "$dest/README.md" "$GITHUB_SHA" <<'PY'"""
+        body = self.raw.split(marker, 1)[1].split("\n          PY", 1)[0]
+        sha = "a1" * 20
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "README.md"
+            subprocess.run([sys.executable, "-", str(output), sha], cwd=ROOT,
+                           input=textwrap.dedent(body), encoding="utf-8", check=True)
+            packaged = output.read_text(encoding="utf-8")
+        links = set(re.findall(r'(?:\]\(|(?:href|src|srcset)=")([^"\s)]+)', packaged))
+        blob = f"https://github.com/ZhaoJun233/solen/blob/{sha}/"
+        raw = f"https://raw.githubusercontent.com/ZhaoJun233/solen/{sha}/"
+        self.assertEqual({url for url in links if not url.startswith("https://")},
+                         {"LICENSE-MIT", "LICENSE-APACHE", "config.example.toml"})
+        for path in ("README.zh.md", "deploy/README.md", "docs/web-ui.md",
+                     "docs/migration.md", "docs/brand/BRAND-GUIDE.md"):
+            self.assertIn(blob + path, links)
+        for theme in ("light", "dark"):
+            self.assertIn(raw + f"assets/brand/solen-{theme}.svg", links)
+
     def test_static_builds_reuse_dual_native_musl_pipeline(self):
         raw = "\n".join(self.jobs["build-static"])
         entries = {}

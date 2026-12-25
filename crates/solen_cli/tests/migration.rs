@@ -27,7 +27,20 @@ async fn cli_default_preflight_apply_and_refusal() {
     db.close().await.expect("close");
     fs::write(&env,"OPENAI_API_KEY=test-hidden\nOPENAI_BASE_URL=https://example.com\nOPENAI_MODEL=test-model\nBOTAGENT_QQ_ONEBOT_TOKEN=test-hidden\n").expect("env");
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_solen"))
+        #[cfg(unix)]
+        let mut command = {
+            let mut shell = Command::new("sh");
+            shell.args([
+                "-c",
+                r#"umask 0022 && exec "$@""#,
+                "sh",
+                env!("CARGO_BIN_EXE_solen"),
+            ]);
+            shell
+        };
+        #[cfg(not(unix))]
+        let mut command = Command::new(env!("CARGO_BIN_EXE_solen"));
+        command
             .env_remove("SOLEN_MASTER_KEY")
             .arg("migrate-from-botagent")
             .arg("--source-db")
@@ -66,6 +79,22 @@ async fn cli_default_preflight_apply_and_refusal() {
         assert_eq!(report.get("source_unchanged"), Some(&Value::Bool(true)));
         assert_eq!(output.exists(), mode == "--apply");
         assert!(!run.stdout.windows(11).any(|w| w == b"test-hidden"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(output.join("data"))
+            .expect("data")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let doctor = Command::new(env!("CARGO_BIN_EXE_solen"))
+            .current_dir(&output)
+            .env_remove("SOLEN_MASTER_KEY")
+            .args(["doctor", "--offline", "--config", "./config.toml"])
+            .output()
+            .expect("doctor");
+        assert!(doctor.status.success(), "{doctor:?}");
     }
     let toml = fs::read_to_string(output.join("config.toml")).expect("config");
     assert!(!toml.contains("test-hidden"));

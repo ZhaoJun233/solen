@@ -144,6 +144,11 @@ pub(super) async fn stage(
     let config = StorageConfig {
         data_dir: staging.path().join("data"),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&config.data_dir)?;
+    }
     let store = SolenStorage::open_with_options(&config, time, options)
         .await
         .map_err(|_err| Error::Target)?;
