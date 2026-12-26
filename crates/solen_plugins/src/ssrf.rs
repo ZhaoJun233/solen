@@ -92,7 +92,7 @@ pub enum SsrfError {
 }
 
 impl SsrfError {
-    /// Maps an [`SsrfError`] into Solen's five-class [`SolenError`] without leaking sensitive data.
+    /// Maps an [`SsrfError`] into Solen's six-class [`SolenError`] without leaking sensitive data.
     #[must_use]
     pub fn into_solen_error(self, component: &'static str) -> SolenError {
         match self {

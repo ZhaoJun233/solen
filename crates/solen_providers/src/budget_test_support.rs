@@ -1,7 +1,7 @@
 //! Shared synthetic fixtures for D2-A / M9 budget tests.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aster_forge_utils::time::TimeSource;
@@ -32,17 +32,29 @@ pub(crate) const SSE_NO_USAGE: &str =
 #[derive(Debug)]
 pub(crate) struct VirtualClock {
     unix_secs: AtomicI64,
+    elapsed_secs: AtomicU64,
 }
 
 impl VirtualClock {
     pub(crate) fn new(unix_secs: i64) -> Self {
         Self {
             unix_secs: AtomicI64::new(unix_secs),
+            elapsed_secs: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn advance(&self, delta_secs: i64) {
+        self.elapsed_secs.fetch_add(
+            u64::try_from(delta_secs).expect("nonnegative advance"),
+            Ordering::AcqRel,
+        );
         self.unix_secs.fetch_add(delta_secs, Ordering::AcqRel);
+    }
+}
+
+impl solen_core::ports::MonotonicClock for VirtualClock {
+    fn now_monotonic(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.elapsed_secs.load(Ordering::Acquire))
     }
 }
 
@@ -503,11 +515,12 @@ pub(crate) fn build_router(
     config: BudgetConfig,
 ) -> ProviderRouter {
     let port: Arc<dyn TokenBudgetPort> = Arc::clone(fake) as Arc<dyn TokenBudgetPort>;
-    ProviderRouter::from_config(
+    ProviderRouter::from_config_with_clock(
         providers,
         &route_of(route),
         None,
         Arc::clone(clock) as Arc<dyn TimeSource>,
+        clock.clone(),
     )
     .expect("build router")
     .with_base_backoff_ms(0)

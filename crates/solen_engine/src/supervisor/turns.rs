@@ -1,6 +1,7 @@
 //! Turn preparation, pacing, policy-snapshot retries, and prepared-turn state flow.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use solen_core::channel::ConversationKey;
 use solen_core::content::ContentBlock;
@@ -25,7 +26,7 @@ use super::turn_state::{
     EnrichFreshness, MuteCheckpoint, MuteObservation, PolicyFreshness, PolicyRetryState, TurnFlow,
 };
 use super::webhook;
-use super::{ActorSharedContext, TurnOutcome, TurnWork, read_now_unix};
+use super::{ActorSharedContext, TurnOutcome, TurnWork};
 use crate::context::assemble_context;
 use crate::pacing::{ConversationMute, MentionKind, PacingDecision, PacingInput, ReplyPacingState};
 
@@ -35,10 +36,10 @@ fn check_batch_pacing(
     batch: &[TurnWork],
     head: &TurnWork,
     conversation: Option<&ConversationRecord>,
-) -> Result<Option<i64>, TurnOutcome> {
+) -> Result<Option<Duration>, TurnOutcome> {
     let merged = build_merged_inbound(batch, head);
     let effective_pacing = resolve_effective_pacing(shared.pacing, conversation);
-    let now_unix = read_now_unix(&*shared.ports.time_source);
+    let now_monotonic = shared.monotonic_clock.now_monotonic();
     let mute = if conversation.is_some_and(|c| c.muted) {
         ConversationMute::Muted
     } else {
@@ -59,7 +60,7 @@ fn check_batch_pacing(
             visibility: merged.visibility,
             mention,
             mute,
-            now_unix,
+            now_monotonic,
         },
         &*shared.interjection_decider,
     );
@@ -70,7 +71,7 @@ fn check_batch_pacing(
         let Some(until) = reserve_interjection(
             shared,
             &head.inbound.conversation_key,
-            now_unix,
+            now_monotonic,
             effective_pacing.group_interjection_cooldown_secs,
         ) else {
             *pacing_state = previous_state;
@@ -84,7 +85,7 @@ enum BatchPreparation {
     Ready {
         snapshot: PolicySnapshot,
         conversation: Option<ConversationRecord>,
-        reservation: Option<i64>,
+        reservation: Option<Duration>,
     },
     Outcome(TurnOutcome),
 }
@@ -317,7 +318,7 @@ struct PreparedTurn<'a> {
     key: &'a ConversationKey,
     snapshot: PolicySnapshot,
     existing_conv: Option<ConversationRecord>,
-    final_reservation: Option<i64>,
+    final_reservation: Option<Duration>,
     cancel_token: &'a CancellationToken,
 }
 

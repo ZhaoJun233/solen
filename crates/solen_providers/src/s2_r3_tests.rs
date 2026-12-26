@@ -599,11 +599,12 @@ async fn setup_r2_5(
         .with_state(Arc::clone(&state));
     let (base, server) = spawn_router(app).await;
     let clock = Arc::new(VirtualClock::new(320_000));
-    let router = ProviderRouter::from_config(
+    let router = ProviderRouter::from_config_with_clock(
         &[endpoint_cfg("primary", base, 10, 1, 5_000)],
         &route_of(&["primary"]),
         None,
         Arc::clone(&clock) as Arc<dyn TimeSource>,
+        clock.clone(),
     )
     .expect("build router")
     .with_base_backoff_ms(0);

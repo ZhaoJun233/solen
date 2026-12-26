@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,12 +29,14 @@ use solen_core::ports::ReminderStorePort;
 use solen_core::ports::{
     AccessRuleRepo, BoxFuture, ChannelOutboundPort, ConversationRepo, DedupRepo,
     InboundAdmissionOutcome, InboundDispatchPort, InboundMessage, LlmProviderPort, MemoryRepo,
-    ReadinessProbe, ReverseWsIngressPort, SecretStore, ToolRegistryPort, WebhookAdmissionRequest,
+    MonotonicClock, ReadinessProbe, ReverseWsIngressPort, SecretStore, SystemMonotonicClock,
+    ToolRegistryPort, WebhookAdmissionRequest,
 };
 #[cfg(feature = "reminders")]
 use solen_engine::ReminderDispatcher;
 use solen_engine::{
-    EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig, ReplyPacingDefaults,
+    DeterministicInterjectionDecider, EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig,
+    ReplyPacingDefaults,
 };
 use solen_plugins::{BuiltinToolDeps, SsrfSafeHttpClient, ToolRegistry, build_tool_registry};
 use solen_providers::ProviderRouter;
@@ -48,7 +49,7 @@ use crate::PreparedServer;
 use crate::ServerError;
 use crate::control::{AuthSnapshot, ControlFacade};
 use crate::provider_wiring;
-use crate::reload::ReloadGate;
+use crate::reload::{ReloadGate, ReloadSource};
 use crate::startup_audit;
 use crate::webhooks;
 
@@ -100,6 +101,20 @@ pub(crate) struct Adapters {
     sink: Arc<EngineSink>,
 }
 
+pub(super) struct RuntimeClocks {
+    pub(super) wall: Arc<dyn TimeSource>,
+    pub(super) monotonic: Arc<dyn MonotonicClock>,
+}
+
+impl RuntimeClocks {
+    pub(super) fn new(wall: Arc<dyn TimeSource>) -> Self {
+        Self {
+            wall,
+            monotonic: Arc::new(SystemMonotonicClock::new()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Synthetic {
     pub(crate) feishu: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
@@ -122,16 +137,16 @@ struct CoreParts {
 
 async fn assemble_core(
     config: &SolenConfig,
-    time_source: &Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
     storage_options: StorageOpenOptions,
     synthetic: Synthetic,
 ) -> Result<CoreParts, ServerError> {
     let storage =
-        SolenStorage::open_with_options(&config.storage, Arc::clone(time_source), storage_options)
+        SolenStorage::open_with_options(&config.storage, Arc::clone(&clocks.wall), storage_options)
             .await?;
     let storage_arc = Arc::new(storage.clone());
     let (router, metrics) =
-        provider_wiring::build_router_and_metrics(config, &storage_arc, Arc::clone(time_source))?;
+        provider_wiring::build_router_and_metrics(config, &storage_arc, clocks)?;
     let providers = Arc::new(router);
     let Adapters {
         local_channel,
@@ -139,8 +154,8 @@ async fn assemble_core(
         onebot_channel,
         hooks,
         sink,
-    } = assemble_channels(config, &storage_arc, time_source, synthetic).await?;
-    let tool_registry = prepare_tools(config, &storage_arc, Arc::clone(time_source)).await?;
+    } = assemble_channels(config, &storage_arc, clocks, synthetic).await?;
+    let tool_registry = prepare_tools(config, &storage_arc, Arc::clone(&clocks.wall)).await?;
     let outbound_map = channel_router.channel_map();
     let engine = Arc::new(build_engine_runtime(
         config,
@@ -148,7 +163,7 @@ async fn assemble_core(
         &providers,
         &tool_registry,
         outbound_map.clone(),
-        Arc::clone(time_source),
+        clocks,
     ));
     bind_channels(&engine, sink, onebot_channel.as_ref(), &hooks, config);
     Ok(CoreParts {
@@ -168,9 +183,9 @@ async fn assemble_core(
 
 pub(crate) async fn prepare(
     config: &SolenConfig,
-    time_source: Arc<dyn TimeSource>,
+    clocks: RuntimeClocks,
     storage_options: StorageOpenOptions,
-    config_path: Option<&Path>,
+    reload_source: Option<ReloadSource>,
     synthetic: Synthetic,
 ) -> Result<PreparedServer, ServerError> {
     config.validate_with_policy(PortPolicy::AllowEphemeral)?;
@@ -188,11 +203,12 @@ pub(crate) async fn prepare(
         tool_registry,
         engine,
         outbound_map,
-    } = assemble_core(config, &time_source, storage_options, synthetic).await?;
+    } = assemble_core(config, &clocks, storage_options, synthetic).await?;
+    let time_source = clocks.wall;
     let reload = Arc::new(ReloadGate::new(enabled_mcp_servers(config)));
     let facade = build_control_facade(
         config,
-        config_path,
+        reload_source,
         &time_source,
         &storage_arc,
         &engine,
@@ -296,7 +312,7 @@ async fn abort_prepared(tools: &Arc<ToolRegistry>, engine: &Arc<EngineRuntime>) 
 )]
 fn build_control_facade(
     config: &SolenConfig,
-    config_path: Option<&Path>,
+    reload_source: Option<ReloadSource>,
     time_source: &Arc<dyn TimeSource>,
     storage: &Arc<SolenStorage>,
     engine: &Arc<EngineRuntime>,
@@ -317,7 +333,7 @@ fn build_control_facade(
             .clone()
             .filter(|name| !name.starts_with("${")),
         reminders_enabled: cfg!(feature = "reminders") && config.tools.reminders.enabled,
-        config_path: config_path.map(Path::to_owned),
+        reload_source: reload_source.map(Arc::new),
         reload,
         shutdown: CancellationToken::new(),
         budget: config.budget.clone(),
@@ -400,18 +416,18 @@ pub(crate) async fn require_credential(
 async fn assemble_channels(
     config: &SolenConfig,
     storage_arc: &Arc<SolenStorage>,
-    time_source: &Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
     synthetic: Synthetic,
 ) -> Result<Adapters, ServerError> {
     let local_channel = LocalChannel::new();
     let (mut channel_router, onebot_channel) =
-        build_channel_router(config, &local_channel, storage_arc, time_source.clone())?;
+        build_channel_router(config, &local_channel, storage_arc, clocks)?;
     let sink = Arc::new(EngineSink(std::sync::OnceLock::new()));
     let budget = GlobalMediaBudget::default();
     let feishu = webhooks::assemble(
         &config.channels.feishu,
         storage_arc,
-        time_source.clone(),
+        clocks,
         sink.clone(),
         &mut channel_router,
         budget.clone(),
@@ -426,16 +442,17 @@ async fn assemble_channels(
             "qq_official",
         )
         .await?;
-        let mut channel = QqOfficialChannel::new(
+        let mut channel = QqOfficialChannel::new_with_monotonic_clock(
             q.clone(),
             QqOfficialDeps {
                 secrets: storage_arc.clone(),
-                clock: time_source.clone(),
+                clock: clocks.wall.clone(),
                 ingress: sink.clone(),
                 images: Arc::new(ImageFetcher::new()),
                 budget,
                 revocations: storage_arc.clone(),
             },
+            clocks.monotonic.clone(),
         )?;
         if let Some(api) = synthetic.qq {
             channel.use_synthetic_api(api);
@@ -537,7 +554,7 @@ fn build_channel_router(
     config: &SolenConfig,
     local_channel: &LocalChannel,
     storage: &Arc<SolenStorage>,
-    time_source: Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
 ) -> Result<(ChannelRouter, Option<Arc<OneBotV11Channel>>), ServerError> {
     let mut router = ChannelRouter::new();
     router.register_outbound(
@@ -546,14 +563,15 @@ fn build_channel_router(
         None,
     );
     let onebot = if config.channels.onebot_v11.enabled {
-        let adapter = Arc::new(OneBotV11Channel::new(
+        let adapter = Arc::new(OneBotV11Channel::new_with_monotonic_clock(
             config.channels.onebot_v11.clone(),
             OneBotChannelDeps {
                 secret_store: Some(Arc::clone(storage) as Arc<dyn SecretStore>),
-                time_source,
+                time_source: clocks.wall.clone(),
                 inbound_sink: None,
                 image_fetcher: None,
             },
+            clocks.monotonic.clone(),
         )?);
         router.register_outbound(
             "OneBot v11 Channel",
@@ -634,9 +652,9 @@ fn build_engine_runtime(
     providers: &Arc<ProviderRouter>,
     tool_registry: &Arc<ToolRegistry>,
     channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>>,
-    time_source: Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
 ) -> EngineRuntime {
-    let guard = Arc::new(IngressGuard::new(
+    let guard = Arc::new(IngressGuard::with_clock(
         IngressGuardConfig {
             max_inflight_turns: config.engine.max_inflight_turns,
             rate_limit_burst: config.engine.rate_limit_burst,
@@ -645,6 +663,7 @@ fn build_engine_runtime(
         },
         Arc::clone(storage) as Arc<dyn AccessRuleRepo>,
         Arc::clone(storage) as Arc<dyn DedupRepo>,
+        clocks.monotonic.clone(),
     ));
     let engine_ports = Arc::new(EnginePorts {
         conversations: Arc::clone(storage) as Arc<dyn ConversationRepo>,
@@ -652,11 +671,18 @@ fn build_engine_runtime(
         llm: Arc::clone(providers) as Arc<dyn LlmProviderPort>,
         channels,
         tools: Some(Arc::clone(tool_registry) as Arc<dyn ToolRegistryPort>),
-        time_source,
+        time_source: clocks.wall.clone(),
     });
     let pacing = ReplyPacingDefaults::from_engine_settings(&config.engine);
-    let engine = EngineRuntime::with_ports(config.engine.clone(), pacing, guard, engine_ports)
-        .with_per_turn_max_tokens(config.budget.per_turn_max_tokens);
+    let engine = EngineRuntime::with_ports_decider_and_clock(
+        config.engine.clone(),
+        pacing,
+        guard,
+        engine_ports,
+        Arc::new(DeterministicInterjectionDecider),
+        clocks.monotonic.clone(),
+    )
+    .with_per_turn_max_tokens(config.budget.per_turn_max_tokens);
     let reaper_interval_secs = u64::try_from(
         config
             .engine

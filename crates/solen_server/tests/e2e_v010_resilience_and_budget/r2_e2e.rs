@@ -536,14 +536,9 @@ async fn b4_dropped_half_open_probe_releases_permit_and_settles_unresolved() {
     let clock = Arc::new(VirtualClock::new(250_000));
     let tmp = TempDir::new().expect("tempdir");
     let storage = open_storage(tmp.path()).await;
-    let router = build_budget_router(
-        &storage,
-        &[endpoint_cfg("primary", base, 10, 1, 5_000)],
-        &["primary"],
-        Arc::clone(&clock) as Arc<dyn TimeSource>,
-        10_000,
-        64,
-    );
+    let monotonic = Arc::new(super::support::ManualMonotonic::default());
+    let router = super::support::probe_router(base, 5_000, clock.clone(), monotonic.clone())
+        .with_budget_guard(storage.clone(), budget_config(10_000, 64));
 
     let first = router
         .complete(&text_request())
@@ -551,7 +546,7 @@ async fn b4_dropped_half_open_probe_releases_permit_and_settles_unresolved() {
         .expect_err("503 trips the breaker");
     assert_eq!(first.kind(), ErrorKind::Transient);
     assert_eq!(state.calls.load(Ordering::Acquire), 1);
-    clock.advance(10);
+    monotonic.advance(10);
     assert_eq!(
         router.circuit_state("primary"),
         Some(CircuitState::HalfOpen)

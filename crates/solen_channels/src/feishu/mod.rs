@@ -58,7 +58,7 @@ pub trait SyntheticApi: ImageFetchPort {
 pub struct FeishuDeps {
     /// Live secrets, never captured at configuration load time.
     pub secrets: Arc<dyn SecretStore>,
-    /// Unix clock for replay and credential expiry.
+    /// Wall time for signed callback windows, nonce replay checks and WS jitter seeding.
     pub clock: Arc<dyn TimeSource>,
     /// Bounded admission port.
     pub ingress: Arc<dyn InboundDispatchPort>,
@@ -89,8 +89,9 @@ pub struct FeishuChannel {
     tokens: SingleflightTokenCache,
     nonces: NonceReplayCache,
     bindings: Bindings,
-    bucket: Mutex<(i64, u64)>,
-    bot: Mutex<Option<(String, i64)>>,
+    monotonic: Arc<dyn solen_core::ports::MonotonicClock>,
+    challenge_debt_until: Mutex<Duration>,
+    bot: Mutex<Option<(String, Duration)>>,
 }
 fn denied() -> SolenError {
     SolenError::PolicyDenied {
@@ -188,6 +189,22 @@ impl FeishuChannel {
     /// # Errors
     /// Rejects missing app credentials, ambiguous verification modes or untrusted endpoints.
     pub fn new(config: FeishuConfig, deps: FeishuDeps) -> Result<Self, SolenError> {
+        Self::new_with_monotonic_clock(
+            config,
+            deps,
+            Arc::new(solen_core::ports::SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Uses elapsed time for local limits and cache lifetimes, not webhook replay validation.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [`Self::new`].
+    pub fn new_with_monotonic_clock(
+        config: FeishuConfig,
+        deps: FeishuDeps,
+        monotonic: Arc<dyn solen_core::ports::MonotonicClock>,
+    ) -> Result<Self, SolenError> {
         let endpoint = Endpoint::parse(
             &config.api_base,
             Purpose::Feishu,
@@ -215,7 +232,7 @@ impl FeishuChannel {
             (ChannelKind::Feishu, app, endpoint.base().to_owned()),
             reference,
             deps.secrets.clone(),
-            deps.clock.clone(),
+            monotonic.clone(),
         );
         Ok(Self {
             config,
@@ -226,7 +243,8 @@ impl FeishuChannel {
             tokens,
             nonces: NonceReplayCache::default(),
             bindings: Bindings::default(),
-            bucket: Mutex::new((i64::MIN, 30)),
+            monotonic,
+            challenge_debt_until: Mutex::default(),
             bot: Mutex::default(),
         })
     }
@@ -240,16 +258,20 @@ impl FeishuChannel {
         read_now_unix(self.deps.clock.as_ref())
     }
     fn take_challenge(&self) -> Result<(), Status> {
-        let mut state = self.bucket.lock().map_err(|_error| Status::Unauthorized)?;
-        let now = self.now();
-        let delta = u64::try_from(now.saturating_sub(state.0)).unwrap_or_default();
-        state.0 = state.0.max(now);
-        state.1 = state
-            .1
-            .saturating_add(delta)
-            .min(30)
-            .checked_sub(6)
+        let mut until = self
+            .challenge_debt_until
+            .lock()
+            .map_err(|_error| Status::Unauthorized)?;
+        let now = self.monotonic.now_monotonic();
+        // Five challenges per burst, one slot per six seconds. Denials must not postpone refill.
+        let next = now
+            .max(*until)
+            .checked_add(Duration::from_secs(6))
             .ok_or(Status::TooManyRequests)?;
+        if next.saturating_sub(now) > Duration::from_secs(30) {
+            return Err(Status::TooManyRequests);
+        }
+        *until = next;
         Ok(())
     }
     async fn resolve(&self, name: &str) -> Result<SecretValue, Status> {
@@ -389,7 +411,7 @@ impl FeishuChannel {
                 .lock()
                 .ok()?
                 .as_ref()
-                .filter(|(_, until)| self.now() < *until)
+                .filter(|(_, until)| self.monotonic.now_monotonic() < *until)
                 .map(|(id, _)| id.clone())
         })
     }
@@ -580,8 +602,13 @@ impl FeishuChannel {
             .and_then(Value::as_str)
             .filter(|s| safe(s))
             .ok_or_else(failed)?;
-        *self.bot.lock().map_err(|_error| failed())? =
-            Some((id.to_owned(), self.now().saturating_add(1800)));
+        let mut bot = self.bot.lock().map_err(|_error| failed())?;
+        let until = self
+            .monotonic
+            .now_monotonic()
+            .checked_add(Duration::from_mins(30))
+            .ok_or_else(failed)?;
+        *bot = Some((id.to_owned(), until));
         Ok(())
     }
     async fn fetch(

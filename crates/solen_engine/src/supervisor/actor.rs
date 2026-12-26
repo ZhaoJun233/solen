@@ -1,13 +1,13 @@
 //! Conversation actor mailbox, batch execution, pacing helpers, and supervision wrapper.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aster_forge_logging::Instrument as _;
 use solen_core::channel::ConversationKey;
-use solen_core::config::ConversationPacingOverride;
+use solen_core::config::{ConversationPacingOverride, MIN_GROUP_INTERJECTION_COOLDOWN_SECS};
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::policy::ChatVisibility;
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::turns::execute_batch_turn;
 use super::{
     ActorSharedContext, ActorSlot, BackpressureCounters, ConversationSupervisor, TurnOutcome,
-    TurnWork, read_now_unix,
+    TurnWork,
 };
 use crate::pacing::{ReplyPacingDefaults, ReplyPacingState};
 
@@ -28,6 +28,7 @@ pub(super) struct MailboxInner {
     pub(super) reserved: usize,
     pub(super) closed: bool,
     pub(super) inflight: bool,
+    last_active: Duration,
 }
 
 pub(super) struct BoundedMailbox {
@@ -38,7 +39,7 @@ pub(super) struct BoundedMailbox {
 }
 
 impl BoundedMailbox {
-    pub(super) fn new(capacity: usize, counters: Arc<BackpressureCounters>) -> Self {
+    fn new(capacity: usize, counters: Arc<BackpressureCounters>, now: Duration) -> Self {
         Self {
             capacity: capacity.max(1),
             inner: Mutex::new(MailboxInner {
@@ -46,6 +47,7 @@ impl BoundedMailbox {
                 reserved: 0,
                 closed: false,
                 inflight: false,
+                last_active: now,
             }),
             notify: Notify::new(),
             counters,
@@ -105,8 +107,9 @@ impl BoundedMailbox {
         }
     }
 
-    pub(super) fn finish_inflight(&self) {
+    fn finish_inflight(&self, now: Duration) {
         if let Ok(mut guard) = self.inner.lock() {
+            guard.last_active = now;
             guard.inflight = false;
         }
     }
@@ -125,10 +128,13 @@ impl BoundedMailbox {
         self.notify.notified()
     }
 
-    pub(super) fn is_idle(&self) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|g| !g.inflight && g.queue.is_empty() && g.reserved == 0)
+    pub(super) fn is_idle_for(&self, now: Duration, threshold: Duration) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            !g.inflight
+                && g.queue.is_empty()
+                && g.reserved == 0
+                && now.saturating_sub(g.last_active) >= threshold
+        })
     }
 
     pub(super) fn close(&self) {
@@ -180,7 +186,6 @@ impl ConversationSupervisor {
     pub(super) fn enqueue_on_actor(
         &self,
         key: &ConversationKey,
-        now_unix: i64,
         work: TurnWork,
     ) -> Result<(), Box<TurnWork>> {
         let Ok(mut guard) = self.actors.lock() else {
@@ -192,7 +197,6 @@ impl ConversationSupervisor {
 
         let mut work = Box::new(work);
         if let Some(existing) = guard.get(key) {
-            existing.last_active_unix.store(now_unix, Ordering::Release);
             let dead = !existing.alive.load(Ordering::Acquire)
                 || existing.handle.is_finished()
                 || existing.mailbox.is_closed();
@@ -210,24 +214,23 @@ impl ConversationSupervisor {
             stale.cancel.cancel();
         }
 
-        let slot = self.new_actor(key, now_unix);
+        let slot = self.new_actor(key);
         let result = slot.mailbox.enqueue(*work);
         guard.insert(key.clone(), slot);
         result
     }
 
-    pub(super) fn new_actor(&self, key: &ConversationKey, now_unix: i64) -> ActorSlot {
+    pub(super) fn new_actor(&self, key: &ConversationKey) -> ActorSlot {
         let mailbox = Arc::new(BoundedMailbox::new(
             self.shared.settings.mailbox_capacity,
             Arc::clone(&self.counters),
+            self.shared.monotonic_clock.now_monotonic(),
         ));
-        let last_active_unix = Arc::new(AtomicI64::new(now_unix));
         let cancel = self.shared.root_cancel.child_token();
         let alive = Arc::new(AtomicBool::new(true));
         let handle = spawn_supervised_conversation_actor(
             key.clone(),
             Arc::clone(&mailbox),
-            Arc::clone(&last_active_unix),
             cancel.clone(),
             Arc::clone(&self.shared),
             Arc::clone(&self.actors),
@@ -235,7 +238,6 @@ impl ConversationSupervisor {
         );
         ActorSlot {
             mailbox,
-            last_active_unix,
             cancel,
             alive,
             handle,
@@ -246,7 +248,6 @@ impl ConversationSupervisor {
 fn spawn_supervised_conversation_actor(
     key: ConversationKey,
     mailbox: Arc<BoundedMailbox>,
-    last_active_unix: Arc<AtomicI64>,
     actor_cancel: CancellationToken,
     shared: Arc<ActorSharedContext>,
     actors: Arc<Mutex<BTreeMap<ConversationKey, ActorSlot>>>,
@@ -258,13 +259,7 @@ fn spawn_supervised_conversation_actor(
     let actor = tokio::spawn(
         async move {
             let _liveness = ActorLivenessGuard(alive);
-            run_conversation_actor(
-                &actor_mailbox,
-                &last_active_unix,
-                &actor_cancel,
-                &actor_shared,
-            )
-            .await;
+            run_conversation_actor(&actor_mailbox, &actor_cancel, &actor_shared).await;
         }
         .with_current_dispatch(),
     );
@@ -291,7 +286,7 @@ fn spawn_supervised_conversation_actor(
                     let _removed = map.remove(&key);
                 }
             } else {
-                mailbox.finish_inflight();
+                mailbox.finish_inflight(shared.monotonic_clock.now_monotonic());
             }
         }
         .with_current_dispatch(),
@@ -300,24 +295,13 @@ fn spawn_supervised_conversation_actor(
 
 async fn run_conversation_actor(
     mailbox: &BoundedMailbox,
-    last_active_unix: &AtomicI64,
     actor_cancel: &CancellationToken,
     shared: &ActorSharedContext,
 ) {
     let mut pacing_state = ReplyPacingState::default();
     while let Some(head) = mailbox.pop().await {
-        let now_unix = read_now_unix(&*shared.ports.time_source);
-        last_active_unix.store(now_unix, Ordering::Release);
-
         if actor_cancel.is_cancelled() || head.turn_cancel.is_cancelled() {
-            finish_batch(
-                mailbox,
-                last_active_unix,
-                shared,
-                vec![head],
-                &Ok(TurnOutcome::Cancelled),
-            )
-            .await;
+            finish_batch(mailbox, shared, vec![head], &Ok(TurnOutcome::Cancelled)).await;
             continue;
         }
 
@@ -329,7 +313,7 @@ async fn run_conversation_actor(
         {
             Ok(found) => found,
             Err(err) => {
-                finish_batch(mailbox, last_active_unix, shared, vec![head], &Err(err)).await;
+                finish_batch(mailbox, shared, vec![head], &Err(err)).await;
                 continue;
             }
         };
@@ -359,7 +343,7 @@ async fn run_conversation_actor(
             batch = filter_platform_replays(shared, batch).await;
             execute_batch_turn(shared, &mut pacing_state, &mut batch).await
         };
-        finish_batch(mailbox, last_active_unix, shared, batch, &outcome).await;
+        finish_batch(mailbox, shared, batch, &outcome).await;
     }
 }
 
@@ -400,15 +384,12 @@ async fn filter_platform_replays(
     fresh
 }
 
-pub(super) async fn finish_batch(
+async fn finish_batch(
     mailbox: &BoundedMailbox,
-    last_active_unix: &AtomicI64,
     shared: &ActorSharedContext,
     batch: Vec<TurnWork>,
     outcome: &Result<TurnOutcome, SolenError>,
 ) {
-    let end_unix = read_now_unix(&*shared.ports.time_source);
-    last_active_unix.store(end_unix, Ordering::Release);
     let cancelled = matches!(
         outcome,
         Ok(TurnOutcome::Cancelled) | Err(SolenError::Cancelled { .. })
@@ -424,7 +405,7 @@ pub(super) async fn finish_batch(
         };
         drop(item.reply_tx.send(result));
     }
-    mailbox.finish_inflight();
+    mailbox.finish_inflight(shared.monotonic_clock.now_monotonic());
 }
 
 pub(super) fn resolve_effective_pacing(
@@ -560,9 +541,9 @@ pub(super) fn build_merged_inbound(batch: &[TurnWork], anchor: &TurnWork) -> Inb
 pub(super) fn reserve_interjection(
     shared: &ActorSharedContext,
     key: &ConversationKey,
-    now: i64,
+    now: Duration,
     cooldown: u32,
-) -> Option<i64> {
+) -> Option<Duration> {
     const LIMIT: usize = 4096;
     let Ok(mut deadlines) = shared.cooldowns.lock() else {
         return None;
@@ -576,12 +557,14 @@ pub(super) fn reserve_interjection(
             return None;
         }
     }
-    let until = now.saturating_add(i64::from(cooldown.max(30)));
+    let until = now.checked_add(Duration::from_secs(u64::from(
+        cooldown.max(MIN_GROUP_INTERJECTION_COOLDOWN_SECS),
+    )))?;
     deadlines.insert(key.clone(), until);
     Some(until)
 }
 
-pub(super) fn release_interjection(shared: &ActorSharedContext, key: &ConversationKey, until: i64) {
+fn release_interjection(shared: &ActorSharedContext, key: &ConversationKey, until: Duration) {
     if let Ok(mut deadlines) = shared.cooldowns.lock()
         && deadlines.get(key).copied() == Some(until)
     {
@@ -594,7 +577,7 @@ pub(super) fn rollback_pacing(
     pacing_state: &mut ReplyPacingState,
     previous: &ReplyPacingState,
     key: &ConversationKey,
-    reserved_until: Option<i64>,
+    reserved_until: Option<Duration>,
 ) {
     *pacing_state = previous.clone();
     if let Some(until) = reserved_until {
@@ -606,7 +589,7 @@ pub(super) struct PacingCheckpoint<'a> {
     pub(super) shared: &'a ActorSharedContext,
     pub(super) key: &'a ConversationKey,
     pub(super) previous: ReplyPacingState,
-    pub(super) reserved_until: Option<i64>,
+    pub(super) reserved_until: Option<Duration>,
 }
 
 impl PacingCheckpoint<'_> {

@@ -1,6 +1,8 @@
 //! Pure state machine controlling conservative reply pacing, group interjection cooldowns,
 //! `official:` trust-domain restraint, and per-conversation `pacing_json` overrides.
 
+use std::time::Duration;
+
 use solen_core::channel::ConversationKey;
 use solen_core::config::{
     ConversationPacingOverride, EngineSettings, MAX_GROUP_DEBOUNCE_MESSAGES, MAX_GROUP_DEBOUNCE_MS,
@@ -157,14 +159,14 @@ pub struct PacingInput<'a> {
     pub mention: MentionKind,
     /// Conversation mute state.
     pub mute: ConversationMute,
-    /// Current injected wall-clock Unix timestamp (seconds).
-    pub now_unix: i64,
+    /// Elapsed time from the supervisor's monotonic clock origin.
+    pub now_monotonic: Duration,
 }
 
 /// Per-conversation reply pacing state machine driven purely by injected timestamps and decider.
 #[derive(Debug, Clone, Default)]
 pub struct ReplyPacingState {
-    last_interjection_unix: Option<i64>,
+    last_interjection: Option<Duration>,
     observed_ambient_turns: u64,
 }
 
@@ -184,7 +186,7 @@ impl ReplyPacingState {
         visibility: ChatVisibility,
         mention: MentionKind,
         mute: ConversationMute,
-        now_unix: i64,
+        now_monotonic: Duration,
     ) -> PacingDecision {
         let decider = DeterministicInterjectionDecider;
         self.evaluate_core(
@@ -193,7 +195,7 @@ impl ReplyPacingState {
             visibility,
             mention,
             mute,
-            now_unix,
+            now_monotonic,
             &decider,
         )
     }
@@ -217,7 +219,7 @@ impl ReplyPacingState {
             input.visibility,
             input.mention,
             input.mute,
-            input.now_unix,
+            input.now_monotonic,
             decider,
         )
     }
@@ -233,7 +235,7 @@ impl ReplyPacingState {
         visibility: ChatVisibility,
         mention: MentionKind,
         mute: ConversationMute,
-        now_unix: i64,
+        now_monotonic: Duration,
         decider: &dyn InterjectionDecider,
     ) -> PacingDecision {
         if mute == ConversationMute::Muted {
@@ -255,16 +257,16 @@ impl ReplyPacingState {
         let effective_cooldown = defaults
             .group_interjection_cooldown_secs
             .max(MIN_GROUP_INTERJECTION_COOLDOWN_SECS);
-        if let Some(last_unix) = self.last_interjection_unix {
-            let cooldown = i64::from(effective_cooldown);
-            if now_unix.saturating_sub(last_unix) < cooldown {
-                return PacingDecision::SuppressedPacing;
-            }
+        if let Some(last) = self.last_interjection
+            && now_monotonic.saturating_sub(last)
+                < Duration::from_secs(u64::from(effective_cooldown))
+        {
+            return PacingDecision::SuppressedPacing;
         }
         self.observed_ambient_turns = self.observed_ambient_turns.saturating_add(1);
         let bucket = decider.roll_percentile(self.observed_ambient_turns) % 100;
         if bucket < effective_prob {
-            self.last_interjection_unix = Some(now_unix);
+            self.last_interjection = Some(now_monotonic);
             PacingDecision::Reply
         } else {
             PacingDecision::SuppressedPacing
@@ -274,6 +276,8 @@ impl ReplyPacingState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use solen_core::channel::ConversationKey;
     use solen_core::config::ConversationPacingOverride;
     use solen_core::policy::ChatVisibility;
@@ -306,7 +310,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Ambient,
                     mute: ConversationMute::Active,
-                    now_unix: 1_000,
+                    now_monotonic: Duration::ZERO,
                 },
                 &always_hit,
             ),
@@ -328,7 +332,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Ambient,
                     mute: ConversationMute::Active,
-                    now_unix: 1_000,
+                    now_monotonic: Duration::ZERO,
                 },
                 &always_hit,
             ),
@@ -342,7 +346,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Ambient,
                     mute: ConversationMute::Active,
-                    now_unix: 1_029,
+                    now_monotonic: Duration::from_millis(29_999),
                 },
                 &always_hit,
             ),
@@ -356,7 +360,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Ambient,
                     mute: ConversationMute::Active,
-                    now_unix: 1_030,
+                    now_monotonic: Duration::from_secs(30),
                 },
                 &always_hit,
             ),
@@ -373,7 +377,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Ambient,
                     mute: ConversationMute::Active,
-                    now_unix: 2_000,
+                    now_monotonic: Duration::from_mins(1),
                 },
                 &always_hit,
             ),
@@ -389,7 +393,7 @@ mod tests {
                     visibility: ChatVisibility::Group,
                     mention: MentionKind::Addressed,
                     mute: ConversationMute::Muted,
-                    now_unix: 2_000,
+                    now_monotonic: Duration::from_mins(1),
                 },
                 &always_hit,
             ),

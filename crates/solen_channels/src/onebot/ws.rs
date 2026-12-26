@@ -1,8 +1,8 @@
 //! Forward `WebSocket` reconnect lifecycle, pending API-action correlation with RAII cleanup,
 //! and deterministic jittered backoff.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -18,8 +18,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::OneBotV11Channel;
 use super::protocol::OneBotApiResponse;
+use super::{ActiveWsSlot, OneBotV11Channel};
 
 /// Bounded queue depth for outbound `WebSocket` frames on a forward connection.
 const FORWARD_WS_OUTBOUND_QUEUE: usize = 64;
@@ -75,6 +75,93 @@ impl Drop for PendingActionGuard<'_> {
 }
 
 impl OneBotV11Channel {
+    // Lock order: active_ws before pending_actions or activity. Never call the sender under lock.
+    pub(super) fn active_session(
+        &self,
+        id: u64,
+    ) -> Result<Option<MutexGuard<'_, Option<ActiveWsSlot>>>, SolenError> {
+        let active = self
+            .active_ws
+            .lock()
+            .map_err(|_lock_err| SolenError::Internal {
+                component: "channels",
+                detail: "onebot active_ws lock poisoned".into(),
+            })?;
+        Ok(active
+            .as_ref()
+            .is_some_and(|slot| slot.conn_id == id)
+            .then_some(active))
+    }
+
+    pub(super) fn register_ws_connection(&self, sender: Arc<dyn WsFrameSender>) -> u64 {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::AcqRel);
+        let previous = {
+            let Ok(mut active) = self.active_ws.lock() else {
+                aster_forge_logging::error!("onebot active_ws lock poisoned during connect");
+                self.connected.store(false, Ordering::Release);
+                sender.close();
+                return conn_id;
+            };
+            let previous = active.replace(ActiveWsSlot { conn_id, sender });
+            if previous.is_some() {
+                self.clear_pending_actions();
+            }
+            self.touch_heartbeat();
+            self.connected.store(true, Ordering::Release);
+            previous
+        };
+        if let Some(prev) = previous {
+            prev.sender.close();
+        }
+        conn_id
+    }
+
+    pub(super) fn unregister_ws_connection(&self, conn_id: u64) {
+        match self.active_session(conn_id) {
+            Ok(Some(mut active)) => {
+                *active = None;
+                self.connected.store(false, Ordering::Release);
+                self.clear_pending_actions();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.connected.store(false, Ordering::Release);
+                aster_forge_logging::error!(error = %err, "onebot disconnect failed");
+            }
+        }
+        match self.bad_frames.lock() {
+            Ok(mut guard) => {
+                guard.remove(&conn_id);
+            }
+            Err(_lock_err) => {
+                aster_forge_logging::error!("onebot bad_frames lock poisoned during disconnect");
+            }
+        }
+    }
+
+    fn clear_pending_actions(&self) {
+        match self.pending_actions.lock() {
+            Ok(mut pending) => pending.clear(),
+            Err(_lock_err) => {
+                aster_forge_logging::error!("onebot pending_actions lock poisoned during handover");
+            }
+        }
+    }
+
+    fn touch_active_session(&self, conn_id: u64) -> Option<()> {
+        match self.active_session(conn_id) {
+            Ok(Some(_active)) => {
+                self.touch_heartbeat();
+                Some(())
+            }
+            Ok(None) => None,
+            Err(err) => {
+                aster_forge_logging::error!(error = %err, "onebot heartbeat failed");
+                None
+            }
+        }
+    }
+
     pub(super) async fn run_forward_ws_loop(self: Arc<Self>, cancel: CancellationToken) {
         let Some(ws_url) = self
             .config
@@ -277,7 +364,7 @@ impl OneBotV11Channel {
                 Some(valid)
             }
             Ok(WsMessage::Ping(data)) => {
-                self.touch_heartbeat();
+                self.touch_active_session(conn_id)?;
                 ws_sink
                     .send(WsMessage::Pong(data))
                     .await
@@ -285,7 +372,7 @@ impl OneBotV11Channel {
                     .map(|()| true)
             }
             Ok(WsMessage::Pong(_)) => {
-                self.touch_heartbeat();
+                self.touch_active_session(conn_id)?;
                 Some(true)
             }
             Ok(WsMessage::Close(_)) => None,
@@ -327,7 +414,9 @@ impl OneBotV11Channel {
         action: &str,
         params: Value,
     ) -> Result<Value, SolenError> {
-        let sender = {
+        let echo = Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        let (sender, _pending_guard) = {
             let guard = self
                 .active_ws
                 .lock()
@@ -335,16 +424,15 @@ impl OneBotV11Channel {
                     component: "channels",
                     detail: "onebot active_ws lock poisoned".to_owned(),
                 })?;
-            guard.as_ref().map(|slot| Arc::clone(&slot.sender))
-        }
-        .ok_or_else(|| SolenError::Transient {
-            component: "channels",
-            detail: format!("onebot websocket not connected for action '{action}'"),
-        })?;
-
-        let echo = Uuid::new_v4().simple().to_string();
-        let (tx, rx) = oneshot::channel();
-        let _pending_guard = self.register_pending_action(&echo, tx)?;
+            let slot = guard.as_ref().ok_or_else(|| SolenError::Transient {
+                component: "channels",
+                detail: format!("onebot websocket not connected for action '{action}'"),
+            })?;
+            (
+                Arc::clone(&slot.sender),
+                self.register_pending_action(&echo, tx)?,
+            )
+        };
 
         let frame = json!({
             "action": action,
@@ -447,41 +535,21 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn invalid_traffic_neither_renews_deadline_nor_resets_backoff() {
-        use futures_util::SinkExt as _;
-        use tokio_tungstenite::tungstenite::Message;
-        use tokio_util::sync::CancellationToken;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let url = format!("ws://{}", listener.local_addr().expect("addr"));
-        let mut ch = channel(10000);
-        Arc::get_mut(&mut ch)
-            .expect("unique")
-            .config
-            .heartbeat_timeout_secs = 5;
-        let cancel = CancellationToken::new();
-        let session = ch.run_single_forward_session(&url, &cancel);
-        let flood = async {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut peer = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("upgrade");
-            let mut tick = tokio::time::interval(Duration::from_millis(200));
-            loop {
-                tick.tick().await;
-                peer.send(Message::text(r#"{"post_type":"meta_event"}"#))
-                    .await
-                    .expect("send");
-            }
-        };
-        tokio::select! {
-            outcome = session => assert_eq!(outcome, super::SessionExit::ImmediateFailure),
-            () = flood => panic!("flood ended"),
-            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("bad frames renewed deadline"),
+    #[test]
+    fn reconnect_delay_includes_jitter_and_respects_ceiling() {
+        for (attempt, millis) in [
+            (0, 500),
+            (1, 1092),
+            (2, 2370),
+            (3, 4110),
+            (4, 5000),
+            (u32::MAX, 5000),
+        ] {
+            assert_eq!(
+                super::compute_jittered_backoff(500, 5000, attempt),
+                Duration::from_millis(millis)
+            );
         }
-        assert!(ch.metrics_snapshot().last_heartbeat_unix > 0);
     }
 
     fn pending_len(channel: &OneBotV11Channel) -> usize {
@@ -625,6 +693,41 @@ mod tests {
             .expect("valid response");
         let data = call.await.expect("join").expect("action succeeds");
         assert_eq!(data.get("n"), Some(&json!(1)));
+    }
+
+    #[tokio::test]
+    async fn replacing_ws_retires_waiters_and_ignores_old_echoes() {
+        let channel = channel(10_000);
+        let old_sender = Arc::new(CaptureSender::default());
+        let old = channel.on_connected(old_sender.clone());
+        let invoke = || {
+            let channel = channel.clone();
+            tokio::spawn(async move { channel.call_action("get_msg", json!({})).await })
+        };
+        let retired = invoke();
+        wait_for_frame(&old_sender, 0).await;
+        let sender = Arc::new(CaptureSender::default());
+        let current = channel.on_connected(sender.clone());
+        assert_eq!(pending_len(&channel), 0);
+        assert_eq!(
+            retired.await.expect("join").expect_err("retired").kind(),
+            ErrorKind::Transient
+        );
+        let active = invoke();
+        let echo = wait_for_frame(&sender, 0).await;
+        let reply = json!({"echo":echo,"status":"ok","retcode":0,"data":{}}).to_string();
+        channel
+            .on_text_frame(old, reply.clone())
+            .await
+            .expect("ignored");
+        channel.on_disconnected(old);
+        assert_eq!(pending_len(&channel), 1);
+        channel
+            .on_text_frame(current, reply)
+            .await
+            .expect("current");
+        active.await.expect("join").expect("action succeeds");
+        assert_eq!(pending_len(&channel), 0);
     }
 
     #[tokio::test]

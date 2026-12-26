@@ -123,12 +123,33 @@ impl EngineRuntime {
         ports: Arc<EnginePorts>,
         decider: Arc<dyn InterjectionDecider>,
     ) -> Self {
-        let supervisor = Arc::new(ConversationSupervisor::with_decider(
+        Self::with_ports_decider_and_clock(
+            settings,
+            pacing,
+            guard,
+            ports,
+            decider,
+            Arc::new(solen_core::ports::SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Injects a monotonic clock for pacing and idle eviction alongside the wall clock in `ports`.
+    #[must_use]
+    pub fn with_ports_decider_and_clock(
+        settings: EngineSettings,
+        pacing: ReplyPacingDefaults,
+        guard: Arc<IngressGuard>,
+        ports: Arc<EnginePorts>,
+        decider: Arc<dyn InterjectionDecider>,
+        monotonic_clock: Arc<dyn solen_core::ports::MonotonicClock>,
+    ) -> Self {
+        let supervisor = Arc::new(ConversationSupervisor::with_decider_and_clock(
             settings,
             pacing,
             guard,
             Arc::clone(&ports),
             decider,
+            monotonic_clock,
         ));
         Self {
             pacing,
@@ -890,52 +911,23 @@ mod tests {
         }
     }
 
+    mod clock;
+    use clock::{AlwaysInterject, ManualClock, build_with_clocks};
+
     pub(crate) fn build_engine(
         settings: EngineSettings,
         repos: &Arc<InMemoryRepos>,
         llm: Arc<dyn LlmProviderPort>,
         clock: Arc<dyn TimeSource>,
     ) -> EngineRuntime {
-        build_with_decider(
+        build_with_clocks(
             settings,
             repos,
             llm,
             clock,
             Arc::new(super::DeterministicInterjectionDecider),
+            Arc::new(solen_core::ports::SystemMonotonicClock::new()),
         )
-    }
-
-    fn build_with_decider(
-        settings: EngineSettings,
-        repos: &Arc<InMemoryRepos>,
-        llm: Arc<dyn LlmProviderPort>,
-        clock: Arc<dyn TimeSource>,
-        decider: Arc<dyn super::InterjectionDecider>,
-    ) -> EngineRuntime {
-        let guard = Arc::new(IngressGuard::new(
-            IngressGuardConfig {
-                max_inflight_turns: settings.max_inflight_turns,
-                rate_limit_burst: 64,
-                ..IngressGuardConfig::default()
-            },
-            Arc::clone(repos) as Arc<dyn AccessRuleRepo>,
-            Arc::clone(repos) as Arc<dyn DedupRepo>,
-        ));
-        let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
-        channels.insert(
-            ChannelKind::Local,
-            Arc::clone(repos) as Arc<dyn ChannelOutboundPort>,
-        );
-        let ports = Arc::new(EnginePorts {
-            conversations: Arc::clone(repos) as Arc<dyn ConversationRepo>,
-            memory: Arc::clone(repos) as Arc<dyn MemoryRepo>,
-            llm,
-            channels,
-            tools: None,
-            time_source: clock,
-        });
-        let pacing = ReplyPacingDefaults::from_engine_settings(&settings);
-        EngineRuntime::with_ports_and_decider(settings, pacing, guard, ports, decider)
     }
 
     pub(crate) fn local_msg(
@@ -1179,14 +1171,17 @@ mod tests {
             mode: MockLlmMode::Echo,
             calls: AtomicUsize::new(0),
         });
-        let engine = build_engine(
+        let monotonic = Arc::new(ManualClock::default());
+        let engine = build_with_clocks(
             EngineSettings {
                 actor_idle_evict_secs: 900,
                 ..EngineSettings::default()
             },
             &repos,
             Arc::clone(&llm_echo) as Arc<dyn LlmProviderPort>,
-            Arc::clone(&clock) as Arc<dyn TimeSource>,
+            clock,
+            Arc::new(super::DeterministicInterjectionDecider),
+            monotonic.clone(),
         );
 
         let first = engine
@@ -1222,9 +1217,9 @@ mod tests {
         assert_eq!(llm_echo.calls.load(Ordering::Acquire), 1);
 
         assert_eq!(engine.active_actor_count(), 1);
-        clock.advance(899);
+        monotonic.advance(899);
         assert_eq!(engine.reap_idle_actors().await, 0);
-        clock.advance(1);
+        monotonic.advance(1);
         assert_eq!(engine.reap_idle_actors().await, 1);
         assert_eq!(engine.active_actor_count(), 0);
 
@@ -1474,7 +1469,8 @@ mod tests {
     async fn periodic_idle_reaper_evicts_automatically_and_joins_on_shutdown() {
         let clock = Arc::new(VirtualClock::new(40_000));
         let repos = Arc::new(InMemoryRepos::default());
-        let engine = build_engine(
+        let monotonic = Arc::new(ManualClock::default());
+        let engine = build_with_clocks(
             EngineSettings {
                 actor_idle_evict_secs: 60,
                 ..EngineSettings::default()
@@ -1484,7 +1480,9 @@ mod tests {
                 mode: MockLlmMode::Echo,
                 calls: AtomicUsize::new(0),
             }),
-            Arc::clone(&clock) as Arc<dyn TimeSource>,
+            clock,
+            Arc::new(super::DeterministicInterjectionDecider),
+            monotonic.clone(),
         );
         engine.start_idle_reaper(Duration::from_millis(15));
         let first = engine
@@ -1504,7 +1502,7 @@ mod tests {
         assert!(matches!(first, TurnOutcome::Replied { .. }));
         assert_eq!(engine.active_actor_count(), 1);
 
-        clock.advance(65);
+        monotonic.advance(65);
         tokio::time::timeout(Duration::from_secs(2), async {
             while engine.active_actor_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1895,15 +1893,8 @@ mod tests {
             fail_next: std::sync::atomic::AtomicBool::new(false),
             inner: Arc::clone(&repos),
         });
-        let guard = IngressGuard::new(
-            IngressGuardConfig {
-                rate_limit_burst: 1,
-                rate_limit_refill_per_sec: 1,
-                ..IngressGuardConfig::default()
-            },
-            Arc::clone(&repos) as Arc<dyn AccessRuleRepo>,
-            Arc::clone(&flaky_dedup) as Arc<dyn DedupRepo>,
-        );
+        let monotonic = Arc::new(ManualClock::default());
+        let guard = clock::limited_guard(&repos, flaky_dedup.clone(), monotonic.clone());
 
         // 1. Unauthorized message must fail RBAC without writing `inbound_dedup`.
         let unauth_msg = InboundMessage {
@@ -1951,6 +1942,13 @@ mod tests {
             .await
             .expect_err("second burst immediately hits rate limit");
         assert_eq!(rl_err.kind(), ErrorKind::PolicyDenied);
+        assert!(matches!(
+            guard.check(&m2, 31_537_000).await,
+            Err(SolenError::PolicyDenied {
+                reason: "rate_limited",
+                ..
+            })
+        ));
         assert!(
             !repos
                 .dedup
@@ -1958,6 +1956,7 @@ mod tests {
                 .expect("lock")
                 .contains_key(&(ChannelKind::Local, "rl-evt-2".to_owned()))
         );
+        monotonic.advance(2);
         assert!(matches!(
             guard.check(&m2, 1_002).await.expect("retry after refill"),
             super::IngressDecision::Admitted { .. }
@@ -1972,11 +1971,13 @@ mod tests {
             ChatVisibility::Direct,
             MentionKind::Addressed,
         );
+        monotonic.advance(3);
         let db_err = guard
             .check(&m3, 1_005)
             .await
             .expect_err("transient dedup error propagates");
         assert_eq!(db_err.kind(), ErrorKind::Transient);
+        monotonic.advance(1);
         assert!(matches!(
             guard
                 .check(&m3, 1_006)
@@ -2870,18 +2871,12 @@ mod tests {
         engine.shutdown(Duration::from_secs(2)).await;
     }
 
-    struct AlwaysInterject;
-    impl super::InterjectionDecider for AlwaysInterject {
-        fn roll_percentile(&self, _turns: u64) -> u8 {
-            0
-        }
-    }
-
     #[tokio::test]
     async fn cooldown_survives_actor_reaping_and_invalid_overrides_disable_interjection() {
         let clock = Arc::new(VirtualClock::new(1000));
         let repos = Arc::new(InMemoryRepos::default());
-        let engine = build_with_decider(
+        let monotonic = Arc::new(ManualClock::default());
+        let engine = build_with_clocks(
             EngineSettings {
                 group_interjection_enabled: true,
                 group_debounce_ms: 0,
@@ -2890,8 +2885,9 @@ mod tests {
             },
             &repos,
             Arc::new(InspectingLlm::default()),
-            Arc::clone(&clock) as Arc<dyn TimeSource>,
+            clock,
             Arc::new(AlwaysInterject),
+            monotonic.clone(),
         );
         let msg = |id: &str| {
             local_msg(
@@ -2910,7 +2906,7 @@ mod tests {
                 .expect("first"),
             TurnOutcome::Replied { .. }
         ));
-        clock.advance(11);
+        monotonic.advance(11);
         assert_eq!(engine.reap_idle_actors().await, 1);
         assert_eq!(
             engine
@@ -2919,7 +2915,7 @@ mod tests {
                 .expect("cooldown"),
             suppressed
         );
-        clock.advance(19);
+        monotonic.advance(19);
         assert!(matches!(
             engine
                 .handle_message(msg("third"), None, None)
@@ -2943,7 +2939,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            clock.advance(31);
+            monotonic.advance(31);
             row.pacing_json = Some((*invalid).to_owned());
             repos.upsert(&row).await.expect("override");
             assert_eq!(

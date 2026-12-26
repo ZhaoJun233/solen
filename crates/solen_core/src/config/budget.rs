@@ -9,6 +9,7 @@ const fn default_ledger_retention_days() -> u16 {
 }
 
 /// Hard token budget settings under `[budget]` (disabled by default).
+/// The daily limit and per-call cap must be set together; only then may a turn limit be set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetConfig {
@@ -68,6 +69,21 @@ impl SolenConfig {
                 detail: "ledger_retention_days must be >= 1".to_owned(),
             });
         }
+        if budget.is_enabled() && budget.per_call_max_output_tokens.is_none() {
+            return Err(ConfigError::InvalidBudgetSetting {
+                detail: "daily_token_budget requires per_call_max_output_tokens".to_owned(),
+            });
+        }
+        if !budget.is_enabled() && budget.per_call_max_output_tokens.is_some() {
+            return Err(ConfigError::InvalidBudgetSetting {
+                detail: "per_call_max_output_tokens requires daily_token_budget".to_owned(),
+            });
+        }
+        if !budget.is_enabled() && budget.per_turn_max_tokens.is_some() {
+            return Err(ConfigError::InvalidBudgetSetting {
+                detail: "per_turn_max_tokens requires daily_token_budget".to_owned(),
+            });
+        }
         Ok(())
     }
 }
@@ -86,8 +102,10 @@ mod tests {
         assert_eq!(defaults.ledger_retention_days, 30);
         assert!(!defaults.is_enabled());
 
-        let parsed: SolenConfig = serde_json::from_str(r#"{"budget":{"daily_token_budget":1000}}"#)
-            .expect("budget config");
+        let parsed: SolenConfig = serde_json::from_str(
+            r#"{"budget":{"daily_token_budget":1000,"per_call_max_output_tokens":128}}"#,
+        )
+        .expect("budget config");
         assert!(parsed.budget.is_enabled());
         assert_eq!(parsed.budget.ledger_retention_days, 30);
         assert!(
@@ -96,21 +114,21 @@ mod tests {
                 .is_ok()
         );
 
-        let mut zero_daily = SolenConfig::default();
+        let mut zero_daily = parsed.clone();
         zero_daily.budget.daily_token_budget = Some(0);
         assert!(matches!(
             zero_daily.validate_with_policy(PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidBudgetSetting { .. })
         ));
 
-        let mut zero_call = SolenConfig::default();
+        let mut zero_call = parsed.clone();
         zero_call.budget.per_call_max_output_tokens = Some(0);
         assert!(matches!(
             zero_call.validate_with_policy(PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidBudgetSetting { .. })
         ));
 
-        let mut zero_turn = SolenConfig::default();
+        let mut zero_turn = parsed;
         zero_turn.budget.per_turn_max_tokens = Some(0);
         assert!(matches!(
             zero_turn.validate_with_policy(PortPolicy::RequireExplicitPort),
@@ -127,5 +145,39 @@ mod tests {
         let unknown: Result<SolenConfig, _> =
             serde_json::from_str(r#"{"budget":{"daily_token_budget":1,"unknown":true}}"#);
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn budget_validation_requires_a_daily_limit_and_output_cap_together() {
+        for (daily, call, turn, valid) in [
+            (None, None, None, true),
+            (None, None, Some(1), false),
+            (None, Some(1), None, false),
+            (None, Some(1), Some(1), false),
+            (Some(1), None, None, false),
+            (Some(1), None, Some(1), false),
+            (Some(1), Some(1), None, true),
+            (Some(1), Some(1), Some(1), true),
+        ] {
+            let config = SolenConfig {
+                budget: BudgetConfig {
+                    daily_token_budget: daily,
+                    per_call_max_output_tokens: call,
+                    per_turn_max_tokens: turn,
+                    ledger_retention_days: 1,
+                },
+                ..SolenConfig::default()
+            };
+            let result = config.validate_with_policy(PortPolicy::RequireExplicitPort);
+            if valid {
+                assert_eq!(result, Ok(()), "{:?}", config.budget);
+            } else {
+                assert!(
+                    matches!(result, Err(ConfigError::InvalidBudgetSetting { .. })),
+                    "{:?}",
+                    config.budget
+                );
+            }
+        }
     }
 }

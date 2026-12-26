@@ -29,6 +29,12 @@
 - **四通道均已落地且互相隔离**：`Local`、`OneBot v11`、`Feishu` 与 `QQ Official`；`QQ Official` 默认关闭（`enabled = false`），并维持强防护的 `official:` 信任域隔离。
 - **统一轻量扩展（原生 Rust 工具 + 标准 MCP）**：内置精选工具 `websearch`、`fetch_doc`、`memory_write`（非只读，锁定当前会话作用域）与独立可选 `reminder`；通过统一 `ToolProvider` 接入 SSRF 防护的 Streamable HTTP / 可选 stdio MCP 客户端。
 
+## 配置说明
+
+- **令牌预算硬上限**默认关闭。在 `[budget]` 中同时设置 `daily_token_budget`（按 UTC 自然日计）和 `per_call_max_output_tokens`（单次调用输出上限）。还可设置 `per_turn_max_tokens`，限制一轮对话中多次尝试的累计用量。
+- **飞书**默认以 `mode = "webhook"` 接收签名回调。若无需公开回调地址，可在 `[channels.feishu]` 中设置 `mode = "long_connection"`，由守护进程主动建立 WebSocket 长连接。`ws_*` 参数控制超时、消息大小、心跳和重连。
+- **引擎入站限流**按会话和发送者分别计数。`[engine]` 默认设置 `rate_limit_burst = 10`，允许连续接收 10 条消息，`rate_limit_refill_per_sec = 1` 表示每秒恢复 1 条额度。
+
 ## 安全模型
 
 - **控制面（`/api/v1/*`）**：单操作者共享 Bearer 全权管理面。一个控制令牌即拥有全部管理权限（状态查询、会话管理、访问规则、密钥管理、提醒、MCP 重载），并非按用户划分的授权边界；仅绑定回环或置于可信同源 HTTPS 反向代理之后，泄露后立即轮换令牌。

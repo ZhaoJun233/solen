@@ -108,7 +108,6 @@ impl ConversationSupervisor {
     fn reserve_webhook(
         &self,
         key: &ConversationKey,
-        now: i64,
     ) -> Result<MailboxReservationGuard, ReserveError> {
         let mut actors = self.actors.lock().map_err(|_err| ReserveError::Closed)?;
         if let Some(slot) = actors.get(key) {
@@ -117,7 +116,7 @@ impl ConversationSupervisor {
                 result => return result,
             }
         }
-        let slot = self.new_actor(key, now);
+        let slot = self.new_actor(key);
         let reservation = slot.mailbox.reserve_non_evicting()?;
         actors.insert(key.clone(), slot);
         Ok(reservation)
@@ -182,7 +181,7 @@ impl ConversationSupervisor {
         }) {
             return Ok(Outcome::Duplicate);
         }
-        let reservation = match self.reserve_webhook(&msg.conversation_key, now) {
+        let reservation = match self.reserve_webhook(&msg.conversation_key) {
             Ok(r) => r,
             Err(ReserveError::Full) => {
                 return Ok(Outcome::Busy {
@@ -203,7 +202,7 @@ impl ConversationSupervisor {
         };
         if !self
             .guard
-            .consume_rate_limit_token(&msg.conversation_key, &msg.sender_id, now)
+            .consume_rate_limit_token(&msg.conversation_key, &msg.sender_id)
         {
             return Ok(Outcome::Busy {
                 reason: "rate_limited",

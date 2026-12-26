@@ -15,7 +15,7 @@ use solen_storage::SolenStorage;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::ServerError;
+use crate::{RuntimeClocks, ServerError};
 
 /// Interval between expired budget-ledger prune sweeps while `solend` runs.
 const BUDGET_PRUNE_INTERVAL: Duration = Duration::from_hours(1);
@@ -89,10 +89,10 @@ impl BudgetMetricsPort for ServerBudgetMetrics {
 pub(crate) fn build_router_and_metrics(
     config: &SolenConfig,
     storage: &Arc<SolenStorage>,
-    time_source: Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
 ) -> Result<(ProviderRouter, MetricsProvider), ServerError> {
     let (metrics, budget_metrics) = build_metrics()?;
-    let router = build_provider_router(config, storage, time_source, budget_metrics)?;
+    let router = build_provider_router(config, storage, clocks, budget_metrics)?;
     Ok((router, metrics))
 }
 
@@ -104,14 +104,15 @@ pub(crate) fn build_router_and_metrics(
 pub(crate) fn build_provider_router(
     config: &SolenConfig,
     storage: &Arc<SolenStorage>,
-    time_source: Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
     budget_metrics: ServerBudgetMetrics,
 ) -> Result<ProviderRouter, ProviderBuildError> {
-    let mut router = ProviderRouter::from_config(
+    let mut router = ProviderRouter::from_config_with_clock(
         &config.providers,
         &config.models,
         Some(Arc::clone(storage) as Arc<dyn SecretStore>),
-        time_source,
+        clocks.wall.clone(),
+        clocks.monotonic.clone(),
     )?
     .with_budget_metrics(Arc::new(budget_metrics));
     if config.budget.is_enabled() {

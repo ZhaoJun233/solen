@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConfigError, SolenConfig};
+use super::{ConfigError, SolenConfig, is_valid_secret_ref, parse_env_var_ref};
 
 /// Supported upstream LLM protocol families declared in static configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,6 +116,15 @@ impl SolenConfig {
             if !seen_ids.insert(id) {
                 return Err(ConfigError::InvalidProvider {
                     detail: format!("duplicate provider id '{id}'"),
+                });
+            }
+            if provider
+                .api_key_ref
+                .as_deref()
+                .is_some_and(|r| !is_valid_secret_ref(r) && parse_env_var_ref(r.trim()).is_none())
+            {
+                return Err(ConfigError::InvalidProvider {
+                    detail: "invalid provider api_key_ref".to_owned(),
                 });
             }
             let base = provider.base_url.trim();

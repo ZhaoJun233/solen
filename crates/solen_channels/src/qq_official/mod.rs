@@ -86,6 +86,22 @@ impl QqOfficialChannel {
     /// # Errors
     /// Rejects missing identity, unsafe endpoints and invalid authorization limits.
     pub fn new(config: QqOfficialConfig, deps: QqOfficialDeps) -> Result<Self, SolenError> {
+        Self::new_with_monotonic_clock(
+            config,
+            deps,
+            Arc::new(solen_core::ports::SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Injects elapsed time for token lifetimes, not signed callback timestamps.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [`Self::new`].
+    pub fn new_with_monotonic_clock(
+        config: QqOfficialConfig,
+        deps: QqOfficialDeps,
+        monotonic: Arc<dyn solen_core::ports::MonotonicClock>,
+    ) -> Result<Self, SolenError> {
         let invalid = || denied("invalid_qq_config");
         let app = config
             .app_id
@@ -110,7 +126,7 @@ impl QqOfficialChannel {
             (ChannelKind::QqOfficial, app.clone(), auth.base().to_owned()),
             reference.clone(),
             deps.secrets.clone(),
-            deps.clock.clone(),
+            monotonic,
         );
         Ok(Self {
             config,

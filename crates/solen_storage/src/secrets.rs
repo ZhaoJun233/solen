@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aster_forge_crypto::{CryptoError, MasterKey, MasterKeyProblem, SecretContext, SecretSealer};
+use solen_core::config::parse_env_var_ref;
 use solen_core::ports::SecretValue;
 use thiserror::Error;
 
@@ -151,21 +152,13 @@ impl SecretCipher {
                 detail: "secret reference must not be empty".to_owned(),
             });
         }
-        if let Some(rest) = trimmed.strip_prefix("${") {
-            let Some(var_name) = rest.strip_suffix('}') else {
-                return Err(SecretEnvelopeError::InvalidSecretRef {
-                    detail: "unterminated '${...}' environment variable reference".to_owned(),
-                });
-            };
-            if !is_valid_env_var_name(var_name) {
-                return Err(SecretEnvelopeError::InvalidSecretRef {
-                    detail: "environment variable name must match [A-Za-z_][A-Za-z0-9_]*"
-                        .to_owned(),
-                });
-            }
-            return Ok(Some(var_name));
+        let parsed = parse_env_var_ref(trimmed);
+        if parsed.is_none() && trimmed.starts_with("${") {
+            return Err(SecretEnvelopeError::InvalidSecretRef {
+                detail: "expected '${NAME}' with NAME matching [A-Za-z_][A-Za-z0-9_]*".to_owned(),
+            });
         }
-        Ok(None)
+        Ok(parsed)
     }
 
     /// Resolves an environment variable reference directly using the configured env lookup.
@@ -332,15 +325,6 @@ fn create_private_dir_all(data_dir: &Path) -> io::Result<()> {
     builder.create(data_dir)
 }
 
-fn is_valid_env_var_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 /// Resolves a configuration secret reference that uses `${ENV_VAR}` syntax against the given lookup.
 ///
 /// # Errors
@@ -372,6 +356,47 @@ mod tests {
 
     fn empty_env() -> EnvLookupFn {
         SecretCipher::map_env_lookup(BTreeMap::new())
+    }
+
+    #[test]
+    fn env_reference_trims_outer_whitespace_and_distinguishes_database_keys() {
+        assert_eq!(
+            SecretCipher::parse_env_reference(" \t${_Mixed_09}\r\n").expect("reference"),
+            Some("_Mixed_09")
+        );
+        assert_eq!(
+            SecretCipher::parse_env_reference("api_key").expect("database key"),
+            None
+        );
+        let value = super::resolve_env_secret_ref(" ${_Mixed_09} ", &|name| {
+            (name == "_Mixed_09").then(|| "synthetic-value".to_owned())
+        })
+        .expect("valid reference")
+        .expect("lookup");
+        assert_eq!(value.expose(), "synthetic-value");
+    }
+
+    #[test]
+    fn malformed_env_references_never_fall_back_to_database_keys() {
+        for invalid in [
+            " \t",
+            "${",
+            "${A",
+            "${}",
+            "${1A}",
+            "${A-B}",
+            "${Ä}",
+            "${ A}",
+            "${A }",
+            "${A}extra",
+            "${A}${B}",
+            " \t${A:-fallback}\n",
+        ] {
+            assert!(matches!(
+                SecretCipher::parse_env_reference(invalid),
+                Err(SecretEnvelopeError::InvalidSecretRef { .. })
+            ));
+        }
     }
 
     #[test]

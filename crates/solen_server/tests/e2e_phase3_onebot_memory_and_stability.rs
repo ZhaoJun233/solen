@@ -2,21 +2,23 @@
 //! degradation, quote lookup, Markdown chunking, `official:` domain isolation, group debounce &
 //! mute, rolling `fast` summaries, `inbound_dedup` TTL cleanup, and high-frequency stability.
 
+#[path = "support/clocks.rs"]
+mod clocks;
+
+use clocks::{ManualMonotonic, VirtualClock};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aster_forge_crypto::MasterKey;
-use aster_forge_utils::time::TimeSource;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use solen_core::channel::{ChannelKind, ConversationKey};
@@ -33,7 +35,7 @@ use solen_core::ports::{
     SecretValue,
 };
 use solen_engine::{EngineRuntime, PacingDecision, TurnOutcome};
-use solen_server::prepare_server_with_storage_options;
+use solen_server::{prepare_server_with_clocks, prepare_server_with_storage_options};
 use solen_storage::{MasterKeySource, SolenStorage, StorageOpenOptions, load_config_from_str};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -299,21 +301,6 @@ async fn invalid_forward_header_never_opens_a_socket() {
     drop(channel);
     server.shutdown_token().cancel();
     server.run().await.expect("shutdown");
-}
-
-struct VirtualClock(AtomicI64);
-impl VirtualClock {
-    fn new(unix: i64) -> Self {
-        Self(AtomicI64::new(unix))
-    }
-    fn advance(&self, delta: i64) {
-        self.0.fetch_add(delta, Ordering::AcqRel);
-    }
-}
-impl TimeSource for VirtualClock {
-    fn now(&self) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(self.0.load(Ordering::Acquire), 0).expect("valid ts")
-    }
 }
 
 fn test_storage_options() -> StorageOpenOptions {
@@ -1153,9 +1140,11 @@ async fn e2e_group_debounce_mute_rolling_summary_dedup_pruner_and_stability_stre
     cfg.engine.inbound_dedup_prune_interval_secs = 60;
 
     let clock = Arc::new(VirtualClock::new(1_700_200_000));
-    let server = prepare_server_with_storage_options(
+    let monotonic = Arc::new(ManualMonotonic::default());
+    let server = prepare_server_with_clocks(
         &cfg,
-        Arc::clone(&clock) as Arc<dyn TimeSource>,
+        clock.clone(),
+        monotonic.clone(),
         test_storage_options(),
     )
     .await
@@ -1216,6 +1205,8 @@ async fn e2e_group_debounce_mute_rolling_summary_dedup_pruner_and_stability_stre
     );
 
     clock.advance(120);
+    assert_eq!(server.engine().reap_idle_actors().await, 0);
+    monotonic.advance(10);
     let reaped = server.engine().reap_idle_actors().await;
     assert!(reaped >= 16, "expected >= 16 reaped actors, got {reaped}");
     assert_eq!(server.engine().active_actor_count(), 0);

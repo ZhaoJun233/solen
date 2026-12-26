@@ -152,16 +152,15 @@ async fn reverse_ws_resolves_real_echo_before_timeout_without_reviving_bad_frame
 }
 
 #[tokio::test]
-async fn forward_ws_only_consistent_responses_renew_deadline_and_reset_backoff() {
-    futures_util::future::join_all(cases().into_iter().map(|(body, expected)| {
+async fn forward_ws_only_consistent_responses_count_as_traffic() {
+    for (body, expected) in cases() {
         let stream = if expected == Expected::Invalid {
             StreamOutcome::Timeout
         } else {
             StreamOutcome::NonMessage
         };
-        check_stream(correlated(body, "sample"), stream)
-    }))
-    .await;
+        check_stream(correlated(body, "sample"), stream).await;
+    }
 }
 
 fn assert_result(result: Result<Value, SolenError>, expected: Expected, body: &Value) {

@@ -9,7 +9,7 @@ use solen_plugins::{
 use solen_storage::load_config_file;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,6 +20,22 @@ const CANCELLED: Error = Error::Domain(SolenError::Cancelled {
     component: "reload",
 });
 const COOLDOWN: Duration = Duration::from_secs(2);
+pub(super) struct ReloadSource {
+    path: PathBuf,
+    env: EnvOverrides,
+}
+
+impl ReloadSource {
+    pub(super) fn new(path: &Path, mut env: EnvOverrides) -> Self {
+        // Configuration validation never needs the startup-only bearer credential.
+        env.control_token = None;
+        Self {
+            path: path.to_owned(),
+            env,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReloadGate {
     active: Arc<Mutex<()>>,
@@ -47,7 +63,7 @@ impl ReloadGate {
     }
     pub(super) async fn run(
         &self,
-        path: Option<PathBuf>,
+        source: Option<Arc<ReloadSource>>,
         tools: Arc<ToolRegistry>,
         store: Arc<dyn SecretStore>,
         shutdown: CancellationToken,
@@ -63,7 +79,7 @@ impl ReloadGate {
                 code: "reload_in_progress",
                 message: "Reload already in progress".into(),
             })?;
-        let path = path.ok_or_else(|| Error::InvalidRequest {
+        let source = source.ok_or_else(|| Error::InvalidRequest {
             code: "config_file_not_configured",
             message: "No configuration file bound".into(),
         })?;
@@ -81,7 +97,7 @@ impl ReloadGate {
         // A disconnected HTTP client must not strand a candidate or interrupt retirement.
         tokio::spawn(async move {
             let _guard = guard;
-            reload(path, tools, store, shutdown, mcp_configured_enabled).await
+            reload(source, tools, store, shutdown, mcp_configured_enabled).await
         })
         .await
         .map_err(|_err| internal())?
@@ -94,7 +110,7 @@ fn internal() -> Error {
     })
 }
 async fn reload(
-    path: PathBuf,
+    source: Arc<ReloadSource>,
     tools: Arc<ToolRegistry>,
     store: Arc<dyn SecretStore>,
     shutdown: CancellationToken,
@@ -102,8 +118,8 @@ async fn reload(
 ) -> Result<ReloadResult, Error> {
     let read = tokio::task::spawn_blocking(move || {
         load_config_file(
-            Some(&path),
-            &EnvOverrides::default(),
+            Some(&source.path),
+            &source.env,
             PortPolicy::RequireExplicitPort,
         )
     });

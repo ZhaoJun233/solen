@@ -22,6 +22,57 @@ use tokio::net::TcpListener;
 use super::McpHttpProvider;
 use crate::ssrf::SsrfSafeHttpClient;
 
+#[tokio::test]
+async fn configured_blank_reference_is_not_an_anonymous_request() {
+    assert!(
+        super::resolve_optional_secret(None, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let store: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(BTreeMap::from([
+        (String::new(), "test-token".to_owned()),
+        ("blank-value".to_owned(), " \t".to_owned()),
+    ])));
+    for blank in ["", " \t", "blank-value"] {
+        for backend in [Some(&store), None] {
+            assert!(matches!(
+                super::resolve_optional_secret(Some(blank), backend).await,
+                Err(SolenError::Permanent { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_env_refs_never_fall_back_to_secret_names() {
+    let invalid = ["${", "${KEY", "${}", "${1A}", "${A-B}", "${A}tail", "${é}"];
+    let store: Arc<dyn SecretStore> = Arc::new(StaticSecretStore(
+        invalid
+            .into_iter()
+            .chain(["${VALID_1}"])
+            .map(|key| (key.to_owned(), "test-token".to_owned()))
+            .collect(),
+    ));
+    for key in invalid {
+        let padded = format!("  {key}  ");
+        for backend in [None, Some(&store)] {
+            let err = super::resolve_optional_secret(Some(&padded), backend)
+                .await
+                .expect_err("invalid reference");
+            assert!(
+                matches!(err, SolenError::Permanent { detail, .. } if detail == "invalid environment secret reference")
+            );
+        }
+    }
+    assert!(
+        super::resolve_optional_secret(Some(" ${VALID_1} "), Some(&store))
+            .await
+            .expect("valid reference")
+            .is_some()
+    );
+}
+
 struct StaticSecretStore(BTreeMap<String, String>);
 
 impl SecretStore for StaticSecretStore {

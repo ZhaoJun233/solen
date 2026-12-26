@@ -8,5 +8,8 @@ mod client;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(feature = "mcp-stdio", feature = "builtin-websearch", test))]
+pub(crate) use client::resolve_optional_secret;
 pub use client::{MAX_MCP_HTTP_RESPONSE_BYTES, McpHttpProvider};
-pub(crate) use client::{extract_jsonrpc_result, parse_mcp_tool_output, resolve_optional_secret};
+#[cfg(feature = "mcp-stdio")]
+pub(crate) use client::{extract_jsonrpc_result, parse_mcp_tool_output};

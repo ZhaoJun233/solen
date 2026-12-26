@@ -9,8 +9,8 @@ use solen_core::{
     ports::{InboundMessage, WebhookAdmissionRequest},
 };
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
-use tokio::net::TcpListener;
-use tokio::sync::Barrier;
+use tokio::{net::TcpListener, sync::Barrier};
+mod token_time;
 
 // Independent .NET AES-CBC / SHA256 fixtures; IV = 00..0f, UTF-8, PKCS7.
 const CHALLENGE:&[u8]=br#"{"encrypt":"AAECAwQFBgcICQoLDA0OD/iH9pwB8nsSBlEo5gS5ImMo+PQWV/ze2AQFdDbe5Zm3qzbm9RcHhD4b2acN3BGQqEnMB9yFDVsi7sGH4uqSntuUw2kE6Tuyhhc7A6fQQu33"}"#;
@@ -191,7 +191,7 @@ async fn signed_challenge_headers_and_window() {
 }
 #[tokio::test]
 async fn unsigned_uniform_denial_and_independent_bucket() {
-    let (ch, f) = setup();
+    let (ch, f, clock) = token_time::setup_timed();
     for body in [
         WRONG,
         DUP,
@@ -209,7 +209,7 @@ async fn unsigned_uniform_denial_and_independent_bucket() {
         Err(Status::TooManyRequests)
     );
     assert!(ch.receive(signed(CHALLENGE, SIG)).await.is_ok());
-    f.now.fetch_add(6, SeqCst);
+    clock.0.fetch_add(6, SeqCst);
     assert_eq!(
         ch.receive(plain(CHALLENGE)).await.unwrap().body,
         r#"{"challenge":"hello"}"#
@@ -373,7 +373,7 @@ async fn issue(ch: &FeishuChannel, ttl: u64) -> Result<IssuedToken, SolenError> 
 #[tokio::test]
 async fn concurrent_success_failure_and_backoff() {
     for success in [true, false] {
-        let (ch, f) = setup();
+        let (ch, _, clock) = token_time::setup_timed();
         let barrier = Barrier::new(32);
         let calls = AtomicUsize::new(0);
         let results = futures_util::future::join_all((0..32).map(|_| async {
@@ -395,13 +395,13 @@ async fn concurrent_success_failure_and_backoff() {
         assert_eq!(results.len(), 32);
         assert!(results.iter().all(|r| r.is_ok() == success));
         assert_eq!(issue(&ch, 60).await.is_ok(), success);
-        f.now.fetch_add(2, SeqCst);
+        clock.0.fetch_add(2, SeqCst);
         assert_eq!(issue(&ch, 60).await.unwrap().generation, 1);
     }
 }
 #[tokio::test]
 async fn generation_rotation_and_request_start() {
-    let (ch, f) = setup();
+    let (ch, f, clock) = token_time::setup_timed();
     let old = issue(&ch, 60).await.unwrap();
     ch.tokens.invalidate_generation(old.generation);
     let new = issue(&ch, 60).await.unwrap();
@@ -430,12 +430,12 @@ async fn generation_rotation_and_request_start() {
     let first = ch
         .tokens
         .get(|_, _| async {
-            f.now.fetch_add(10, SeqCst);
+            clock.0.fetch_add(10, SeqCst);
             Ok((SecretValue::new("short"), 20))
         })
         .await
         .unwrap();
-    f.now.fetch_add(5, SeqCst);
+    clock.0.fetch_add(5, SeqCst);
     assert_ne!(first.generation, issue(&ch, 60).await.unwrap().generation);
 }
 #[tokio::test]
@@ -644,7 +644,7 @@ async fn late_waiter_rechecks_deleted_credential_and_hard_expiry() {
         "deleted credential waiter returned stale token"
     );
 
-    let (ch, f) = setup();
+    let (ch, _, clock) = token_time::setup_timed();
     let go = tokio::sync::Notify::new();
     let mut leader = Box::pin(ch.tokens.get(|_, _| async {
         go.notified().await;
@@ -655,7 +655,7 @@ async fn late_waiter_rechecks_deleted_credential_and_hard_expiry() {
     assert!(futures_util::poll!(&mut waiter).is_pending());
     go.notify_one();
     let generation = leader.await.unwrap().generation;
-    f.now.fetch_add(11, SeqCst);
+    clock.0.fetch_add(11, SeqCst);
     let late = waiter.await;
     assert!(!matches!(late, Ok(ref token) if token.generation == generation));
     assert!(late.is_ok(), "expired waiter re-elects a fresh token");

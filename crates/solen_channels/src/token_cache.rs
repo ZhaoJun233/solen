@@ -1,13 +1,12 @@
 //! One cache per immutable (channel, app, token origin). Rotation supersedes even a live flight.
-use crate::read_now_unix;
-use aster_forge_utils::time::TimeSource;
 use sha2::{Digest, Sha256};
 use solen_core::{
     channel::ChannelKind,
     error::SolenError,
-    ports::{SecretStore, SecretValue},
+    ports::{MonotonicClock, SecretStore, SecretValue},
 };
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
@@ -28,7 +27,7 @@ fn is_unstable_revision(revision: Option<u64>) -> bool {
 struct FlightResult {
     output: Output,
     fingerprint: Option<[u8; 32]>,
-    hard_expires_at: Option<i64>,
+    hard_expires_at: Option<Duration>,
     // Bind the published result to the credential state observed when it was published.
     credential_epoch: u64,
     credential_revision: Option<u64>,
@@ -38,9 +37,9 @@ type Flight = watch::Sender<Option<FlightResult>>;
 enum State {
     #[default]
     Empty,
-    Cached(IssuedToken, i64),
+    Cached(IssuedToken, Duration),
     InFlight(Flight),
-    Backoff(i64, SolenError),
+    Backoff(Duration, SolenError),
 }
 #[derive(Default)]
 struct Inner {
@@ -59,7 +58,7 @@ pub(crate) struct SingleflightTokenCache {
     scope: (ChannelKind, String, String),
     reference: String,
     secrets: Arc<dyn SecretStore>,
-    clock: Arc<dyn TimeSource>,
+    clock: Arc<dyn MonotonicClock>,
     // Serialize credential observations only; never hold this across the upstream request.
     observation: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
@@ -101,7 +100,7 @@ impl SingleflightTokenCache {
         scope: (ChannelKind, String, String),
         reference: String,
         secrets: Arc<dyn SecretStore>,
-        clock: Arc<dyn TimeSource>,
+        clock: Arc<dyn MonotonicClock>,
     ) -> Self {
         Self {
             scope,
@@ -111,6 +110,11 @@ impl SingleflightTokenCache {
             observation: tokio::sync::Mutex::default(),
             inner: Mutex::default(),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_monotonic_clock(&mut self, clock: Arc<dyn MonotonicClock>) {
+        assert!(matches!(self.lock().state, State::Empty));
+        self.clock = clock;
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner
@@ -194,7 +198,7 @@ impl SingleflightTokenCache {
             let secret = self.observe().await?;
             let election = {
                 let mut inner = self.lock();
-                let now = read_now_unix(self.clock.as_ref());
+                let now = self.clock.now_monotonic();
                 let store_revision = self.store_revision();
                 let revision_current = store_revision == inner.credential_revision
                     && !is_unstable_revision(store_revision);
@@ -250,7 +254,7 @@ impl SingleflightTokenCache {
                     }
                 }
                 Ok(leader) => {
-                    let started = read_now_unix(self.clock.as_ref());
+                    let started = self.clock.now_monotonic();
                     let result = refresh(self.scope.1.clone(), secret).await;
                     let _serial = self.observation.lock().await;
                     self.observe().await?;
@@ -274,7 +278,7 @@ impl SingleflightTokenCache {
     fn waiter_state_valid(
         &self,
         generation: u64,
-        hard_expires_at: i64,
+        hard_expires_at: Duration,
         expected: [u8; 32],
         expected_epoch: u64,
         expected_revision: Option<u64>,
@@ -284,7 +288,7 @@ impl SingleflightTokenCache {
         let fingerprint_matches = inner
             .fingerprint
             .is_some_and(|current| bool::from(current.as_slice().ct_eq(expected.as_slice())));
-        read_now_unix(self.clock.as_ref()) < hard_expires_at
+        self.clock.now_monotonic() < hard_expires_at
             && generation > inner.invalidated_up_to
             && generation == inner.generation
             && inner.credential_epoch == expected_epoch
@@ -328,7 +332,7 @@ impl SingleflightTokenCache {
     fn finish(
         &self,
         leader: &Leader<'_>,
-        started: i64,
+        started: Duration,
         result: Result<(SecretValue, u64), SolenError>,
     ) -> Output {
         let mut inner = self.lock();
@@ -348,21 +352,24 @@ impl SingleflightTokenCache {
             inner.state = State::Empty;
             return Err(denied());
         }
-        let now = read_now_unix(self.clock.as_ref());
+        let now = self.clock.now_monotonic();
         let fingerprint = inner.fingerprint;
         let credential_epoch = inner.credential_epoch;
         let credential_revision = inner.credential_revision;
         let mut hard_expires_at = None;
         let output = result.and_then(|(value, ttl)| {
-            let ttl = i64::try_from(ttl.min(2_592_000)).map_err(|_error| denied())?;
-            let hard = started.checked_add(ttl).ok_or_else(denied)?;
+            let ttl = ttl.min(2_592_000);
+            let hard = started
+                .checked_add(Duration::from_secs(ttl))
+                .ok_or_else(denied)?;
             if !usable(&value) || ttl == 0 || now >= hard {
                 return Err(denied());
             }
             let generation = inner.generation.checked_add(1).ok_or_else(denied)?;
             inner.generation = generation;
             let token = IssuedToken { value, generation };
-            let soft = hard.saturating_sub(ttl.checked_div(5).unwrap_or_default().clamp(5, 300));
+            let margin = Duration::from_secs((ttl / 5).clamp(5, 300));
+            let soft = hard.saturating_sub(margin);
             inner.state = if ttl > 15 && now < soft {
                 State::Cached(token.clone(), soft)
             } else {
@@ -372,7 +379,7 @@ impl SingleflightTokenCache {
             Ok(token)
         });
         if let Err(error) = &output {
-            inner.state = State::Backoff(now.saturating_add(2), error.clone());
+            inner.state = State::Backoff(now.saturating_add(Duration::from_secs(2)), error.clone());
         }
         // Publication permission: the revision must still be the committed one at the moment the
         // flight result becomes visible, so waiters never receive a token across a commit or while
@@ -397,13 +404,13 @@ impl SingleflightTokenCache {
 mod tests {
     use super::*;
     use solen_core::ports::BoxFuture;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
-    struct TestClock(AtomicI64);
-    impl TimeSource for TestClock {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).expect("clock")
+    struct TestClock(AtomicU64);
+    impl MonotonicClock for TestClock {
+        fn now_monotonic(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::SeqCst))
         }
     }
     struct PausingSecrets {
@@ -471,7 +478,7 @@ mod tests {
         Rotate,
     }
     async fn waiter_rejects_stale_after_resolve(change: Change) {
-        let clock = Arc::new(TestClock(AtomicI64::new(1_000)));
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
         let secrets = PausingSecrets::new("same");
         let cache = cache(&secrets, &clock);
         let go = Notify::new();
@@ -569,7 +576,7 @@ mod tests {
 mod r4_tokens {
     use super::*;
     use solen_core::ports::BoxFuture;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::time::timeout;
@@ -580,11 +587,11 @@ mod r4_tokens {
         reads: AtomicUsize,
         entered: Notify,
         release: Notify,
-        now: AtomicI64,
+        now: AtomicU64,
     }
-    impl TimeSource for StaleSource {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::from_timestamp(self.now.load(SeqCst), 0).unwrap()
+    impl MonotonicClock for StaleSource {
+        fn now_monotonic(&self) -> Duration {
+            Duration::from_secs(self.now.load(SeqCst))
         }
     }
     impl SecretStore for StaleSource {
@@ -756,7 +763,7 @@ mod r4_tokens {
 #[cfg(test)]
 mod credential_revision_tests {
     use super::*;
-    use solen_core::ports::BoxFuture;
+    use solen_core::ports::{BoxFuture, SystemMonotonicClock};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -771,11 +778,6 @@ mod credential_revision_tests {
         pause_at: AtomicUsize,
         entered: Notify,
         release: Notify,
-    }
-    impl TimeSource for VersionedSource {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::from_timestamp(0, 0).unwrap()
-        }
     }
     impl SecretStore for VersionedSource {
         fn resolve<'a>(
@@ -827,7 +829,7 @@ mod credential_revision_tests {
             ),
             "k".into(),
             source.clone(),
-            source.clone(),
+            Arc::new(SystemMonotonicClock::new()),
         )
     }
     async fn fresh(cache: &SingleflightTokenCache) -> Option<u64> {
@@ -987,11 +989,6 @@ mod credential_revision_tests {
             self.armed.store(true, SeqCst);
         }
     }
-    impl TimeSource for AdvancingRevision {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::from_timestamp(0, 0).unwrap()
-        }
-    }
     impl SecretStore for AdvancingRevision {
         fn resolve<'a>(
             &'a self,
@@ -1032,7 +1029,7 @@ mod credential_revision_tests {
             ),
             "k".into(),
             source.clone(),
-            source.clone(),
+            Arc::new(SystemMonotonicClock::new()),
         )
     }
     #[tokio::test]
@@ -1106,11 +1103,6 @@ mod credential_revision_tests {
             })
         }
     }
-    impl TimeSource for UnstableRevision {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            chrono::DateTime::from_timestamp(0, 0).unwrap()
-        }
-    }
     impl SecretStore for UnstableRevision {
         fn resolve<'a>(
             &'a self,
@@ -1152,7 +1144,7 @@ mod credential_revision_tests {
             ),
             "k".into(),
             source.clone(),
-            source.clone(),
+            Arc::new(SystemMonotonicClock::new()),
         );
         let gate = Notify::new();
         let mut leader = Box::pin(cache.get(|_, _| async {

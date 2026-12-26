@@ -1,12 +1,7 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use futures_util::SinkExt as _;
 use serde_json::{Value, json};
 use solen_core::config::OneBotConnectionMode;
 use solen_core::ports::{ReadinessProbe as _, ReverseWsIngressPort as _};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_util::sync::CancellationToken;
+use std::sync::Arc;
 
 use super::{NoopSender, StreamOutcome, TestClock, build_channel, check_frames, heartbeat};
 use crate::onebot::protocol::{OneBotFrame, parse_onebot_frame};
@@ -166,43 +161,23 @@ async fn invalid_numeric_bounds_cannot_renew_or_reset_backoff() {
     check_frames(&invalid, StreamOutcome::Timeout).await;
 }
 
-#[tokio::test]
-async fn each_valid_boundary_refreshes_forward_activity() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
+#[test]
+fn each_valid_boundary_refreshes_forward_activity() {
     let clock = Arc::new(TestClock::new(100));
     let mut channel = build_channel(clock.clone());
     channel.config.mode = OneBotConnectionMode::ForwardWs;
-    channel.config.ws_url = Some(format!("ws://{}", listener.local_addr().expect("address")));
     channel.config.heartbeat_timeout_secs = 5;
-    let channel = Arc::new(channel);
-    let cancel = CancellationToken::new();
-    let worker = channel.clone().spawn_forward_ws(cancel.clone());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let (socket, _) = listener.accept().await.expect("connect");
-        let mut peer = tokio_tungstenite::accept_async(socket)
-            .await
-            .expect("upgrade");
-        while !channel.metrics_snapshot().connected {
-            tokio::task::yield_now().await;
-        }
-        let mut now = 100_i64;
-        for case in cases().into_iter().filter(|c| c.valid) {
-            now = now.saturating_add(7);
-            clock.set(now);
-            assert!(!channel.is_ready());
-            peer.send(Message::text(case.raw)).await.expect("send");
-            while channel.metrics_snapshot().last_heartbeat_unix != now {
-                tokio::task::yield_now().await;
-            }
-            assert!(channel.is_ready());
-        }
-        assert!(channel.bad_frames.lock().expect("counts").is_empty());
-        assert_eq!(channel.metrics_snapshot().reconnects, 0);
-        cancel.cancel();
-        worker.await.expect("worker");
-    })
-    .await
-    .expect("all valid frames accepted");
+    let id = channel.on_connected(Arc::new(NoopSender));
+    let mut now = 100_i64;
+    for case in cases().into_iter().filter(|c| c.valid) {
+        now = now.saturating_add(7);
+        clock.set(now);
+        assert!(!channel.is_ready());
+        let (renew, _) = channel.route_inbound(id, &case.raw).expect("route");
+        assert!(renew, "{}", case.raw);
+        assert_eq!(channel.metrics_snapshot().last_heartbeat_unix, now);
+        assert!(channel.is_ready());
+    }
+    assert!(channel.bad_frames.lock().expect("counts").is_empty());
+    assert_eq!(channel.metrics_snapshot().reconnects, 0);
 }

@@ -243,6 +243,50 @@ fn reverse_ws_route_must_be_literal_and_disjoint_from_control_routes() {
 }
 
 #[test]
+fn configured_credentials_require_valid_references_before_start_or_reload() {
+    for (reference, valid) in [
+        ("", false),
+        (" \t", false),
+        (" ${BAD-NAME} ", false),
+        ("${KEY}suffix", false),
+        (" ${KEY_1} ", true),
+        ("db-key", true),
+    ] {
+        for settings in [
+            serde_json::json!({"providers":[{
+                "id":"mock", "kind":"openai", "base_url":"https://example.com",
+                "default_model":"test", "api_key_ref":reference
+            }]}),
+            serde_json::json!({"channels":{"onebot_v11":{"access_token_ref":reference}}}),
+            serde_json::json!({"tools":{"builtin":{"websearch":{"api_key_ref":reference}}}}),
+            serde_json::json!({"tools":{"mcp_servers":[{"id":"test","transport":{
+                "kind":"streamable_http", "url":"https://example.com", "bearer_token_ref":reference
+            }}]}}),
+            serde_json::json!({"tools":{"mcp_servers":[{"id":"test","transport":{
+                "kind":"stdio", "command":"test", "env_secret_refs":{"KEY":reference}
+            }}]}}),
+        ] {
+            let config: SolenConfig = serde_json::from_value(settings).expect("config");
+            let result = config.validate_with_policy(PortPolicy::RequireExplicitPort);
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn padded_provider_database_key_is_not_a_different_reference() {
+    let config: SolenConfig = serde_json::from_value(serde_json::json!({"providers":[{
+        "id":"mock", "kind":"openai", "base_url":"https://example.com",
+        "default_model":"test", "api_key_ref":" db-key "
+    }]}))
+    .expect("config");
+    assert!(matches!(
+        config.validate_with_policy(PortPolicy::RequireExplicitPort),
+        Err(ConfigError::InvalidProvider { .. })
+    ));
+}
+
+#[test]
 fn onebot_config_debug_redacts_token_and_enforces_fail_closed_validation() {
     let mut cfg = SolenConfig::default();
     cfg.channels.onebot_v11.enabled = true;

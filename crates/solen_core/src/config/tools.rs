@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConfigError, SolenConfig};
+use super::{ConfigError, SolenConfig, is_valid_secret_ref};
 use crate::ports::{DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_TIMEOUT_MS, ToolName};
 
 /// Built-in `websearch` tool settings under `[tools.builtin.websearch]`.
@@ -208,6 +208,15 @@ impl Default for ToolsConfig {
     }
 }
 
+fn validate_tool_secret_ref(reference: &str) -> Result<(), ConfigError> {
+    if !is_valid_secret_ref(reference.trim()) {
+        return Err(ConfigError::InvalidToolsSetting {
+            detail: "invalid tool credential reference".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl SolenConfig {
     pub(super) fn validate_tools(&self) -> Result<(), ConfigError> {
         let tools = &self.tools;
@@ -230,6 +239,9 @@ impl SolenConfig {
             return Err(ConfigError::InvalidToolsSetting {
                 detail: "builtin.websearch.max_results must be in 1..=20".to_owned(),
             });
+        }
+        if let Some(reference) = &tools.builtin.websearch.api_key_ref {
+            validate_tool_secret_ref(reference)?;
         }
         if let Some(endpoint) = &tools.builtin.websearch.endpoint {
             let trimmed = endpoint.trim();
@@ -283,7 +295,14 @@ impl SolenConfig {
                 });
             }
             match &server.transport {
-                McpTransportConfig::StreamableHttp { url, .. } => {
+                McpTransportConfig::StreamableHttp {
+                    url,
+                    bearer_token_ref,
+                    ..
+                } => {
+                    if let Some(reference) = bearer_token_ref {
+                        validate_tool_secret_ref(reference)?;
+                    }
                     let trimmed = url.trim();
                     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
                         return Err(ConfigError::InvalidToolsSetting {
@@ -295,9 +314,13 @@ impl SolenConfig {
                 }
                 McpTransportConfig::Stdio {
                     command,
+                    env_secret_refs,
                     max_frame_bytes,
                     ..
                 } => {
+                    for reference in env_secret_refs.values() {
+                        validate_tool_secret_ref(reference)?;
+                    }
                     if command.trim().is_empty() {
                         return Err(ConfigError::InvalidToolsSetting {
                             detail: format!("mcp server '{id}' stdio command must not be empty"),

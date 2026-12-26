@@ -30,6 +30,12 @@
 - **Four implemented channels, isolated**: `Local`, `OneBot v11`, `Feishu`, and `QQ Official`. `QQ Official` is disabled by default (`enabled = false`) and keeps the hardened `official:` trust domain.
 - **Native Rust tools + standard MCP**: built-in tools `websearch`, `fetch_doc`, `memory_write` (non-read-only, locked to the current conversation scope), and optional `reminder`; a single `ToolProvider` abstraction fronts SSRF-guarded Streamable HTTP / optional stdio MCP.
 
+## Configuration
+
+- **Hard token limits** are off by default. Under `[budget]`, set `daily_token_budget` (UTC day) and `per_call_max_output_tokens` together. Add `per_turn_max_tokens` to cap cumulative usage across attempts in one turn.
+- **Feishu** accepts signed callbacks with `mode = "webhook"` (default). For an outbound WebSocket with no public callback route, set `mode = "long_connection"` under `[channels.feishu]`. The `ws_*` settings control timeouts, message sizes, heartbeats and reconnection.
+- **Inbound rate limits** apply separately to each sender in each conversation. Under `[engine]`, `rate_limit_burst = 10` allows a burst of ten messages and `rate_limit_refill_per_sec = 1` restores one slot per second.
+
 ## Security Model
 
 - **Control plane (`/api/v1/*`)**: a single-operator shared Bearer management plane. One control token grants full administrative power (status, conversations, access rules, secrets, reminders, MCP reload). It is not a per-user authorization boundary; bind it to loopback or place it behind a trusted same-origin HTTPS proxy, and rotate the token on compromise.

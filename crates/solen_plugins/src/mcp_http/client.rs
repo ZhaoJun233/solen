@@ -8,7 +8,7 @@ use std::time::Duration;
 use http::Method;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::{Value, json};
-use solen_core::config::{McpServerConfig, McpTransportConfig};
+use solen_core::config::{McpServerConfig, McpTransportConfig, parse_env_var_ref};
 use solen_core::error::SolenError;
 use solen_core::policy::ToolMutability;
 use solen_core::ports::{
@@ -433,20 +433,31 @@ pub(crate) async fn resolve_optional_secret(
     secret_ref: Option<&str>,
     secret_store: Option<&Arc<dyn SecretStore>>,
 ) -> Result<Option<SecretValue>, SolenError> {
-    let Some(raw_ref) = secret_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_ref) = secret_ref.map(str::trim) else {
         return Ok(None);
     };
+    if raw_ref.is_empty() {
+        return Err(SolenError::Permanent {
+            component: "plugins",
+            detail: "configured secret reference must not be blank".to_owned(),
+        });
+    }
+    let env_var = parse_env_var_ref(raw_ref);
+    if raw_ref.starts_with("${") && env_var.is_none() {
+        return Err(SolenError::Permanent {
+            component: "plugins",
+            detail: "invalid environment secret reference".to_owned(),
+        });
+    }
     if let Some(store) = secret_store {
-        let resolved = store.resolve(raw_ref).await?;
-        if let Some(secret) = resolved {
+        if let Some(secret) = store.resolve(raw_ref).await?
+            && !secret.expose().trim().is_empty()
+        {
             return Ok(Some(secret));
         }
-    } else if let Some(var_name) = raw_ref
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-        && !var_name.is_empty()
+    } else if let Some(var_name) = env_var
         && let Ok(val) = std::env::var(var_name)
-        && !val.is_empty()
+        && !val.trim().is_empty()
     {
         return Ok(Some(SecretValue::new(val)));
     }

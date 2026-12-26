@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aster_forge_utils::time::TimeSource;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use solen_core::config::{ModelRouteCandidate, ProviderEndpointConfig, ProviderProtocol};
 use solen_core::content::{BoundedImage, ContentBlock};
@@ -27,29 +25,7 @@ use super::{
     TokioCancelAdapter,
 };
 
-#[derive(Debug)]
-struct VirtualClock {
-    unix_secs: AtomicI64,
-}
-
-impl VirtualClock {
-    fn new(unix_secs: i64) -> Self {
-        Self {
-            unix_secs: AtomicI64::new(unix_secs),
-        }
-    }
-
-    fn advance(&self, delta_secs: i64) {
-        self.unix_secs.fetch_add(delta_secs, Ordering::AcqRel);
-    }
-}
-
-impl TimeSource for VirtualClock {
-    fn now(&self) -> DateTime<Utc> {
-        let secs = self.unix_secs.load(Ordering::Acquire);
-        DateTime::<Utc>::from_timestamp(secs, 0).expect("valid unix timestamp")
-    }
-}
+use crate::budget_test_support::VirtualClock;
 
 struct MapSecrets(BTreeMap<String, String>);
 
@@ -317,7 +293,8 @@ fn multimodal_request(alias: &str) -> LlmRequest {
 
 #[test]
 fn circuit_breaker_trips_only_on_transient_errors_and_recovers_after_cooldown() {
-    let mut breaker = CircuitBreaker::new(2, 30);
+    let clock = Arc::new(VirtualClock::new(0));
+    let mut breaker = CircuitBreaker::with_clock(2, 30, clock.clone());
     assert!(breaker.allows_request(1_000));
 
     breaker.record_error(ErrorKind::Permanent, 1_001);
@@ -328,13 +305,16 @@ fn circuit_breaker_trips_only_on_transient_errors_and_recovers_after_cooldown() 
     assert_eq!(breaker.evaluate(1_010), CircuitState::Closed);
 
     breaker.record_error(ErrorKind::Transient, 1_011);
+    clock.advance(9);
     assert_eq!(
         breaker.evaluate(1_020),
         CircuitState::Open {
             retry_after_unix: 1_041
         }
     );
+    clock.advance(20);
     assert!(!breaker.allows_request(1_040));
+    clock.advance(1);
     assert!(breaker.allows_request(1_041));
     assert_eq!(breaker.evaluate(1_041), CircuitState::HalfOpen);
 
@@ -371,14 +351,154 @@ fn make_test_router(
     providers: &[ProviderEndpointConfig],
     alias_map: &BTreeMap<String, Vec<ModelRouteCandidate>>,
     secret_value: &str,
-    clock: Arc<dyn TimeSource>,
+    clock: Arc<VirtualClock>,
 ) -> ProviderRouter {
     let mut secret_map = BTreeMap::new();
     secret_map.insert("test_key".to_owned(), secret_value.to_owned());
     let secrets: Arc<dyn SecretStore> = Arc::new(MapSecrets(secret_map));
-    ProviderRouter::from_config(providers, alias_map, Some(secrets), clock)
-        .expect("build router")
-        .with_base_backoff_ms(0)
+    ProviderRouter::from_config_with_clock(
+        providers,
+        alias_map,
+        Some(secrets),
+        clock.clone(),
+        clock,
+    )
+    .expect("build router")
+    .with_base_backoff_ms(0)
+}
+
+#[test]
+fn cooldown_ignores_wall_clock_jumps_and_restarts_on_failed_probe() {
+    let clock = Arc::new(VirtualClock::new(0));
+    let mut breaker = CircuitBreaker::with_clock(1, 30, clock.clone());
+    breaker.record_error(ErrorKind::Transient, 1_000);
+    assert!(!breaker.try_acquire(i64::MAX));
+    assert_eq!(
+        breaker.evaluate(i64::MAX),
+        CircuitState::Open {
+            retry_after_unix: i64::MAX
+        }
+    );
+    clock.advance(29);
+    assert_eq!(
+        breaker.evaluate(-1_000_000),
+        CircuitState::Open {
+            retry_after_unix: -999_999
+        }
+    );
+    assert!(!breaker.allows_request(1_000_000));
+    clock.advance(1);
+    assert!(breaker.try_acquire(i64::MIN));
+    assert!(!breaker.try_acquire(i64::MAX));
+    breaker.record_error(ErrorKind::Timeout, i64::MIN);
+    assert!(!breaker.try_acquire(i64::MAX));
+    clock.advance(30);
+    assert!(breaker.try_acquire(i64::MIN));
+}
+
+#[tokio::test]
+async fn configured_blank_reference_is_not_an_anonymous_request() {
+    let store: Arc<dyn SecretStore> = Arc::new(MapSecrets(BTreeMap::from([
+        (String::new(), "test-token".to_owned()),
+        ("blank-value".to_owned(), " \t".to_owned()),
+    ])));
+    let mut endpoint = endpoint_cfg(
+        "mock",
+        ProviderProtocol::OpenAiCompatible,
+        String::new(),
+        "test",
+        0,
+        1,
+    );
+    for key in ["", " \t", "blank-value"] {
+        endpoint.api_key_ref = Some(key.to_owned());
+        let router = ProviderRouter::from_config(
+            std::slice::from_ref(&endpoint),
+            &BTreeMap::new(),
+            Some(store.clone()),
+            Arc::new(VirtualClock::new(0)),
+        )
+        .expect("router");
+        let error = router
+            .complete(&multimodal_request("default"))
+            .await
+            .expect_err("blank");
+        assert!(
+            matches!(error, solen_core::error::SolenError::Permanent { detail, .. }
+            if detail == "configured secret reference must not be blank"
+            || detail == "missing configured secret for provider 'mock'")
+        );
+    }
+}
+
+#[tokio::test]
+async fn padded_provider_database_key_is_not_a_different_reference() {
+    let store = Arc::new(MapSecrets(BTreeMap::from([(
+        "db-key".to_owned(),
+        "test-token".to_owned(),
+    )])));
+    let mut endpoint = endpoint_cfg(
+        "mock",
+        ProviderProtocol::OpenAiCompatible,
+        String::new(),
+        "test",
+        0,
+        1,
+    );
+    endpoint.api_key_ref = Some(" db-key ".to_owned());
+    let router = ProviderRouter::from_config(
+        &[endpoint],
+        &BTreeMap::new(),
+        Some(store),
+        Arc::new(VirtualClock::new(0)),
+    )
+    .expect("router");
+    let error = router
+        .complete(&multimodal_request("default"))
+        .await
+        .expect_err("padded key");
+    assert!(
+        matches!(error, solen_core::error::SolenError::Permanent { detail, .. }
+        if detail == "invalid provider secret name")
+    );
+}
+
+#[tokio::test]
+async fn malformed_provider_env_refs_are_rejected_before_secret_lookup() {
+    let invalid = ["${", "${KEY", "${}", "${1A}", "${A-B}", "${A}tail", "${é}"];
+    let store: Arc<dyn SecretStore> = Arc::new(MapSecrets(
+        invalid
+            .into_iter()
+            .map(|key| (key.to_owned(), "test-token".to_owned()))
+            .collect(),
+    ));
+    let mut endpoint = endpoint_cfg(
+        "mock",
+        ProviderProtocol::OpenAiCompatible,
+        String::new(),
+        "test",
+        0,
+        1,
+    );
+    for key in invalid {
+        endpoint.api_key_ref = Some(format!(" {key} "));
+        for backend in [None, Some(store.clone())] {
+            let router = ProviderRouter::from_config(
+                std::slice::from_ref(&endpoint),
+                &BTreeMap::new(),
+                backend,
+                Arc::new(VirtualClock::new(0)),
+            )
+            .expect("router");
+            let err = router
+                .complete(&multimodal_request("default"))
+                .await
+                .expect_err("invalid reference");
+            assert!(
+                matches!(err, solen_core::error::SolenError::Permanent { detail, .. } if detail == "invalid environment secret reference")
+            );
+        }
+    }
 }
 
 fn alias_single(provider_id: &str) -> Vec<ModelRouteCandidate> {
@@ -413,7 +533,7 @@ fn captured_body_text(slot: &Mutex<Option<Value>>) -> String {
 async fn streams_openai_anthropic_and_gemini_with_multimodal_image_passthrough() {
     let state = Arc::new(MockServerState::default());
     let (base, server) = spawn_mock_llm_server(Arc::clone(&state)).await;
-    let clock: Arc<dyn TimeSource> = Arc::new(VirtualClock::new(1_700_000_000));
+    let clock: Arc<VirtualClock> = Arc::new(VirtualClock::new(1_700_000_000));
     let providers = vec![
         endpoint_cfg(
             "openai",
@@ -533,7 +653,7 @@ async fn failover_on_429_fail_fast_on_401_and_circuit_breaker_recovery() {
         &providers,
         &alias_map,
         "sk-secret-must-not-leak",
-        Arc::clone(&clock) as Arc<dyn TimeSource>,
+        Arc::clone(&clock),
     );
 
     let err_401 = router

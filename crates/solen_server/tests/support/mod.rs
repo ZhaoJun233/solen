@@ -1,8 +1,10 @@
 //! Shared synthetic fixtures for T4 resilience and budget integration tests.
 
+mod clocks;
+pub use clocks::{ManualMonotonic, VirtualClock};
+
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aster_forge_crypto::MasterKey;
@@ -26,38 +28,9 @@ use tokio::net::TcpListener;
 
 pub const MASTER_KEY: &str = "solen-synthetic-master-key-10001-abcdef0123456789";
 
-#[derive(Debug)]
-pub struct VirtualClock {
-    unix_secs: AtomicI64,
-}
-
 impl VirtualClock {
-    pub fn new(unix_secs: i64) -> Self {
-        Self {
-            unix_secs: AtomicI64::new(unix_secs),
-        }
-    }
-
-    pub fn advance(&self, delta_secs: i64) {
-        self.unix_secs.fetch_add(delta_secs, Ordering::AcqRel);
-    }
-
-    pub fn unix_secs(&self) -> i64 {
-        self.unix_secs.load(Ordering::Acquire)
-    }
-
-    pub fn now_utc(&self) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(self.unix_secs(), 0).expect("valid timestamp")
-    }
-
     pub fn utc_day(&self) -> String {
         self.now_utc().format("%Y-%m-%d").to_string()
-    }
-}
-
-impl TimeSource for VirtualClock {
-    fn now(&self) -> DateTime<Utc> {
-        self.now_utc()
     }
 }
 
@@ -194,6 +167,23 @@ pub async fn open_storage(dir: &Path) -> Arc<SolenStorage> {
     .await
     .expect("open storage");
     Arc::new(storage)
+}
+
+pub fn probe_router(
+    base: String,
+    timeout_ms: u64,
+    wall: Arc<VirtualClock>,
+    monotonic: Arc<ManualMonotonic>,
+) -> ProviderRouter {
+    ProviderRouter::from_config_with_clock(
+        &[endpoint_cfg("primary", base, 10, 1, timeout_ms)],
+        &route_of(&["primary"]),
+        None,
+        wall,
+        monotonic,
+    )
+    .expect("probe router")
+    .with_base_backoff_ms(0)
 }
 
 pub fn build_budget_router(

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConfigError, SolenConfig};
+use super::{ConfigError, SolenConfig, is_valid_secret_ref};
 use crate::content::MAX_INLINE_IMAGE_BYTES;
 use crate::net_policy::{EndpointSchemeKind, validate_static_endpoint_url};
 use crate::redaction::mask_secret_presence;
@@ -417,20 +417,6 @@ fn invalid_channel(detail: &str) -> ConfigError {
         detail: detail.to_owned(),
     }
 }
-fn valid_reference(value: &str) -> bool {
-    if let Some(rest) = value.strip_prefix("${") {
-        return rest.strip_suffix('}').is_some_and(|name| {
-            !name.is_empty()
-                && name.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                })
-        });
-    }
-    !value.is_empty()
-        && value.trim() == value
-        && value.len() <= 128
-        && !value.chars().any(char::is_control)
-}
 fn validate_origin(url: &str, trusted: &[&str]) -> Result<(), ConfigError> {
     let Some(rest) = url.strip_prefix("https://") else {
         return Err(invalid_channel("HTTPS endpoint required"));
@@ -544,7 +530,7 @@ fn validate_feishu(f: &FeishuConfig, ttl: i64) -> Result<(), ConfigError> {
     .into_iter()
     .flatten()
     {
-        if !valid_reference(value) {
+        if !is_valid_secret_ref(value) {
             return Err(invalid_channel("invalid webhook credential reference"));
         }
     }
@@ -591,7 +577,7 @@ fn validate_webhooks(f: &FeishuConfig, q: &QqOfficialConfig, ttl: i64) -> Result
         return Err(invalid_channel("invalid or untrusted QQ endpoint"));
     }
     if let Some(value) = &q.client_secret_ref
-        && !valid_reference(value)
+        && !is_valid_secret_ref(value)
     {
         return Err(invalid_channel("invalid webhook credential reference"));
     }
@@ -653,6 +639,13 @@ pub(super) fn validate_onebot_v11(ob: &OneBotV11Config) -> Result<(), ConfigErro
             }
         })?;
     }
+    if ob
+        .access_token_ref
+        .as_deref()
+        .is_some_and(|r| !is_valid_secret_ref(r.trim()))
+    {
+        return Err(invalid_channel("invalid onebot_v11.access_token_ref"));
+    }
     validate_channel_mount_path(&ob.reverse_ws_path)?;
     validate_onebot_enabled_requirements(ob)
 }
@@ -701,12 +694,7 @@ fn validate_onebot_enabled_requirements(ob: &OneBotV11Config) -> Result<(), Conf
             }
         }
         OneBotConnectionMode::ReverseWs => {
-            if ob
-                .access_token_ref
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-            {
+            if ob.access_token_ref.is_none() {
                 return Err(ConfigError::InvalidChannelSetting {
                     detail:
                         "onebot_v11.access_token_ref is required in reverse_ws mode (Fail-Closed)"

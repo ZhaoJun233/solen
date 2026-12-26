@@ -1,18 +1,16 @@
 //! Deterministic R-M3 timeout, R-M4 sink rollback, and S3 failover timing tests.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aster_forge_utils::time::TimeSource;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
-use chrono::{DateTime, Utc};
 use solen_core::config::{ModelRouteCandidate, ProviderEndpointConfig, ProviderProtocol};
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
@@ -22,29 +20,7 @@ use tokio::sync::Notify;
 
 use crate::{CircuitState, ProviderRouter};
 
-#[derive(Debug)]
-struct VirtualClock {
-    unix_secs: AtomicI64,
-}
-
-impl VirtualClock {
-    fn new(unix_secs: i64) -> Self {
-        Self {
-            unix_secs: AtomicI64::new(unix_secs),
-        }
-    }
-
-    fn advance(&self, delta_secs: i64) {
-        self.unix_secs.fetch_add(delta_secs, Ordering::AcqRel);
-    }
-}
-
-impl TimeSource for VirtualClock {
-    fn now(&self) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(self.unix_secs.load(Ordering::Acquire), 0)
-            .expect("valid unix timestamp")
-    }
-}
+use crate::budget_test_support::VirtualClock;
 
 #[derive(Default)]
 struct RecordingSink {
@@ -153,7 +129,7 @@ fn build_router(
     route: &[&str],
     clock: Arc<VirtualClock>,
 ) -> ProviderRouter {
-    ProviderRouter::from_config(providers, &route_of(route), None, clock)
+    ProviderRouter::from_config_with_clock(providers, &route_of(route), None, clock.clone(), clock)
         .expect("build router")
         .with_base_backoff_ms(0)
 }

@@ -1,4 +1,4 @@
-use crate::reload::ReloadGate;
+use crate::reload::{ReloadGate, ReloadSource};
 use crate::runtime_metrics::{current_rss_kib, project_token_budget};
 use aster_forge_utils::time::TimeSource;
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ use solen_engine::EngineRuntime;
 use solen_plugins::ToolRegistry;
 use solen_providers::{CircuitState, ProviderRouter};
 use solen_storage::{SecretCipher, SolenStorage};
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct AuthSnapshot(Option<[u8; 32]>);
@@ -52,7 +52,7 @@ pub(super) struct ControlFacade {
     pub channels: Vec<solen_channels::ChannelDescriptor>,
     pub control_key: Option<String>,
     pub reminders_enabled: bool,
-    pub config_path: Option<PathBuf>,
+    pub reload_source: Option<Arc<ReloadSource>>,
     pub reload: Arc<ReloadGate>,
     pub shutdown: CancellationToken,
     pub budget: BudgetConfig,
@@ -265,7 +265,7 @@ impl ControlAdminPort for ControlFacade {
     }
     fn reload_mcp(&self) -> ControlFuture<'_, ReloadResult> {
         Box::pin(self.reload.run(
-            self.config_path.clone(),
+            self.reload_source.clone(),
             self.tools.clone(),
             self.storage.clone(),
             self.shutdown.clone(),
@@ -351,7 +351,7 @@ mod tests {
             channels: Vec::new(),
             control_key: None,
             reminders_enabled: false,
-            config_path: None,
+            reload_source: None,
             reload: Arc::new(ReloadGate::default()),
             shutdown: CancellationToken::new(),
             budget,

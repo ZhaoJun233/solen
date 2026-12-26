@@ -2,7 +2,7 @@
 //! outbound-before-commit turn execution, and deterministic shutdown tree.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,8 @@ use solen_core::error::SolenError;
 use solen_core::policy::{ChatVisibility, PrincipalRole};
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, ChannelOutboundPort, ConversationRepo, DeliveryStatus,
-    InboundMessage, LlmProviderPort, LlmStreamSink, MemoryRepo, ToolRegistryPort,
+    InboundMessage, LlmProviderPort, LlmStreamSink, MemoryRepo, MonotonicClock,
+    SystemMonotonicClock, ToolRegistryPort,
 };
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -159,7 +160,6 @@ impl TurnWork {
 
 struct ActorSlot {
     mailbox: Arc<BoundedMailbox>,
-    last_active_unix: Arc<AtomicI64>,
     cancel: CancellationToken,
     alive: Arc<AtomicBool>,
     handle: JoinHandle<()>,
@@ -191,7 +191,8 @@ type SummaryFlights = Arc<Mutex<BTreeMap<ConversationKey, CancellationToken>>>;
 struct ActorSharedContext {
     enrichment: EnrichmentRegistry,
     ingress: Arc<IngressGuard>,
-    cooldowns: Mutex<BTreeMap<ConversationKey, i64>>,
+    monotonic_clock: Arc<dyn MonotonicClock>,
+    cooldowns: Mutex<BTreeMap<ConversationKey, Duration>>,
     summary_gate: Arc<tokio::sync::Mutex<()>>,
     settings: EngineSettings,
     pacing: ReplyPacingDefaults,
@@ -277,6 +278,26 @@ impl ConversationSupervisor {
         ports: Arc<EnginePorts>,
         interjection_decider: Arc<dyn InterjectionDecider>,
     ) -> Self {
+        Self::with_decider_and_clock(
+            settings,
+            pacing,
+            guard,
+            ports,
+            interjection_decider,
+            Arc::new(SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Uses one monotonic origin for all actors and reservations across actor restarts.
+    #[must_use]
+    pub fn with_decider_and_clock(
+        settings: EngineSettings,
+        pacing: ReplyPacingDefaults,
+        guard: Arc<IngressGuard>,
+        ports: Arc<EnginePorts>,
+        interjection_decider: Arc<dyn InterjectionDecider>,
+        monotonic_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
         let semaphore = guard.inflight_semaphore();
         let summary_permits = settings.summary_max_concurrency.clamp(1, 8);
         let root_cancel = CancellationToken::new();
@@ -293,6 +314,7 @@ impl ConversationSupervisor {
             summary_semaphore: Arc::new(Semaphore::new(summary_permits)),
             summary_inflight: Arc::default(),
             ingress: Arc::clone(&guard),
+            monotonic_clock,
             cooldowns: Mutex::default(),
             summary_gate: Arc::default(),
             root_cancel,
@@ -538,7 +560,7 @@ impl ConversationSupervisor {
             _cancel_link: cancel_link,
         };
 
-        if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, now_unix, work) {
+        if let Err(returned) = self.enqueue_on_actor(&inbound.conversation_key, work) {
             self.guard.release_event(&inbound, now_unix).await?;
             drop(returned.reply_tx.send(Err(SolenError::Cancelled {
                 component: "engine",
@@ -570,17 +592,15 @@ impl ConversationSupervisor {
     /// Evicts idle actors whose inactivity duration meets or exceeds `actor_idle_evict_secs`.
     /// Returns the number of evicted actors.
     pub async fn reap_idle_actors(&self) -> usize {
-        let now_unix = read_now_unix(&*self.shared.ports.time_source);
-        let threshold = self.shared.settings.actor_idle_evict_secs;
+        let now = self.shared.monotonic_clock.now_monotonic();
+        let threshold = Duration::from_secs(
+            u64::try_from(self.shared.settings.actor_idle_evict_secs).unwrap_or_default(),
+        );
         let mut evicted_handles = Vec::new();
         if let Ok(mut guard) = self.actors.lock() {
             let to_remove: Vec<ConversationKey> = guard
                 .iter()
-                .filter(|(_key, slot)| {
-                    let idle_secs =
-                        now_unix.saturating_sub(slot.last_active_unix.load(Ordering::Acquire));
-                    slot.mailbox.is_idle() && idle_secs >= threshold
-                })
+                .filter(|(_key, slot)| slot.mailbox.is_idle_for(now, threshold))
                 .map(|(key, _slot)| key.clone())
                 .collect();
 

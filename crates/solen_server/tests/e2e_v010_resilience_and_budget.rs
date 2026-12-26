@@ -242,14 +242,8 @@ async fn half_open_allows_only_one_in_flight_probe_until_barrier_releases() {
         .with_state(Arc::clone(&state));
     let (base, server) = spawn_router(app).await;
     let clock = Arc::new(VirtualClock::new(60_000));
-    let router = ProviderRouter::from_config(
-        &[endpoint_cfg("primary", base, 10, 1, 2_000)],
-        &route_of(&["primary"]),
-        None,
-        Arc::clone(&clock) as Arc<dyn TimeSource>,
-    )
-    .expect("router")
-    .with_base_backoff_ms(0);
+    let monotonic = Arc::new(support::ManualMonotonic::default());
+    let router = support::probe_router(base, 2_000, clock.clone(), monotonic.clone());
 
     let first = router
         .complete(&text_request())
@@ -263,6 +257,11 @@ async fn half_open_allows_only_one_in_flight_probe_until_barrier_releases() {
     ));
 
     clock.advance(10);
+    assert!(matches!(
+        router.circuit_state("primary"),
+        Some(CircuitState::Open { .. })
+    ));
+    monotonic.advance(10);
     assert_eq!(
         router.circuit_state("primary"),
         Some(CircuitState::HalfOpen)

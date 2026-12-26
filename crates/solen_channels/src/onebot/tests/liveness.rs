@@ -2,17 +2,13 @@ mod actions;
 mod crossfield;
 mod matrix;
 mod numbers;
+mod timing;
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use solen_core::config::OneBotConnectionMode;
 use solen_core::ports::{ReadinessProbe as _, ReverseWsIngressPort as _};
-use tokio::time::{Instant, timeout};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_util::sync::CancellationToken;
 
 use super::{NoopSender, TestClock, build_channel};
 
@@ -149,12 +145,7 @@ fn malformed_matrix_never_dispatches_or_revives_reverse_ws() {
 
 #[tokio::test]
 async fn forward_ws_rejects_missing_body_and_blank_ids() {
-    let [empty, user, group] = matrix::r3();
-    tokio::join!(
-        check_stream(empty, StreamOutcome::Timeout),
-        check_stream(user, StreamOutcome::Timeout),
-        check_stream(group, StreamOutcome::Timeout)
-    );
+    check_frames(&matrix::r3(), StreamOutcome::Timeout).await;
 }
 
 #[tokio::test]
@@ -163,102 +154,67 @@ async fn forward_ws_rejects_malformed_matrix() {
 }
 
 async fn check_stream(frame: Value, expected: StreamOutcome) {
-    check_frames(&[frame], expected).await;
+    check_frames(&[&frame; 32], expected).await;
 }
 
 async fn check_frames(frames: &[impl ToString + Sync], expected: StreamOutcome) {
     let valid = !matches!(expected, StreamOutcome::Timeout);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
     let clock = Arc::new(TestClock::new(100));
     let mut channel = build_channel(clock.clone());
     channel.config.mode = OneBotConnectionMode::ForwardWs;
-    channel.config.ws_url = Some(format!("ws://{}", listener.local_addr().expect("address")));
     channel.config.heartbeat_timeout_secs = 5;
-    channel.config.reconnect_initial_ms = 500;
-    channel.config.reconnect_max_ms = 5000;
-    let channel = Arc::new(channel);
-    let cancel = CancellationToken::new();
-    let worker = channel.clone().spawn_forward_ws(cancel.clone());
-    let limit = Duration::from_secs(3);
-    let (stream, _) = timeout(limit, listener.accept())
-        .await
-        .expect("connect deadline")
-        .expect("connect");
-    let mut peer = tokio_tungstenite::accept_async(stream)
-        .await
-        .expect("upgrade");
-    timeout(limit, async {
-        while !channel.metrics_snapshot().connected {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("registered");
-    clock.set(107);
-    let start = Instant::now();
-    if frames.len() > 1 {
-        for frame in frames {
-            peer.send(Message::text(frame.to_string()))
-                .await
-                .expect("send matrix");
-        }
-        let count = u32::try_from(frames.len()).expect("bounded matrix");
-        timeout(limit, async {
-            while channel.bad_frames.lock().expect("counts").values().next() != Some(&count) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("each malformed frame counted before disconnect");
+    let id = channel.on_connected(Arc::new(NoopSender));
+    assert!(!frames.is_empty());
+    let mut now = 100_i64;
+    for frame in frames {
+        now = now.saturating_add(7);
+        clock.set(now);
         assert!(!channel.is_ready());
-    }
-    let frame = frames.first().expect("stream frame");
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
-    let window = tokio::time::sleep(Duration::from_millis(6400));
-    tokio::pin!(window);
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut window => { assert!(valid, "bad frames renewed deadline"); break; }
-            _ = peer.next() => { assert!(!valid, "valid stream closed"); break; }
-            _ = tick.tick() => { peer.send(Message::text(frame.to_string())).await.expect("send"); }
+        let raw = frame.to_string();
+        let (renew, event) = channel.route_inbound(id, &raw).expect("route");
+        assert_eq!(renew, valid, "{raw}");
+        assert_eq!(
+            event.is_some(),
+            matches!(expected, StreamOutcome::Message),
+            "{raw}"
+        );
+        if let Some(event) = event {
+            channel.handle_message_event(event).await.expect("dispatch");
         }
+        assert_eq!(channel.is_ready(), valid, "{raw}");
+        assert_eq!(
+            channel.metrics_snapshot().last_heartbeat_unix,
+            if valid { now } else { 100 },
+            "{raw}"
+        );
     }
-    let elapsed = start.elapsed();
+    let count = u64::try_from(frames.len()).expect("bounded matrix");
     let metrics = channel.metrics_snapshot();
-    assert_eq!(metrics.connected, valid);
-    assert_eq!(channel.is_ready(), valid);
-    if matches!(expected, StreamOutcome::Message) {
-        assert!(metrics.messages_in > 25);
-    } else {
-        assert_eq!(metrics.messages_in, 0);
-    }
-    assert_eq!(metrics.reconnects, u64::from(!valid));
-    if valid {
-        if matches!(expected, StreamOutcome::Renewed) {
-            assert!(metrics.heartbeats > 25);
+    assert_eq!(
+        metrics.messages_in,
+        if matches!(expected, StreamOutcome::Message) {
+            count
         } else {
-            assert_eq!(metrics.heartbeats, 0);
+            0
         }
-        assert_eq!(metrics.last_heartbeat_unix, 107);
-    } else {
-        assert!((Duration::from_millis(4800)..Duration::from_secs(6)).contains(&elapsed));
-        assert_eq!((metrics.last_heartbeat_unix, metrics.heartbeats), (100, 0));
-    }
-    drop(peer);
-    let disconnected = Instant::now();
-    let _next = timeout(limit, listener.accept())
-        .await
-        .expect("reconnect deadline")
-        .expect("reconnect");
-    let delay = disconnected.elapsed();
-    cancel.cancel();
-    worker.await.expect("worker");
-    let expected = super::super::compute_jittered_backoff(500, 5000, u32::from(!valid));
-    assert!(
-        delay.abs_diff(expected) < Duration::from_millis(350),
-        "{delay:?}"
+    );
+    assert_eq!(
+        metrics.heartbeats,
+        if matches!(expected, StreamOutcome::Renewed) {
+            count
+        } else {
+            0
+        }
+    );
+    assert_eq!(metrics.reconnects, 0);
+    assert_eq!(
+        channel
+            .bad_frames
+            .lock()
+            .expect("counts")
+            .get(&id)
+            .copied()
+            .map(u64::from),
+        (!valid).then_some(count)
     );
 }

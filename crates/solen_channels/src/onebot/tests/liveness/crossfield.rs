@@ -169,11 +169,8 @@ fn classify_before_reverse_dispatch() {
 }
 
 #[tokio::test]
-async fn forward_deadline_and_backoff_per_variant() {
-    futures_util::future::join_all(
-        cases()
-            .into_iter()
-            .map(|(frame, expected)| check_stream(frame, expected)),
-    )
-    .await;
+async fn forward_traffic_classification_per_variant() {
+    for (frame, expected) in cases() {
+        check_stream(frame, expected).await;
+    }
 }

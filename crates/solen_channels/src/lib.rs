@@ -340,6 +340,11 @@ mod tests {
                 self.0.fetch_add(secs, Ordering::AcqRel);
             }
         }
+        impl solen_core::ports::MonotonicClock for StaticClock {
+            fn now_monotonic(&self) -> Duration {
+                Duration::from_secs(self.0.load(Ordering::Acquire).unsigned_abs())
+            }
+        }
         impl TimeSource for StaticClock {
             fn now(&self) -> DateTime<Utc> {
                 DateTime::<Utc>::from_timestamp(self.0.load(Ordering::Acquire), 0).expect("ts")
@@ -684,15 +689,17 @@ mod tests {
                 heartbeat_timeout_secs: 10,
                 ..OneBotV11Config::default()
             };
+            let elapsed = Arc::new(StaticClock::new(0));
             let channel = Arc::new(
-                OneBotV11Channel::new(
+                OneBotV11Channel::new_with_monotonic_clock(
                     cfg,
                     OneBotChannelDeps {
                         secret_store: None,
-                        time_source: Arc::clone(&clock) as Arc<dyn TimeSource>,
+                        time_source: clock,
                         inbound_sink: Some(Arc::clone(&sink) as Arc<dyn InboundDispatchPort>),
                         image_fetcher: None,
                     },
+                    elapsed.clone(),
                 )
                 .expect("build forward ws"),
             );
@@ -717,7 +724,7 @@ mod tests {
             assert!(channel.is_ready());
 
             // Stale heartbeat beyond timeout marks probe not ready.
-            clock.advance(20);
+            elapsed.advance(20);
             assert!(!channel.is_ready());
 
             // Cancel shuts down forward WS task immediately.

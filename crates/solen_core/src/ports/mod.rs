@@ -2,6 +2,7 @@
 
 mod budget;
 mod channel;
+mod clock;
 mod control;
 mod llm;
 mod local_ipc;
@@ -11,6 +12,7 @@ mod tools;
 
 pub use budget::*;
 pub use channel::*;
+pub use clock::*;
 pub use control::*;
 pub use llm::*;
 pub use local_ipc::*;

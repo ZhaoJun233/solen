@@ -47,6 +47,18 @@ group_interjection_cooldown_secs = 30
 # Periodic inbound_dedup retention TTL (24h) and cleanup cadence (5m)
 inbound_dedup_ttl_secs = 86400
 inbound_dedup_prune_interval_secs = 300
+# Each sender has a separate inbound message bucket in each conversation.
+rate_limit_burst = 10
+rate_limit_refill_per_sec = 1
+
+[budget]
+# Budgeting is off by default. Uncomment both limits to cap UTC daily usage and output per call.
+# daily_token_budget = 100000
+# per_call_max_output_tokens = 2048
+# With both limits enabled, optionally cap total tokens across attempts in one turn.
+# per_turn_max_tokens = 16000
+# Keep settled and released ledger entries for this many days.
+ledger_retention_days = 30
 
 [channels.onebot_v11]
 # Set enabled = true and choose mode = "forward_ws" | "reverse_ws" | "http_only".
@@ -68,12 +80,25 @@ max_image_bytes = 5242880
 fetch_quote_context = true
 
 # Cutover: provision references via the environment or `solen secrets set`.
-# Enable one webhook, run `solen config check`, then start with no access rules
-# (review global wildcards). Verify /readyz and the signed platform challenge
+# Enable one channel, run `solen config check`, then start with no access rules.
+# Review global wildcards and verify /readyz and any signed webhook challenge
 # before granting minimal member access. Disable and restart to roll back.
 [channels.feishu]
 enabled = false
 mode = "webhook"
+# For outbound WSS without a webhook, use this mode instead.
+# mode = "long_connection"
+# Both modes need app_id and app_secret_ref. Only webhooks need callback credentials.
+# Long connection defaults. Omit ws_endpoint_url to discover via api_base + /callback/ws/endpoint.
+ws_connect_timeout_ms = 10000
+ws_max_frame_bytes = 1048576
+ws_max_message_bytes = 4194304
+ws_ping_interval_secs = 120
+ws_pong_timeout_secs = 5
+# Acknowledge events within 3000 ms, including the response write.
+ws_ack_timeout_ms = 2500
+ws_reconnect_initial_ms = 1000
+ws_reconnect_max_ms = 30000
 webhook_path = "/channels/feishu/webhook"
 api_base = "https://open.feishu.cn"
 allow_custom_endpoints = false

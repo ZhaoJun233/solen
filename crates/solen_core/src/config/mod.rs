@@ -7,6 +7,7 @@
 mod budget;
 mod channels;
 mod engine;
+mod env_ref;
 mod providers;
 mod server;
 mod tools;
@@ -14,6 +15,7 @@ mod tools;
 pub use budget::*;
 pub use channels::*;
 pub use engine::*;
+pub use env_ref::*;
 pub use providers::*;
 pub use server::*;
 pub use tools::*;
@@ -110,7 +112,7 @@ pub enum ConfigError {
         /// Safe validation reason (never containing raw tokens).
         detail: String,
     },
-    /// Hard token budget settings contained an out-of-range value.
+    /// Hard token budget settings contained an out-of-range value or inconsistent limits.
     #[error("invalid budget configuration: {detail}")]
     InvalidBudgetSetting {
         /// Safe validation reason.

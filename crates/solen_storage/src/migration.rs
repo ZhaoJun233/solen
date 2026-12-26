@@ -1,4 +1,4 @@
-//! Immutable forward-only `SQLite` migrations for Solen's `10 + 1` pure-bot schema (RFC 0002).
+//! Immutable forward-only `SQLite` migrations for Solen's `11 + 1` pure-bot schema (RFC 0002).
 
 use aster_forge_db::ExecuteSql as _;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};

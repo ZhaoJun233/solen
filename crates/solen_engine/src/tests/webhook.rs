@@ -154,19 +154,12 @@ async fn webhook_racing_aliases_commit_one_hook_and_one_turn() {
 fn wired(
     repos: &Arc<InMemoryRepos>,
     clock: Arc<VirtualClock>,
+    monotonic: Arc<super::ManualClock>,
     dedup: Arc<dyn solen_core::ports::DedupRepo>,
     outbound: Arc<dyn ChannelOutboundPort>,
 ) -> EngineRuntime {
-    let guard = Arc::new(IngressGuard::new(
-        IngressGuardConfig {
-            rate_limit_burst: 1,
-            rate_limit_refill_per_sec: 1,
-            ..IngressGuardConfig::default()
-        },
-        repos.clone(),
-        dedup,
-    ));
-    EngineRuntime::with_ports(
+    let guard = super::clock::limited_guard(repos, dedup, monotonic.clone());
+    EngineRuntime::with_ports_decider_and_clock(
         EngineSettings {
             mailbox_capacity: 1,
             ..EngineSettings::default()
@@ -181,15 +174,19 @@ fn wired(
             tools: None,
             time_source: clock,
         }),
+        Arc::new(crate::DeterministicInterjectionDecider),
+        monotonic,
     )
 }
 #[tokio::test]
 async fn webhook_db_fault_and_rate_limit_return_slot_without_polluting_dedup() {
     let repos = Arc::new(InMemoryRepos::default());
     let clock = Arc::new(VirtualClock::new(100));
+    let monotonic = Arc::new(super::ManualClock::default());
     let engine = wired(
         &repos,
         clock.clone(),
+        monotonic.clone(),
         Arc::new(FlakyDedupRepo {
             fail_next: true.into(),
             inner: repos.clone(),
@@ -212,6 +209,7 @@ async fn webhook_db_fault_and_rate_limit_return_slot_without_polluting_dedup() {
         engine.admit_webhook(retry()).await,
         Err(SolenError::Transient { .. })
     ));
+    clock.advance(31_536_000);
     assert_eq!(
         engine.admit_webhook(retry()).await.expect("rate"),
         Outcome::Busy {
@@ -219,7 +217,8 @@ async fn webhook_db_fault_and_rate_limit_return_slot_without_polluting_dedup() {
         }
     );
     assert!(repos.dedup.lock().expect("map").is_empty());
-    clock.advance(1);
+    clock.advance(-63_072_000);
+    monotonic.advance(1);
     assert_eq!(
         engine.admit_webhook(retry()).await.expect("retry"),
         Outcome::Accepted
@@ -289,6 +288,7 @@ async fn webhook_ack_precedes_enrichment_and_only_confirmed_prefix_is_persisted(
     let engine = wired(
         &repos,
         Arc::new(VirtualClock::new(100)),
+        Arc::default(),
         repos.clone(),
         adapter.clone(),
     );

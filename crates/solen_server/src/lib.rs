@@ -45,7 +45,7 @@ use aster_forge_runtime::AsterRuntimeError;
 use aster_forge_utils::time::{SystemClock, TimeSource};
 use solen_channels::{ChannelRouter, LocalChannel, OneBotV11Channel};
 use solen_control::{ControlPlaneState, ReadinessState};
-use solen_core::config::{ConfigError, SolenConfig};
+use solen_core::config::{ConfigError, EnvOverrides, SolenConfig};
 use solen_core::error::SolenError;
 use solen_engine::EngineRuntime;
 #[cfg(feature = "reminders")]
@@ -61,7 +61,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use logging_config::to_forge_logging_config;
-use runtime::HttpServiceFuture;
+use runtime::{HttpServiceFuture, RuntimeClocks};
 
 /// Errors returned while preparing or running `solend`.
 #[derive(Debug, Error)]
@@ -283,7 +283,27 @@ pub async fn prepare_server_with_storage_options(
     prepare_server_with_config_path(config, time_source, storage_options, None).await
 }
 
-/// Bind the daemon to its startup file for subsequent MCP-only reloads.
+/// Prepares the normal runtime with separate UTC and elapsed-time sources.
+///
+/// # Errors
+/// Returns the same validation and startup errors as [`prepare_server_with_storage_options`].
+pub async fn prepare_server_with_clocks(
+    config: &SolenConfig,
+    wall: Arc<dyn TimeSource>,
+    monotonic: Arc<dyn solen_core::ports::MonotonicClock>,
+    storage_options: StorageOpenOptions,
+) -> Result<PreparedServer, ServerError> {
+    runtime::prepare(
+        config,
+        RuntimeClocks { wall, monotonic },
+        storage_options,
+        None,
+        runtime::Synthetic::default(),
+    )
+    .await
+}
+
+/// Bind a file-only configuration for subsequent MCP-only reloads.
 ///
 /// # Errors
 /// Returns a configuration, storage, adapter, or startup failure.
@@ -295,9 +315,9 @@ pub async fn prepare_server_with_config_path(
 ) -> Result<PreparedServer, ServerError> {
     runtime::prepare(
         config,
-        time_source,
+        RuntimeClocks::new(time_source),
         storage_options,
-        config_path,
+        config_path.map(|path| reload::ReloadSource::new(path, EnvOverrides::default())),
         runtime::Synthetic::default(),
     )
     .await
@@ -313,7 +333,7 @@ pub async fn prepare_server_with_synthetic_feishu(
 ) -> Result<PreparedServer, ServerError> {
     runtime::prepare(
         config,
-        time_source,
+        RuntimeClocks::new(time_source),
         storage_options,
         None,
         runtime::Synthetic {
@@ -334,7 +354,7 @@ pub async fn prepare_server_with_synthetic_qq(
 ) -> Result<PreparedServer, ServerError> {
     runtime::prepare(
         config,
-        time_source,
+        RuntimeClocks::new(time_source),
         storage_options,
         None,
         runtime::Synthetic {
@@ -362,7 +382,7 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         &env,
         solen_core::config::PortPolicy::RequireExplicitPort,
     )?;
-    drop(env);
+    let reload_source = config_path.map(|path| reload::ReloadSource::new(path, env));
     let forge_logging = to_forge_logging_config(&config.logging);
     forge_logging
         .validate()
@@ -376,11 +396,12 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         .init(startup_notes)
         .map_err(|err| ServerError::Logging(err.to_string()))?;
 
-    let server = prepare_server_with_config_path(
+    let server = runtime::prepare(
         &config,
-        Arc::new(SystemClock),
+        RuntimeClocks::new(Arc::new(SystemClock)),
         StorageOpenOptions::default(),
-        config_path,
+        reload_source,
+        runtime::Synthetic::default(),
     )
     .await?;
     let bound = server.local_addr();

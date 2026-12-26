@@ -1,8 +1,7 @@
 //! Webhook readiness, credential validation and supervised Feishu identity refresh.
 use super::{ServerError, shutdown_join};
-use crate::runtime::{EngineSink, require_credential};
+use crate::runtime::{EngineSink, RuntimeClocks, require_credential};
 use aster_forge_logging::warn;
-use aster_forge_utils::time::TimeSource;
 use solen_channels::feishu::ws::FeishuWs;
 use solen_channels::{
     ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, feishu::SyntheticApi,
@@ -59,7 +58,7 @@ impl<C> Binding<C> {
 pub(super) async fn assemble(
     config: &FeishuConfig,
     storage: &Arc<SolenStorage>,
-    clock: Arc<dyn TimeSource>,
+    clocks: &RuntimeClocks,
     sink: Arc<EngineSink>,
     router: &mut ChannelRouter,
     budget: GlobalMediaBudget,
@@ -90,15 +89,16 @@ pub(super) async fn assemble(
             "global_wildcard_access_rule_present_review_recommended"
         );
     }
-    let mut channel = FeishuChannel::new(
+    let mut channel = FeishuChannel::new_with_monotonic_clock(
         config.clone(),
         FeishuDeps {
             secrets: storage.clone(),
-            clock,
+            clock: clocks.wall.clone(),
             ingress: sink.clone(),
             images: Arc::new(ImageFetcher::new()),
             budget,
         },
+        clocks.monotonic.clone(),
     )?;
     if let Some(api) = synthetic {
         channel.use_synthetic_api(api);

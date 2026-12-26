@@ -50,10 +50,12 @@ use solen_core::migration::{
 use solen_core::policy::RuleValidationError;
 use solen_core::ports::{
     AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort,
-    LlmStreamEvent, LlmStreamSink, MemoryRepo, SecretStore, SecretValue, TokenBudgetPort,
+    LlmStreamEvent, LlmStreamSink, MemoryRepo, MonotonicClock, SecretStore, SecretValue,
+    SystemMonotonicClock, TokenBudgetPort,
 };
 use solen_engine::{
-    EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig, ReplyPacingDefaults, TurnOutcome,
+    DeterministicInterjectionDecider, EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig,
+    ReplyPacingDefaults, TurnOutcome,
 };
 use solen_providers::{ProviderBuildError, ProviderRouter};
 use solen_storage::{
@@ -598,11 +600,13 @@ async fn run_chat_standalone(
     )?;
     let storage_arc = Arc::new(storage.clone());
 
-    let mut provider_router = ProviderRouter::from_config(
+    let monotonic: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    let mut provider_router = ProviderRouter::from_config_with_clock(
         &loaded.providers,
         &loaded.models,
         Some(Arc::clone(&storage_arc) as Arc<dyn SecretStore>),
         Arc::clone(&time_source),
+        Arc::clone(&monotonic),
     )?;
     // Budgeting stays entirely inert (zero ledger access) unless a daily hard limit is configured.
     if loaded.budget.is_enabled() {
@@ -613,7 +617,7 @@ async fn run_chat_standalone(
     }
     let providers = Arc::new(provider_router);
     let local_channel = LocalChannel::new();
-    let guard = Arc::new(IngressGuard::new(
+    let guard = Arc::new(IngressGuard::with_clock(
         IngressGuardConfig {
             max_inflight_turns: loaded.engine.max_inflight_turns,
             rate_limit_burst: loaded.engine.rate_limit_burst,
@@ -622,6 +626,7 @@ async fn run_chat_standalone(
         },
         Arc::clone(&storage_arc) as Arc<dyn AccessRuleRepo>,
         Arc::clone(&storage_arc) as Arc<dyn DedupRepo>,
+        Arc::clone(&monotonic),
     ));
     let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
     channels.insert(
@@ -637,11 +642,13 @@ async fn run_chat_standalone(
         tools: None,
         time_source,
     });
-    let engine = EngineRuntime::with_ports(
+    let engine = EngineRuntime::with_ports_decider_and_clock(
         loaded.engine.clone(),
         ReplyPacingDefaults::default(),
         guard,
         ports,
+        Arc::new(DeterministicInterjectionDecider),
+        monotonic,
     )
     .with_per_turn_max_tokens(loaded.budget.per_turn_max_tokens);
 

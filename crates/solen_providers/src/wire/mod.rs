@@ -1,0 +1,305 @@
+//! Protocol encoders and SSE stream decoders for `OpenAI`-compatible, Anthropic, and Gemini APIs.
+
+mod anthropic;
+mod gemini;
+mod openai;
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use solen_core::config::ProviderProtocol;
+use solen_core::content::ContentBlock;
+use solen_core::error::SolenError;
+use solen_core::ports::{LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall};
+
+use crate::sse::SseFrame;
+use crate::wire_usage::{TerminalTracker, UsageTracker};
+
+/// Prepared HTTP target URL, request JSON body, and protocol-specific auth header metadata.
+#[derive(Debug, Clone)]
+pub struct EncodedProviderRequest {
+    /// Full endpoint URL (never contains API keys in query parameters).
+    pub url: String,
+    /// Serialized JSON request payload.
+    pub body: Value,
+}
+
+/// Builds the upstream URL and JSON payload for a streaming completion request.
+///
+/// # Errors
+/// Returns [`SolenError::Permanent`] if the provider URL or request payload cannot be encoded.
+pub fn encode_request(
+    kind: ProviderProtocol,
+    base_url: &str,
+    model: &str,
+    request: &LlmRequest,
+) -> Result<EncodedProviderRequest, SolenError> {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return Err(SolenError::Permanent {
+            component: "providers",
+            detail: "provider base_url must not be empty".to_owned(),
+        });
+    }
+    match kind {
+        ProviderProtocol::OpenAiCompatible => {
+            Ok(openai::encode_openai(trimmed_base, model, request))
+        }
+        ProviderProtocol::Anthropic => {
+            Ok(anthropic::encode_anthropic(trimmed_base, model, request))
+        }
+        ProviderProtocol::Gemini => Ok(gemini::encode_gemini(trimmed_base, model, request)),
+    }
+}
+
+fn normalize_tool_arguments_object(val: Value) -> Value {
+    match val {
+        Value::Object(map) => Value::Object(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Value::Object(serde_json::Map::new())
+        }
+    }
+}
+
+fn tool_arguments_as_object(val: &Value) -> Value {
+    match val {
+        Value::Object(_) => val.clone(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Value::Object(serde_json::Map::new())
+        }
+    }
+}
+
+fn join_text_blocks(blocks: &[ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => parts.push(text.clone()),
+            ContentBlock::QuoteRef {
+                quoted_message_id,
+                preview,
+            } => parts.push(format_quote_ref(quoted_message_id, preview.as_deref())),
+            ContentBlock::ImageRef { .. } => parts.push("[image reference omitted]".to_owned()),
+            ContentBlock::Image { .. } => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn format_quote_ref(quoted_message_id: &str, preview: Option<&str>) -> String {
+    match preview {
+        Some(snippet) if !snippet.trim().is_empty() => {
+            format!("[quoted:{quoted_message_id}] {snippet}")
+        }
+        _ => format!("[quoted:{quoted_message_id}]"),
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingToolCall {
+    call_id: String,
+    tool_name: String,
+    arguments_raw: String,
+}
+
+/// Stateful stream accumulator normalizing SSE frames into [`LlmStreamEvent`]s and a final [`LlmResponse`].
+#[derive(Debug)]
+pub struct StreamAccumulator {
+    kind: ProviderProtocol,
+    provider_id: String,
+    model: String,
+    text: String,
+    tool_calls: BTreeMap<usize, PendingToolCall>,
+    usage: UsageTracker,
+    terminal: TerminalTracker,
+    finish_reason: Option<String>,
+    done_emitted: bool,
+    next_gemini_tool_idx: usize,
+}
+
+impl StreamAccumulator {
+    /// Creates a new stream accumulator for one upstream attempt.
+    #[must_use]
+    pub const fn new(kind: ProviderProtocol, provider_id: String, model: String) -> Self {
+        Self {
+            kind,
+            provider_id,
+            model,
+            text: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: UsageTracker::new(),
+            terminal: TerminalTracker::new(),
+            finish_reason: None,
+            done_emitted: false,
+            next_gemini_tool_idx: 0,
+        }
+    }
+
+    /// Processes a single SSE frame and returns all normalized [`LlmStreamEvent`]s produced.
+    ///
+    /// # Errors
+    /// Returns [`SolenError::Transient`] or [`SolenError::Permanent`] if the upstream emits an error frame.
+    pub fn consume_frame(&mut self, frame: &SseFrame) -> Result<Vec<LlmStreamEvent>, SolenError> {
+        let trimmed = frame.data.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed == "[DONE]" {
+            // `[DONE]` is only a terminal marker for the OpenAI-compatible protocol; other
+            // protocols must reach their own marker or fail as truncated without a fake `Done`.
+            if self.kind == ProviderProtocol::OpenAiCompatible {
+                self.terminal.mark_done();
+            }
+            return Ok(Vec::new());
+        }
+        let payload: Value =
+            serde_json::from_str(trimmed).map_err(|_parse_err| SolenError::Transient {
+                component: "providers",
+                detail: "malformed SSE JSON frame from upstream provider".to_owned(),
+            })?;
+        match self.kind {
+            ProviderProtocol::OpenAiCompatible => self.consume_openai(&payload),
+            ProviderProtocol::Anthropic => self.consume_anthropic(frame.event.as_deref(), &payload),
+            ProviderProtocol::Gemini => self.consume_gemini(&payload),
+        }
+    }
+
+    /// Ensures a terminal [`LlmStreamEvent::Done`] event is emitted once, only after the
+    /// protocol-specific terminal marker was observed.
+    pub fn finish_events(&mut self) -> Vec<LlmStreamEvent> {
+        if !self.is_terminated() {
+            return Vec::new();
+        }
+        self.emit_done_once()
+    }
+
+    /// Returns `true` only after the protocol-specific terminal marker was observed.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        self.terminal.is_terminated(self.kind)
+    }
+
+    /// Returns the protocol-authoritative usage total, or `None` when usage is incomplete.
+    #[must_use]
+    pub fn complete_usage_total(&self) -> Option<u64> {
+        self.usage.complete_total(self.kind)
+    }
+
+    /// Consumes the accumulator and returns the assembled [`LlmResponse`].
+    #[must_use]
+    pub fn into_response(self) -> LlmResponse {
+        let mut calls = Vec::with_capacity(self.tool_calls.len());
+        for (idx, pending) in self.tool_calls {
+            let call_id = if pending.call_id.is_empty() {
+                format!("call_{idx}")
+            } else {
+                pending.call_id
+            };
+            let parsed = serde_json::from_str::<Value>(&pending.arguments_raw)
+                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+            let arguments = normalize_tool_arguments_object(parsed);
+            calls.push(LlmToolCall {
+                call_id,
+                tool_name: pending.tool_name,
+                arguments,
+            });
+        }
+        LlmResponse {
+            provider_id: self.provider_id,
+            model: self.model,
+            text: self.text,
+            tool_calls: calls,
+            usage: self.usage.snapshot(),
+        }
+    }
+
+    fn emit_done_once(&mut self) -> Vec<LlmStreamEvent> {
+        if self.done_emitted {
+            return Vec::new();
+        }
+        self.done_emitted = true;
+        vec![LlmStreamEvent::Done {
+            provider_id: self.provider_id.clone(),
+            model: self.model.clone(),
+            finish_reason: self.finish_reason.clone(),
+        }]
+    }
+
+    fn record_tool_delta(
+        &mut self,
+        index: usize,
+        call_id: Option<&str>,
+        tool_name: Option<&str>,
+        arguments_delta: &str,
+    ) {
+        let entry = self.tool_calls.entry(index).or_default();
+        if let Some(id) = call_id
+            && !id.is_empty()
+        {
+            id.clone_into(&mut entry.call_id);
+        }
+        if let Some(name) = tool_name
+            && !name.is_empty()
+        {
+            entry.tool_name.push_str(name);
+        }
+        if !arguments_delta.is_empty() {
+            entry.arguments_raw.push_str(arguments_delta);
+        }
+    }
+}
+
+/// Maps HTTP status codes to [`SolenError::Transient`] vs [`SolenError::Permanent`] without leaking
+/// upstream response bodies or credentials.
+#[must_use]
+pub fn classify_http_status(provider_id: &str, status: u16) -> SolenError {
+    match status {
+        408 | 429 | 500 | 502 | 503 | 504 => SolenError::Transient {
+            component: "providers",
+            detail: format!("provider '{provider_id}' returned retryable HTTP {status}"),
+        },
+        400 | 401 | 403 | 404 | 413 | 422 => SolenError::Permanent {
+            component: "providers",
+            detail: format!("provider '{provider_id}' rejected request with HTTP {status}"),
+        },
+        other if (500..600).contains(&other) => SolenError::Transient {
+            component: "providers",
+            detail: format!("provider '{provider_id}' returned server HTTP {other}"),
+        },
+        other => SolenError::Permanent {
+            component: "providers",
+            detail: format!("provider '{provider_id}' returned non-retryable HTTP {other}"),
+        },
+    }
+}
+
+fn classify_sse_error_object(err_obj: &Value) -> SolenError {
+    let err_type = err_obj
+        .get("type")
+        .or_else(|| err_obj.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let code = err_obj.get("code").and_then(Value::as_u64);
+    let transient = matches!(
+        err_type,
+        "overloaded_error"
+            | "rate_limit_error"
+            | "api_error"
+            | "RESOURCE_EXHAUSTED"
+            | "UNAVAILABLE"
+    ) || matches!(code, Some(429 | 500 | 502 | 503 | 504));
+    if transient {
+        SolenError::Transient {
+            component: "providers",
+            detail: format!("upstream stream reported transient error '{err_type}'"),
+        }
+    } else {
+        SolenError::Permanent {
+            component: "providers",
+            detail: format!("upstream stream reported permanent error '{err_type}'"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

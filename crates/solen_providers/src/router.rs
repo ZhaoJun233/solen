@@ -10,13 +10,14 @@ use aster_forge_utils::time::{SystemClock, TimeSource};
 use serde::{Deserialize, Serialize};
 use solen_core::config::{
     BudgetConfig, ModelRouteCandidate, ProviderEndpointConfig, ProviderProtocol,
+    is_valid_secret_ref, parse_env_var_ref,
 };
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::ports::{
     BUDGET_REJECTED_CODE, BoxFuture, BudgetMetricsPort, CancelTokenPort, LlmProviderPort,
-    LlmRequest, LlmResponse, LlmStreamSink, NoopBudgetMetrics, ReadinessProbe, SecretStore,
-    StreamDeltaState, TokenBudgetPort,
+    LlmRequest, LlmResponse, LlmStreamSink, MonotonicClock, NoopBudgetMetrics, ReadinessProbe,
+    SecretStore, StreamDeltaState, SystemMonotonicClock, TokenBudgetPort,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -119,12 +120,12 @@ impl BreakerPermitGuard {
         }
     }
 
-    fn record_failure(mut self, kind: ErrorKind, now_unix: i64) {
+    fn record_failure(mut self, kind: ErrorKind) {
         self.settled = true;
         if let Ok(mut guard) = self.breakers.lock()
             && let Some(breaker) = guard.get_mut(&self.permit.provider_id)
         {
-            breaker.record_permit_error(&self.permit, kind, now_unix);
+            breaker.record_permit_error(&self.permit, kind);
         }
     }
 
@@ -162,6 +163,7 @@ pub struct ProviderRouter {
     http: Option<HttpClient>,
     secrets: Option<Arc<dyn SecretStore>>,
     time_source: Arc<dyn TimeSource>,
+    monotonic: Arc<dyn MonotonicClock>,
     base_backoff_ms: u64,
     budget: Option<BudgetGuard>,
     budget_metrics: Arc<dyn BudgetMetricsPort>,
@@ -195,6 +197,7 @@ impl ProviderRouter {
             http: None,
             secrets: None,
             time_source: Arc::new(SystemClock),
+            monotonic: Arc::new(SystemMonotonicClock::new()),
             base_backoff_ms: 50,
             budget: None,
             budget_metrics: Arc::new(NoopBudgetMetrics),
@@ -215,6 +218,26 @@ impl ProviderRouter {
         secrets: Option<Arc<dyn SecretStore>>,
         time_source: Arc<dyn TimeSource>,
     ) -> Result<Self, ProviderBuildError> {
+        Self::from_config_with_clock(
+            providers,
+            models,
+            secrets,
+            time_source,
+            Arc::new(SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Uses a separate monotonic clock for all breaker cooldowns, including later registrations.
+    ///
+    /// # Errors
+    /// Returns [`ProviderBuildError`] if the HTTP client cannot be built.
+    pub fn from_config_with_clock(
+        providers: &[ProviderEndpointConfig],
+        models: &BTreeMap<String, Vec<ModelRouteCandidate>>,
+        secrets: Option<Arc<dyn SecretStore>>,
+        time_source: Arc<dyn TimeSource>,
+        monotonic: Arc<dyn MonotonicClock>,
+    ) -> Result<Self, ProviderBuildError> {
         let http = HttpClient::builder()
             .user_agent(concat!("solen/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -229,6 +252,7 @@ impl ProviderRouter {
             http: Some(http),
             secrets,
             time_source,
+            monotonic,
             base_backoff_ms: 50,
             budget: None,
             budget_metrics: Arc::new(NoopBudgetMetrics),
@@ -285,9 +309,10 @@ impl ProviderRouter {
         self.descriptors.push(descriptor);
         self.descriptors.sort_by_key(|item| item.priority);
 
-        let breaker = CircuitBreaker::new(
+        let breaker = CircuitBreaker::with_clock(
             endpoint.breaker_failure_threshold,
             endpoint.breaker_cooldown_secs,
+            Arc::clone(&self.monotonic),
         );
         if let Ok(mut guard) = self.breakers.lock() {
             guard.insert(endpoint.id.clone(), breaker);
@@ -371,12 +396,36 @@ impl ProviderRouter {
         &self,
         endpoint: &ProviderEndpointConfig,
     ) -> Result<Option<solen_core::ports::SecretValue>, SolenError> {
-        let Some(key_ref) = endpoint.api_key_ref.as_deref() else {
+        let Some(raw_ref) = endpoint.api_key_ref.as_deref() else {
             return Ok(None);
         };
+        let key_ref = raw_ref.trim();
+        if key_ref.is_empty() {
+            return Err(SolenError::Permanent {
+                component: "providers",
+                detail: "configured secret reference must not be blank".to_owned(),
+            });
+        }
+        let env_var = parse_env_var_ref(key_ref);
+        if key_ref.starts_with("${") && env_var.is_none() {
+            return Err(SolenError::Permanent {
+                component: "providers",
+                detail: "invalid environment secret reference".to_owned(),
+            });
+        }
+        // Only env references allow padding. Trimming a database name could select a different key.
+        if env_var.is_none() && !is_valid_secret_ref(raw_ref) {
+            return Err(SolenError::Permanent {
+                component: "providers",
+                detail: "invalid provider secret name".to_owned(),
+            });
+        }
         if let Some(store) = &self.secrets {
             let resolved = store.resolve(key_ref).await?;
-            if resolved.is_none() {
+            if resolved
+                .as_ref()
+                .is_none_or(|key| key.expose().trim().is_empty())
+            {
                 return Err(SolenError::Permanent {
                     component: "providers",
                     detail: format!("missing configured secret for provider '{}'", endpoint.id),
@@ -384,13 +433,9 @@ impl ProviderRouter {
             }
             return Ok(resolved);
         }
-        if let Some(env_var) = key_ref
-            .trim()
-            .strip_prefix("${")
-            .and_then(|rest| rest.strip_suffix('}'))
-        {
+        if let Some(env_var) = env_var {
             if let Ok(val) = std::env::var(env_var)
-                && !val.is_empty()
+                && !val.trim().is_empty()
             {
                 return Ok(Some(solen_core::ports::SecretValue::new(val)));
             }
@@ -609,7 +654,7 @@ impl ProviderRouter {
                 provider_fault,
             }) => {
                 match provider_fault {
-                    Some(kind) => probe_guard.record_failure(kind, self.now_unix()),
+                    Some(kind) => probe_guard.record_failure(kind),
                     None => probe_guard.release_neutral(),
                 }
                 aster_forge_logging::error!(
@@ -625,7 +670,7 @@ impl ProviderRouter {
                     probe_guard.release_neutral();
                     return AttemptAction::Stop(err);
                 }
-                probe_guard.record_failure(kind, self.now_unix());
+                probe_guard.record_failure(kind);
                 if delta_state.delivered_visible_delta() {
                     // RFC 0004 R-M4: never splice another candidate after visible output.
                     aster_forge_logging::warn!(
@@ -656,10 +701,9 @@ impl ProviderRouter {
     }
 
     fn acquire_breaker_probe(&self, provider_id: &str) -> Option<BreakerPermitGuard> {
-        let now_unix = self.now_unix();
         let permit = match self.breakers.lock() {
             Ok(mut guard) => match guard.get_mut(provider_id) {
-                Some(breaker) => breaker.acquire(provider_id, now_unix)?,
+                Some(breaker) => breaker.acquire(provider_id)?,
                 None => BreakerPermit {
                     provider_id: provider_id.to_owned(),
                     is_half_open: false,
@@ -822,11 +866,8 @@ impl ReadinessProbe for ProviderRouter {
         if self.endpoints.is_empty() {
             return true;
         }
-        let now_unix = self.now_unix();
         match self.breakers.lock() {
-            Ok(mut guard) => guard
-                .values_mut()
-                .any(|breaker| breaker.allows_request(now_unix)),
+            Ok(mut guard) => guard.values_mut().any(CircuitBreaker::can_accept),
             Err(_) => false,
         }
     }

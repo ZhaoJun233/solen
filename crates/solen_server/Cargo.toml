@@ -45,6 +45,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["process"] }
 solen_channels = { workspace = true, features = ["test-support"] }
 aster_forge_crypto.workspace = true
 aster_forge_logging = { workspace = true, features = ["test-support"] }

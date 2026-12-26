@@ -18,8 +18,8 @@ use solen_core::config::{OneBotConnectionMode, OneBotV11Config};
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::ports::{
-    BoxFuture, InboundDispatchPort, InboundMessage, ReadinessProbe, ReverseWsIngressPort,
-    SecretStore, WsAuthDecision, WsFrameSender,
+    BoxFuture, InboundDispatchPort, InboundMessage, MonotonicClock, ReadinessProbe,
+    ReverseWsIngressPort, SecretStore, SystemMonotonicClock, WsAuthDecision, WsFrameSender,
 };
 use subtle::ConstantTimeEq as _;
 use tokio::sync::oneshot;
@@ -83,7 +83,7 @@ struct ActiveWsSlot {
 pub struct OneBotChannelDeps {
     /// Optional dual-track secret store for resolving `access_token_ref` (`${ENV_VAR}` or DB).
     pub secret_store: Option<Arc<dyn SecretStore>>,
-    /// Injected wall-clock source for heartbeat readiness evaluation.
+    /// Wall clock for the Unix timestamp exposed in metrics.
     pub time_source: Arc<dyn TimeSource>,
     /// Optional inbound sink (can also be bound later via [`OneBotV11Channel::set_inbound_sink`]).
     pub inbound_sink: Option<Arc<dyn InboundDispatchPort>>,
@@ -98,6 +98,8 @@ pub struct OneBotV11Channel {
     http_client: HttpClient,
     secret_store: Option<Arc<dyn SecretStore>>,
     time_source: Arc<dyn TimeSource>,
+    monotonic: Arc<dyn MonotonicClock>,
+    last_activity: Mutex<Option<Duration>>,
     image_fetcher: Arc<dyn ImageFetchPort>,
     inbound_sink: Mutex<Option<Arc<dyn InboundDispatchPort>>>,
     learned_self_id: Mutex<Option<String>>,
@@ -126,6 +128,18 @@ impl OneBotV11Channel {
     /// # Errors
     /// Returns [`SolenError::Internal`] if the underlying HTTP client cannot be built.
     pub fn new(config: OneBotV11Config, deps: OneBotChannelDeps) -> Result<Self, SolenError> {
+        Self::new_with_monotonic_clock(config, deps, Arc::new(SystemMonotonicClock::new()))
+    }
+
+    /// Constructs a channel with an independent clock for heartbeat expiry.
+    ///
+    /// # Errors
+    /// Returns the same client construction errors as [`Self::new`].
+    pub fn new_with_monotonic_clock(
+        config: OneBotV11Config,
+        deps: OneBotChannelDeps,
+        monotonic: Arc<dyn MonotonicClock>,
+    ) -> Result<Self, SolenError> {
         let timeout = Duration::from_millis(config.http_timeout_ms.max(500));
         let http_client = HttpClient::builder()
             .user_agent(concat!("solen-onebot/", env!("CARGO_PKG_VERSION")))
@@ -155,6 +169,8 @@ impl OneBotV11Channel {
             http_client,
             secret_store: deps.secret_store,
             time_source: deps.time_source,
+            monotonic,
+            last_activity: Mutex::new(None),
             image_fetcher,
             inbound_sink: Mutex::new(deps.inbound_sink),
             learned_self_id: Mutex::new(initial_self_id),
@@ -213,20 +229,12 @@ impl OneBotV11Channel {
         })
     }
 
-    /// Processes a single UTF-8 JSON text frame received from either Forward WS or Reverse WS.
+    /// Processes an unscoped frame from a direct caller. Socket readers must use their session ID.
     ///
     /// # Errors
     /// Returns [`SolenError`] if frame size exceeds the hard ceiling or inbound dispatch fails.
     pub async fn handle_inbound_text_frame(&self, raw: String) -> Result<(), SolenError> {
-        self.handle_text_frame_for_connection(0, raw).await
-    }
-
-    async fn handle_text_frame_for_connection(
-        &self,
-        connection_id: u64,
-        raw: String,
-    ) -> Result<(), SolenError> {
-        if let Some(event) = self.route_frame(connection_id, &raw)? {
+        if let Some(event) = self.route_frame(0, &raw)? {
             self.handle_message_event(event).await?;
         }
         Ok(())
@@ -237,24 +245,40 @@ impl OneBotV11Channel {
         connection_id: u64,
         raw: &str,
     ) -> Result<Option<OneBotMessageEvent>, SolenError> {
-        self.route_inbound(connection_id, raw)
+        self.route_parsed(connection_id, self.parse_frame(raw)?)
             .map(|(_, event)| event)
     }
 
-    // Control frames and rejected frames both produce no dispatch work. Only valid traffic
-    // extends the forward session deadline and resets reconnect backoff.
-    fn route_inbound(
-        &self,
-        connection_id: u64,
-        raw: &str,
-    ) -> Result<(bool, Option<OneBotMessageEvent>), SolenError> {
+    fn parse_frame(&self, raw: &str) -> Result<OneBotFrame, SolenError> {
         if raw.len() > self.config.max_ws_frame_bytes {
             return Err(SolenError::PolicyDenied {
                 component: "channels",
                 reason: "ws_frame_too_large",
             });
         }
-        match parse_onebot_frame(raw) {
+        Ok(parse_onebot_frame(raw))
+    }
+
+    // Parsing may be expensive; only the synchronous state changes need to serialize with handover.
+    fn route_inbound(
+        &self,
+        connection_id: u64,
+        raw: &str,
+    ) -> Result<(bool, Option<OneBotMessageEvent>), SolenError> {
+        let frame = self.parse_frame(raw)?;
+        let Some(_active) = self.active_session(connection_id)? else {
+            return Ok((false, None));
+        };
+        self.route_parsed(connection_id, frame)
+    }
+
+    // Only valid traffic extends the forward deadline and resets reconnect backoff.
+    fn route_parsed(
+        &self,
+        connection_id: u64,
+        frame: OneBotFrame,
+    ) -> Result<(bool, Option<OneBotMessageEvent>), SolenError> {
+        match frame {
             OneBotFrame::Message(event) => {
                 self.touch_heartbeat();
                 Ok((true, Some(event)))
@@ -494,15 +518,15 @@ impl OneBotV11Channel {
     }
 
     async fn resolve_configured_token(&self) -> Result<Option<String>, SolenError> {
-        let Some(token_ref) = self
-            .config
-            .access_token_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(token_ref) = self.config.access_token_ref.as_deref().map(str::trim) else {
             return Ok(None);
         };
+        if !solen_core::config::is_valid_secret_ref(token_ref) {
+            return Err(SolenError::Permanent {
+                component: "channels",
+                detail: "invalid onebot access_token_ref".to_owned(),
+            });
+        }
         let Some(store) = &self.secret_store else {
             return Err(SolenError::Permanent {
                 component: "channels",
@@ -532,62 +556,15 @@ impl OneBotV11Channel {
         Ok(Some(val.to_owned()))
     }
 
-    fn register_ws_connection(&self, sender: Arc<dyn WsFrameSender>) -> u64 {
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::AcqRel);
-        match self.active_ws.lock() {
-            Ok(mut guard) => {
-                if let Some(prev) = guard.replace(ActiveWsSlot { conn_id, sender }) {
-                    prev.sender.close();
-                }
-            }
-            Err(_lock_err) => {
-                aster_forge_logging::error!("onebot active_ws lock poisoned during connect");
-            }
-        }
-        self.connected.store(true, Ordering::Release);
-        self.touch_heartbeat();
-        conn_id
-    }
-
-    fn unregister_ws_connection(&self, conn_id: u64) {
-        let mut cleared = false;
-        match self.active_ws.lock() {
-            Ok(mut guard) => {
-                if guard.as_ref().is_some_and(|slot| slot.conn_id == conn_id) {
-                    *guard = None;
-                    cleared = true;
-                }
-            }
-            Err(_lock_err) => {
-                aster_forge_logging::error!("onebot active_ws lock poisoned during disconnect");
-            }
-        }
-        match self.bad_frames.lock() {
-            Ok(mut guard) => {
-                let _removed = guard.remove(&conn_id);
-            }
-            Err(_lock_err) => {
-                aster_forge_logging::error!("onebot bad_frames lock poisoned during disconnect");
-            }
-        }
-        if cleared {
-            self.connected.store(false, Ordering::Release);
-            match self.pending_actions.lock() {
-                Ok(mut pending) => pending.clear(),
-                Err(_lock_err) => {
-                    aster_forge_logging::error!(
-                        "onebot pending_actions lock poisoned during disconnect"
-                    );
-                }
-            }
-        }
-    }
-
     fn touch_heartbeat(&self) {
-        let now = read_now_unix(&*self.time_source);
+        let Ok(mut last) = self.last_activity.lock() else {
+            aster_forge_logging::error!("onebot last_activity lock poisoned");
+            return;
+        };
+        *last = Some(self.monotonic.now_monotonic());
         self.metrics
             .last_heartbeat_unix
-            .store(now, Ordering::Release);
+            .store(crate::read_now_unix(&*self.time_source), Ordering::Release);
     }
 }
 
@@ -611,13 +588,13 @@ impl ReadinessProbe for OneBotV11Channel {
         if !self.connected.load(Ordering::Acquire) {
             return false;
         }
-        let last = self.metrics.last_heartbeat_unix.load(Ordering::Acquire);
-        if last == 0 {
+        let Ok(last) = self.last_activity.lock() else {
             return false;
-        }
-        let now = read_now_unix(&*self.time_source);
-        let timeout_secs = i64::try_from(self.config.heartbeat_timeout_secs).unwrap_or(i64::MAX);
-        now.saturating_sub(last) <= timeout_secs
+        };
+        last.is_some_and(|at| {
+            self.monotonic.now_monotonic().saturating_sub(at)
+                <= Duration::from_secs(self.config.heartbeat_timeout_secs)
+        })
     }
 }
 
@@ -627,7 +604,7 @@ impl ReverseWsIngressPort for OneBotV11Channel {
         connection_id: u64,
         payload: String,
     ) -> Result<Option<BoxFuture<'static, Result<(), SolenError>>>, SolenError> {
-        let Some(event) = self.route_frame(connection_id, &payload)? else {
+        let (_, Some(event)) = self.route_inbound(connection_id, &payload)? else {
             return Ok(None);
         };
         Ok(Some(Box::pin(async move {
@@ -680,8 +657,10 @@ impl ReverseWsIngressPort for OneBotV11Channel {
         payload: String,
     ) -> BoxFuture<'_, Result<(), SolenError>> {
         Box::pin(async move {
-            self.handle_text_frame_for_connection(connection_id, payload)
-                .await
+            if let (_, Some(event)) = self.route_inbound(connection_id, &payload)? {
+                self.handle_message_event(event).await?;
+            }
+            Ok(())
         })
     }
 
@@ -708,20 +687,12 @@ fn extract_bearer_token(header_val: Option<&str>) -> Option<&str> {
     None
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "solen_channels has no aster_forge_db dependency; reads injected TimeSource directly"
-)]
-fn read_now_unix(source: &dyn TimeSource) -> i64 {
-    source.now().timestamp()
-}
-
 #[cfg(test)]
 mod tests {
     mod liveness;
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
     use aster_forge_utils::time::TimeSource;
     use chrono::{DateTime, Utc};
@@ -731,14 +702,29 @@ mod tests {
 
     use super::{MAX_BAD_FRAME_COUNT, OneBotChannelDeps, OneBotV11Channel};
 
-    struct TestClock(AtomicI64);
+    struct TestClock(AtomicI64, AtomicU64);
+
+    impl solen_core::ports::MonotonicClock for TestClock {
+        fn now_monotonic(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(self.1.load(Ordering::Acquire))
+        }
+    }
 
     impl TestClock {
         fn new(unix: i64) -> Self {
-            Self(AtomicI64::new(unix))
+            Self(AtomicI64::new(unix), AtomicU64::new(unix.unsigned_abs()))
         }
 
         fn set(&self, unix: i64) {
+            self.set_wall(unix);
+            self.set_monotonic(unix.unsigned_abs());
+        }
+
+        fn set_monotonic(&self, seconds: u64) {
+            self.1.store(seconds, Ordering::Release);
+        }
+
+        fn set_wall(&self, unix: i64) {
             self.0.store(unix, Ordering::Release);
         }
     }
@@ -760,7 +746,7 @@ mod tests {
     }
 
     fn build_channel(clock: Arc<TestClock>) -> OneBotV11Channel {
-        OneBotV11Channel::new(
+        OneBotV11Channel::new_with_monotonic_clock(
             OneBotV11Config {
                 enabled: true,
                 mode: OneBotConnectionMode::ReverseWs,
@@ -768,10 +754,11 @@ mod tests {
             },
             OneBotChannelDeps {
                 secret_store: None,
-                time_source: clock,
+                time_source: clock.clone(),
                 inbound_sink: None,
                 image_fetcher: None,
             },
+            clock,
         )
         .expect("channel")
     }

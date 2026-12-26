@@ -3,11 +3,15 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::error::SolenError;
 use solen_core::policy::PrincipalRole;
-use solen_core::ports::{AccessRule, AccessRuleRepo, DedupRepo, DedupStatus, InboundMessage};
+use solen_core::ports::{
+    AccessRule, AccessRuleRepo, DedupRepo, DedupStatus, InboundMessage, MonotonicClock,
+    SystemMonotonicClock,
+};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -57,7 +61,7 @@ impl Default for IngressGuardConfig {
 #[derive(Debug, Clone, Copy)]
 struct TokenBucket {
     tokens: u32,
-    last_refill_unix: i64,
+    last_refill: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +131,7 @@ pub struct IngressGuard {
     config: IngressGuardConfig,
     access_repo: Arc<dyn AccessRuleRepo>,
     dedup_repo: Arc<dyn DedupRepo>,
+    monotonic: Arc<dyn MonotonicClock>,
     buckets: Mutex<BTreeMap<(String, String), TokenBucket>>,
     memory_dedup: Mutex<MemoryDedupCache>,
     inflight_semaphore: Arc<Semaphore>,
@@ -140,11 +145,28 @@ impl IngressGuard {
         access_repo: Arc<dyn AccessRuleRepo>,
         dedup_repo: Arc<dyn DedupRepo>,
     ) -> Self {
+        Self::with_clock(
+            config,
+            access_repo,
+            dedup_repo,
+            Arc::new(SystemMonotonicClock::new()),
+        )
+    }
+
+    /// Keeps every bucket on the same elapsed-time origin, independent of dedup timestamps.
+    #[must_use]
+    pub fn with_clock(
+        config: IngressGuardConfig,
+        access_repo: Arc<dyn AccessRuleRepo>,
+        dedup_repo: Arc<dyn DedupRepo>,
+        monotonic: Arc<dyn MonotonicClock>,
+    ) -> Self {
         let permits = config.max_inflight_turns.max(1);
         Self {
             config,
             access_repo,
             dedup_repo,
+            monotonic,
             buckets: Mutex::new(BTreeMap::new()),
             memory_dedup: Mutex::new(MemoryDedupCache::new(config.memory_dedup_capacity)),
             inflight_semaphore: Arc::new(Semaphore::new(permits)),
@@ -206,7 +228,7 @@ impl IngressGuard {
 
         // 4. Per-user token-bucket rate limiter before persistent dedup so retries after backoff
         //    are not permanently recorded as duplicates.
-        if !self.consume_rate_limit_token(&msg.conversation_key, &msg.sender_id, now_unix) {
+        if !self.consume_rate_limit_token(&msg.conversation_key, &msg.sender_id) {
             return Err(SolenError::PolicyDenied {
                 component: "engine",
                 reason: "rate_limited",
@@ -353,15 +375,11 @@ impl IngressGuard {
         }
     }
 
-    pub(crate) fn consume_rate_limit_token(
-        &self,
-        key: &ConversationKey,
-        sender_id: &str,
-        now_unix: i64,
-    ) -> bool {
+    pub(crate) fn consume_rate_limit_token(&self, key: &ConversationKey, sender_id: &str) -> bool {
         let Ok(mut guard) = self.buckets.lock() else {
             return false;
         };
+        let now = self.monotonic.now_monotonic();
         let bucket_key = (key.as_str().to_owned(), sender_id.to_owned());
         if !guard.contains_key(&bucket_key) && guard.len() >= self.config.max_rate_limit_buckets {
             // Deterministic eviction of oldest lexicographic key when bucket cap is reached.
@@ -372,14 +390,9 @@ impl IngressGuard {
         let burst = self.config.rate_limit_burst.max(1);
         let entry = guard.entry(bucket_key).or_insert(TokenBucket {
             tokens: burst,
-            last_refill_unix: now_unix,
+            last_refill: now,
         });
-        refill_bucket(
-            entry,
-            now_unix,
-            burst,
-            self.config.rate_limit_refill_per_sec,
-        );
+        refill_bucket(entry, now, burst, self.config.rate_limit_refill_per_sec);
         if entry.tokens == 0 {
             return false;
         }
@@ -388,15 +401,16 @@ impl IngressGuard {
     }
 }
 
-// Saturate clock rollback deltas to zero so a backwards injected clock never underflows,
-// drains tokens, or panics; the previous `last_refill_unix` stays the monotonic high-water mark.
-fn refill_bucket(bucket: &mut TokenBucket, now_unix: i64, burst: u32, refill_per_sec: u32) {
-    let elapsed = now_unix.saturating_sub(bucket.last_refill_unix).max(0);
+fn refill_bucket(bucket: &mut TokenBucket, now: Duration, burst: u32, refill_per_sec: u32) {
+    let elapsed = now.saturating_sub(bucket.last_refill).as_secs();
     if elapsed > 0 {
         let elapsed_u32 = u32::try_from(elapsed).unwrap_or(u32::MAX);
         let added = elapsed_u32.saturating_mul(refill_per_sec);
         bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
-        bucket.last_refill_unix = now_unix;
+        // Advance by whole ticks only: subsecond remainders belong to the next refill.
+        bucket.last_refill = bucket
+            .last_refill
+            .saturating_add(Duration::from_secs(elapsed));
     }
 }
 
@@ -454,32 +468,47 @@ fn resolve_effective_access(
 
 #[cfg(test)]
 mod tests {
-    use super::{TokenBucket, refill_bucket};
+    use super::{Duration, TokenBucket, refill_bucket};
 
     #[test]
     fn refill_saturates_clock_rollback_without_draining_or_panicking() {
+        let secs = Duration::from_secs;
         let mut bucket = TokenBucket {
             tokens: 3,
-            last_refill_unix: 1_000,
+            last_refill: secs(1_000),
         };
-        refill_bucket(&mut bucket, 900, 10, 2);
+        refill_bucket(&mut bucket, secs(900), 10, 2);
         assert_eq!(bucket.tokens, 3);
-        assert_eq!(bucket.last_refill_unix, 1_000);
-        refill_bucket(&mut bucket, 1_000, 10, 2);
+        assert_eq!(bucket.last_refill, secs(1_000));
+        refill_bucket(&mut bucket, secs(1_000), 10, 2);
         assert_eq!(bucket.tokens, 3);
-        refill_bucket(&mut bucket, 1_001, 10, 2);
+        refill_bucket(&mut bucket, secs(1_001), 10, 2);
         assert_eq!(bucket.tokens, 5);
-        assert_eq!(bucket.last_refill_unix, 1_001);
-        refill_bucket(&mut bucket, 1_021, 10, 2);
+        assert_eq!(bucket.last_refill, secs(1_001));
+        refill_bucket(&mut bucket, secs(1_021), 10, 2);
         assert_eq!(bucket.tokens, 10);
-        assert_eq!(bucket.last_refill_unix, 1_021);
+        assert_eq!(bucket.last_refill, secs(1_021));
 
         let mut empty = TokenBucket {
             tokens: 0,
-            last_refill_unix: i64::MAX,
+            last_refill: Duration::MAX,
         };
-        refill_bucket(&mut empty, i64::MIN, 10, 2);
+        refill_bucket(&mut empty, Duration::ZERO, 10, 2);
         assert_eq!(empty.tokens, 0);
-        assert_eq!(empty.last_refill_unix, i64::MAX);
+        assert_eq!(empty.last_refill, Duration::MAX);
+    }
+
+    #[test]
+    fn refill_keeps_fractional_ticks_and_caps_large_advances() {
+        let mut bucket = TokenBucket {
+            tokens: 0,
+            last_refill: Duration::from_millis(750),
+        };
+        for (ms, expected) in [(1_749, 0), (2_749, 1), (2_750, 2)] {
+            refill_bucket(&mut bucket, Duration::from_millis(ms), 10, 1);
+            assert_eq!(bucket.tokens, expected);
+        }
+        refill_bucket(&mut bucket, Duration::MAX, 10, u32::MAX);
+        assert_eq!(bucket.tokens, 10);
     }
 }

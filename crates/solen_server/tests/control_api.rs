@@ -16,6 +16,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "control_api/reload_env.rs"]
+mod reload_env;
+
 const TOKEN: &str = "synthetic-control-10001";
 const ROTATED: &str = "synthetic-rotated-10001";
 fn options(token: Option<&str>) -> StorageOpenOptions {
