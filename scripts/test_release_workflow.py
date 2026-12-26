@@ -11,8 +11,23 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
+
+if __package__:
+    from . import test_ci_workflow as guards
+else:
+    import test_ci_workflow as guards
+
+OCI_LABELS = {
+    'org.opencontainers.image.title': 'Solen',
+    'org.opencontainers.image.description': 'Lightweight self-hosted AI messaging bot daemon (solend) and CLI (solen)',
+    'org.opencontainers.image.source': 'https://github.com/ZhaoJun233/solen',
+    'org.opencontainers.image.licenses': 'MIT OR Apache-2.0',
+}
+PACKAGES = ['solen-static-x86_64', 'solen-static-aarch64']
+CHECKSUMS = 'solen-release-checksums'
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -65,22 +80,6 @@ def mapping_block(lines, header, indent):
     return body
 
 
-def direct_mapping(lines, indent):
-    result = {}
-    for line in lines:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if indent_of(line) != indent:
-            continue
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            continue
-        key, sep, value = stripped.partition(":")
-        if sep:
-            result[key.strip()] = value.strip()
-    return result
-
-
 def parse_jobs(lines):
     body = mapping_block(lines, "jobs:", 0)
     jobs = {}
@@ -96,51 +95,15 @@ def parse_jobs(lines):
 
 
 def job_properties(job_lines):
-    return direct_mapping(job_lines, 4)
+    return guards.parse_yaml(textwrap.dedent('\n'.join(job_lines)))
 
 
 def job_permissions(job_lines):
-    return direct_mapping(mapping_block(job_lines, "    permissions:", 4), 6)
-
-
-def step_blocks(job_lines):
-    steps = []
-    current = None
-    for line in job_lines:
-        if re.match(r"^      - ", line):
-            if current is not None:
-                steps.append(current)
-            current = ["        " + line[8:]]
-        elif current is not None and (not line.strip() or indent_of(line) >= 8):
-            current.append(line)
-    if current is not None:
-        steps.append(current)
-    return steps
-
-
-def parse_step(step_lines):
-    props = {}
-    current = None
-    for line in step_lines:
-        if not line.strip():
-            continue
-        if indent_of(line) == 8:
-            key, sep, value = line.strip().partition(":")
-            if not sep:
-                continue
-            current = key.strip()
-            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
-            props[current] = value if value else []
-        elif current is not None and isinstance(props.get(current), list):
-            props[current].append(line.strip())
-    for key, value in list(props.items()):
-        if isinstance(value, list):
-            props[key] = "\n".join(item for item in value if item)
-    return props
+    return job_properties(job_lines)['permissions']
 
 
 def job_steps(job_lines):
-    return [parse_step(block) for block in step_blocks(job_lines)]
+    return job_properties(job_lines)['steps']
 
 
 def action_refs(text):
@@ -177,14 +140,14 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("tags:", events["push"])
         self.assertIn("- 'v*'", events["push"])
         self.assertEqual(events["workflow_dispatch"], [])
-        self.assertEqual(direct_mapping(mapping_block(self.lines, "permissions:", 0), 2),
-                         {"contents": "read"})
+        self.assertEqual(guards.parse_workflow(self.raw)['permissions'], {})
         self.assertNotIn("continue-on-error", self.raw)
 
     def test_job_permissions_are_least_privilege(self):
         self.assertEqual(set(self.jobs),
                          {"validate", "build-static", "publish-release", "verify-ghcr",
-                          "publish-ghcr", "ghcr-manifest"})
+                          "publish-ghcr", "ghcr-manifest", "verify-release-bundle"})
+        self.assertEqual(job_permissions(self.jobs['verify-release-bundle']), {})
         self.assertEqual(job_permissions(self.jobs["validate"]),
                          {"contents": "read", "actions": "read"})
         self.assertEqual(job_permissions(self.jobs["build-static"]), {"contents": "read"})
@@ -212,6 +175,28 @@ class ReleaseWorkflowContract(unittest.TestCase):
         for job_name in ("publish-release", "publish-ghcr", "ghcr-manifest"):
             self.assertNotIn("workflow_dispatch", "\n".join(self.jobs[job_name]))
         self.assertEqual(self.raw.count("gh release create"), 1)
+
+    def test_bundle_failure_blocks_every_writer(self):
+        jobs = guards.parse_workflow(self.raw)['jobs']
+        self.assertEqual(jobs['build-static']['needs'], 'validate')
+        self.assertEqual(jobs['verify-release-bundle']['needs'], ['validate', 'build-static'])
+        writers = {
+            'publish-ghcr': ['validate', 'verify-release-bundle'],
+            'ghcr-manifest': ['validate', 'publish-ghcr'],
+            'publish-release': ['validate', 'verify-release-bundle', 'ghcr-manifest'],
+        }
+        for name, needs in writers.items():
+            self.assertEqual(jobs[name]['needs'], needs)
+            self.assertEqual(jobs[name]['if'], PUSH_GUARD)
+            self.assertNotRegex('\n'.join(self.jobs[name]), r'(?i)always\s*\(')
+        for failed in (False, True):
+            succeeded = {'validate', 'build-static'}
+            if not failed:
+                succeeded.add('verify-release-bundle')
+            for name in writers:
+                if set(jobs[name]['needs']) <= succeeded:
+                    succeeded.add(name)
+            self.assertEqual(writers.keys() & succeeded, set() if failed else set(writers))
 
     def test_verify_ghcr_is_dispatch_only_without_packages_write(self):
         props = job_properties(self.jobs["verify-ghcr"])
@@ -385,17 +370,80 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("name: solen-static-${{ matrix.arch }}", raw)
         self.assertIn("path: dist/solen-${{ needs.validate.outputs.tag }}-linux-${{ matrix.arch }}-musl.tar.gz", raw)
 
+    def test_archive_validator_rejects_duplicate_members_and_bad_roots(self):
+        job = job_properties(self.jobs['build-static'])
+        cache, = guards.actions(job, guards.CACHE)
+        self.assertEqual(cache['with']['shared-key'], guards.MUSL_KEY)
+        self.assertEqual(cache['with']['save-if'],
+                         "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}")
+        self.assertNotIn('key', cache['with'])
+        marker = '''python3 - "$ARCH" "dist/${top}.tar.gz" "$top" <<'PY'\n'''
+        validator = guards.scripts(job).split(marker, 1)[1].split('\nPY', 1)[0]
+        files = ['solend', 'solen', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'config.example.toml']
+        for roots, extra, valid in [(['top'], [], True), (['top'], ['solen'], False),
+                                    ([], [], False), (['top', 'top'], [], False), (['top', 'other'], [], False)]:
+            with self.subTest(roots=roots, extra=extra), tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / 'test.tar.gz'
+                with tarfile.open(archive, 'w:gz') as tar:
+                    for root in roots:
+                        info = tarfile.TarInfo(root)
+                        info.type = tarfile.DIRTYPE
+                        tar.addfile(info)
+                    for name in files + extra:
+                        info = tarfile.TarInfo('top/' + name)
+                        info.mode = 0o755 if name in ('solen', 'solend') else 0o644
+                        tar.addfile(info)
+                result = subprocess.run([sys.executable, '-B', '-c', validator, 'x86_64', str(archive), 'top'],
+                                        capture_output=True, encoding='utf-8', timeout=30)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def assert_downloads(self, job, names):
+        downloads = guards.actions(job, 'actions/download-artifact')
+        self.assertCountEqual([s['with']['name'] for s in downloads], names)
+        for step in downloads:
+            self.assertEqual(step['with']['path'].rstrip('/'), 'dist')
+            self.assertNotIn('pattern', step['with'])
+            self.assertNotIn('if', step)
+            self.assertEqual(step['with'].get('digest-mismatch', 'error'), 'error')
+        body = guards.scripts(job)
+        self.assertIn('shopt -s dotglob nullglob', body)
+        self.assertIn('[[ ${#entries[@]} -eq ' + str(len(names)) + ' ]]', body)
+        self.assertIn('[[ -f $f && ! -L $f ]]', body)
+
+    def test_verify_release_bundle_and_readme_checksums(self):
+        job = job_properties(self.jobs['verify-release-bundle'])
+        self.assertEqual(job['name'], 'Verify static release bundle and checksums')
+        self.assertNotIn('if', job)
+        self.assert_downloads(job, PACKAGES)
+        body = guards.scripts(job)
+        for arch in ('x86_64', 'aarch64'):
+            self.assertIn('solen-${TAG}-linux-' + arch + '-musl.tar.gz', body)
+        generate = 'sha256sum "$x86" "$arm" > SHA256SUMS'
+        readme = '''awk -v asset="$f" '$2 == asset {print $1 "  " asset}' SHA256SUMS | sha256sum -c -'''
+        self.assertLess(body.index(generate), body.index('sha256sum -c SHA256SUMS'))
+        self.assertIn('[[ $(wc -l < SHA256SUMS) -eq 2 ]]', body)
+        self.assertIn("awk '{print $2}' SHA256SUMS | sort -u | wc -l) -eq 2", body)
+        self.assertIn('for f in "$x86" "$arm"; do\n  ' + readme, body)
+        self.assertLess(body.index('if name in seen:'), body.index('tar.extractall(tmp, filter="data")'))
+        upload, = guards.actions(job, 'actions/upload-artifact')
+        self.assertEqual(upload['with']['name'], CHECKSUMS)
+        self.assertEqual(upload['with']['path'], 'dist/SHA256SUMS')
+        self.assertEqual(upload['with']['retention-days'], '7')
+        self.assertNotIn('if', upload)
+
     def test_publish_release_requires_both_packages_and_unique_checksums(self):
-        raw = "\n".join(self.jobs["publish-release"])
-        props = job_properties(self.jobs["publish-release"])
-        self.assertEqual(props.get("needs"), "[validate, build-static, ghcr-manifest]")
-        self.assertIn("actions/download-artifact", raw)
-        self.assertIn("pattern: solen-static-*", raw)
+        props = job_properties(self.jobs['publish-release'])
+        self.assertEqual(props['needs'], ['validate', 'verify-release-bundle', 'ghcr-manifest'])
+        self.assert_downloads(props, PACKAGES + [CHECKSUMS])
+        raw = guards.scripts(props)
         self.assertIn('x86="solen-${TAG}-linux-x86_64-musl.tar.gz"', raw)
         self.assertIn('arm="solen-${TAG}-linux-aarch64-musl.tar.gz"', raw)
-        self.assertIn("[[ ! -e SHA256SUMS ]]", raw)
-        self.assertIn("sha256sum \"$x86\" \"$arm\" > SHA256SUMS", raw)
-        self.assertIn("sha256sum -c SHA256SUMS", raw)
+        compare = 'sha256sum "$x86" "$arm" | cmp - SHA256SUMS'
+        self.assertLess(raw.index(compare), raw.index('sha256sum -c SHA256SUMS'))
+        self.assertLess(raw.index('sha256sum -c SHA256SUMS'), raw.index('gh release create'))
+        self.assertNotRegex(raw, r'>\s*SHA256SUMS')
+        self.assertIn('--title "$TAG"', raw)
+        self.assertIn('--generate-notes', raw)
         self.assertIn('"dist/SHA256SUMS"', raw)
         self.assertIn('"dist/solen-${TAG}-linux-x86_64-musl.tar.gz"', raw)
         self.assertIn('"dist/solen-${TAG}-linux-aarch64-musl.tar.gz"', raw)
@@ -426,7 +474,10 @@ class ReleaseWorkflowContract(unittest.TestCase):
 
     def test_ghcr_builds_native_headless_digests_and_manifest(self):
         raw = self.assert_native_headless_matrix_and_verify("publish-ghcr")
-        self.assert_native_headless_matrix_and_verify("verify-ghcr")
+        verify = self.assert_native_headless_matrix_and_verify("verify-ghcr")
+        self.assertIn('''docker image inspect -f '{{json .Config.Labels}}' "$local_tag" | jq -e''', verify)
+        for key, value in OCI_LABELS.items():
+            self.assertIn(f'.["{key}"] == "{value}"', verify)
         self.assertIn("GHCR_IMAGE: ghcr.io/zhaojun233/solen", self.raw)
         self.assertIn("push-by-digest=true,name-canonical=true,push=true", raw)
         self.assertIn("--provenance=false --sbom=false", raw)
@@ -437,7 +488,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
 
         manifest = "\n".join(self.jobs["ghcr-manifest"])
         self.assertEqual(job_properties(self.jobs["ghcr-manifest"]).get("needs"),
-                         "[validate, build-static, publish-ghcr]")
+                         ['validate', 'publish-ghcr'])
         self.assertIn("pattern: ghcr-digest-*", manifest)
         self.assertIn("docker buildx imagetools create", manifest)
         self.assertIn('tags=(-t "${GHCR_IMAGE}:${TAG}")', manifest)
@@ -509,6 +560,10 @@ class DockerfileMultiArch(unittest.TestCase):
             self.assertIn('ENTRYPOINT ["/usr/local/bin/solend"]', runtime)
             self.assertIn("EXPOSE 18245", runtime)
             self.assertNotIn("/build/target", runtime)
+            labels = runtime[runtime.rindex('COPY '):runtime.index('ENTRYPOINT ')].replace('\\\n', ' ')
+            self.assertRegex(labels, r'(?m)^LABEL ')
+            self.assertCountEqual(re.findall(r'(org\.opencontainers\.image\.\w+)="([^"]*)"', labels),
+                                  OCI_LABELS.items())
 
     def test_variants_and_locked_base_digests_preserved(self):
         sources = self.stage("sources")
@@ -529,6 +584,8 @@ class DockerfileMultiArch(unittest.TestCase):
         ]
         for pin in expected_pins:
             self.assertIn(f"FROM {pin} AS ", self.raw)
+        self.assertEqual([line.split()[1] for line in self.lines if line.startswith('FROM ') and '@' in line],
+                         expected_pins)
         known_stages = set()
         for line in self.lines:
             if line.startswith("FROM ") and " AS " in line:
@@ -557,13 +614,17 @@ class CiWorkflowMultiArch(unittest.TestCase):
             self.assertIn(f"variant: {variant},", raw)
         self.assertIn("target: headless", raw)
         self.assertIn("target: web", raw)
-        self.assertIn("bash deploy/scripts/ci-smoke.sh ${{ matrix.variant }}", raw)
-        self.assertIn("--expect-reminders ${{ matrix.reminders }} --expect-web-ui ${{ matrix.web }}", raw)
+        self.assertIn('bash deploy/scripts/ci-smoke.sh "$MATRIX_VARIANT"', raw)
+        self.assertIn('--expect-reminders "$MATRIX_REMINDERS"', raw)
+        self.assertIn('--expect-web-ui "$MATRIX_WEB"', raw)
+        smoke, = [s for s in job_steps(deploy) if s.get('id') == 'smoke']
+        for key, value in [('VARIANT', 'matrix.variant'), ('WEB', 'toJSON(matrix.web)'),
+                           ('REMINDERS', 'toJSON(matrix.reminders)')]:
+            self.assertEqual(smoke['env']['MATRIX_' + key], '${{ ' + value + ' }}')
         self.assertIn("--expect-arch amd64", raw)
         self.assertEqual(len(job_steps(deploy)), 4)
         self.assertNotIn("continue-on-error", self.raw)
-        self.assertEqual(direct_mapping(mapping_block(self.lines, "permissions:", 0), 2),
-                         {"contents": "read"})
+        self.assertEqual(guards.parse_workflow(self.raw)['permissions'], {})
 
     def test_native_arm64_image_build_and_smoke_job(self):
         self.assertIn("deploy-arm64", self.jobs)
@@ -573,10 +634,12 @@ class CiWorkflowMultiArch(unittest.TestCase):
         raw = "\n".join(arm)
         self.assertIn("docker build --platform linux/arm64 --target headless -t solen:ci-smoke .", raw)
         self.assertIn("bash deploy/scripts/ci-smoke.sh default --expect-arch arm64", raw)
-        self.assertNotIn("permissions:", raw)
+        self.assertEqual(job_permissions(arm), {'contents': 'read'})
         checkout = [step for step in job_steps(arm) if "uses" in step]
         self.assertEqual(len(checkout), 1)
-        self.assertEqual(checkout[0]["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
+        pin = guards.action_pins(guards.workflows().values())['actions/checkout']
+        self.assertRegex(pin, r'^[0-9a-f]{40}$')
+        self.assertEqual(checkout[0]['uses'], 'actions/checkout@' + pin)
         for name, shas in action_refs(self.raw).items():
             self.assertEqual(len(shas), 1, f"{name} uses multiple SHAs: {shas}")
             self.assertRegex(f"{name}@{next(iter(shas))}", PINNED_ACTION)

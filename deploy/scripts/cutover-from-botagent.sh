@@ -153,5 +153,5 @@ if [[ $stage == cutover ]]; then
     [[ $(docker inspect --type container -f "{{.State.Status}}" "$cid") == running ]] || fail "Destination no longer running"
     require_legacy "$app" "$old_id" "$old_image" exited
 fi
-phase=done
+phase='done'
 echo "$release healthy: $rss KiB RSS"

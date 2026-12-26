@@ -7,11 +7,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -169,15 +168,16 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust MSRV (1.95.0) with ${{ matrix.target }}
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.95.0
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.runner }}-musl-1.95.0-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          shared-key: musl-1.95.0-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
       - name: Install Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -257,11 +257,11 @@ jobs:
           [[ $interp == 0 ]] || { echo "C probe has INTERP segments: $interp" >&2; exit 1; }
           dyn_rc=0
           dyn=$(readelf -d "$probe_dir/probe" 2>&1) || dyn_rc=$?
-          if (( dyn_rc != 0 )) && ! printf '%s\n' "$dyn" | grep -q 'There is no dynamic section'; then
+          if (( dyn_rc != 0 )) && ! grep -q 'There is no dynamic section' <<< "$dyn"; then
             echo "readelf -d failed on C probe (exit $dyn_rc)" >&2
             exit 1
           fi
-          if printf '%s\n' "$dyn" | grep -q '(NEEDED)'; then
+          if grep -q '(NEEDED)' <<< "$dyn"; then
             echo 'C probe has NEEDED entries' >&2
             exit 1
           fi
@@ -341,8 +341,12 @@ jobs:
           files = {}
           with tarfile.open(archive, "r:gz") as tar:
               members = tar.getmembers()
+          seen = set()
           for member in members:
               name = member.name.rstrip("/")
+              if name in seen:
+                  sys.exit(f"duplicate archive member: {name}")
+              seen.add(name)
               if name != top and not name.startswith(top + "/"):
                   sys.exit(f"archive member escapes top directory: {member.name}")
               relative = "" if name == top else name[len(top) + 1:]
@@ -353,6 +357,8 @@ jobs:
               if not member.isfile() or "/" in relative:
                   sys.exit(f"unexpected archive member: {member.name}")
               files[relative] = member.mode
+          if [m.name for m in members if m.isdir()] != [top]:
+              sys.exit(f"expected exactly one top directory: {top}")
           if set(files) != expected:
               sys.exit(f"archive members mismatch: {sorted(files)}")
           for binary in ("solend", "solen"):
@@ -362,28 +368,31 @@ jobs:
           PY
 
       - name: Upload static archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solen-static-${{ matrix.arch }}
           path: dist/solen-${{ needs.validate.outputs.tag }}-linux-${{ matrix.arch }}-musl.tar.gz
           if-no-files-found: error
           retention-days: 7
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [validate, build-static, ghcr-manifest]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  verify-release-bundle:
+    name: Verify static release bundle and checksums
+    needs: [validate, build-static]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
+    permissions: {}
+    timeout-minutes: 10
     steps:
-      - name: Download verified static archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download x86_64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: solen-static-*
-          path: dist
-          merge-multiple: true
+          name: solen-static-x86_64
+          path: dist/
+
+      - name: Download aarch64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solen-static-aarch64
+          path: dist/
 
       - name: Generate and verify unique SHA256SUMS
         env:
@@ -393,13 +402,101 @@ jobs:
           cd dist
           x86="solen-${TAG}-linux-x86_64-musl.tar.gz"
           arm="solen-${TAG}-linux-aarch64-musl.tar.gz"
-          [[ -z $(find . -mindepth 1 -maxdepth 1 -type d -print -quit) ]] || { echo 'unexpected directory in dist' >&2; exit 1; }
-          [[ ! -e SHA256SUMS ]] || { echo 'SHA256SUMS already exists' >&2; exit 1; }
-          actual=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
-          expected=$(printf '%s\n' "$arm" "$x86" | sort)
-          [[ $actual == "$expected" ]] || { echo "unexpected release inputs: $actual" >&2; exit 1; }
+          shopt -s dotglob nullglob
+          entries=(*)
+          [[ ${#entries[@]} -eq 2 ]] || { echo 'expected exactly two archives' >&2; exit 1; }
+          for f in "$x86" "$arm"; do
+            [[ -f $f && ! -L $f ]] || { echo "invalid archive: $f" >&2; exit 1; }
+          done
           sha256sum "$x86" "$arm" > SHA256SUMS
-          cat SHA256SUMS
+          [[ $(wc -l < SHA256SUMS) -eq 2 ]]
+          [[ $(awk '{print $2}' SHA256SUMS | sort -u | wc -l) -eq 2 ]]
+          sha256sum -c SHA256SUMS
+          for f in "$x86" "$arm"; do
+            awk -v asset="$f" '$2 == asset {print $1 "  " asset}' SHA256SUMS | sha256sum -c -
+          done
+          python3 - "$x86" "$arm" <<'PY'
+          from pathlib import Path
+          import sys
+          import tarfile
+          import tempfile
+
+          expected = {"solend", "solen", "config.example.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"}
+          for archive in sys.argv[1:]:
+              top = archive.removesuffix(".tar.gz")
+              paths = {f"{top}/{name}" for name in expected}
+              seen = set()
+              with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r:gz") as tar:
+                  for member in tar:
+                      name = member.name
+                      if name in seen:
+                          sys.exit(f"duplicate archive member: {name}")
+                      seen.add(name)
+                      if name == top and member.isdir():
+                          continue
+                      if name not in paths or not member.isfile():
+                          sys.exit(f"unexpected archive member: {name}")
+                  if seen != paths | {top}:
+                      sys.exit(f"incomplete archive: {archive}")
+                  tar.extractall(tmp, filter="data")
+                  root = Path(tmp) / top
+                  if list(Path(tmp).iterdir()) != [root] or {p.name for p in root.iterdir() if p.is_file()} != expected:
+                      sys.exit(f"unexpected extracted layout: {archive}")
+                  for binary in ("solend", "solen"):
+                      if not (root / binary).stat().st_mode & 0o111:
+                          sys.exit(f"binary is not executable: {binary}")
+          PY
+
+      - name: Upload verified checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: solen-release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [validate, verify-release-bundle, ghcr-manifest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download x86_64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solen-static-x86_64
+          path: dist/
+
+      - name: Download aarch64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solen-static-aarch64
+          path: dist/
+
+      - name: Download verified checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solen-release-checksums
+          path: dist/
+
+      - name: Verify complete checksum coverage
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          x86="solen-${TAG}-linux-x86_64-musl.tar.gz"
+          arm="solen-${TAG}-linux-aarch64-musl.tar.gz"
+          shopt -s dotglob nullglob
+          entries=(*)
+          [[ ${#entries[@]} -eq 3 ]] || { echo 'expected exactly three release files' >&2; exit 1; }
+          for f in "$x86" "$arm" SHA256SUMS; do
+            [[ -f $f && ! -L $f ]] || { echo "invalid release file: $f" >&2; exit 1; }
+          done
+          sha256sum "$x86" "$arm" | cmp - SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Create GitHub Release with static archives and checksums
@@ -459,7 +556,12 @@ jobs:
         run: |
           set -euo pipefail
           local_tag="solen-release-ci:${ARCH}"
-          docker buildx build --platform "$PLATFORM" --target headless --load --tag "$local_tag" .
+          docker buildx build --platform "$PLATFORM" --target headless --load --tag "$local_tag" --provenance=false --sbom=false .
+          docker image inspect -f '{{json .Config.Labels}}' "$local_tag" | jq -e '
+            .["org.opencontainers.image.title"] == "Solen" and
+            .["org.opencontainers.image.description"] == "Lightweight self-hosted AI messaging bot daemon (solend) and CLI (solen)" and
+            .["org.opencontainers.image.source"] == "https://github.com/ZhaoJun233/solen" and
+            .["org.opencontainers.image.licenses"] == "MIT OR Apache-2.0"'
           identity=$(docker image inspect -f "{{.Config.User}} {{.Os}}/{{.Architecture}}" "$local_tag")
           [[ $identity == "65532:65532 ${PLATFORM}" ]] || { echo "unexpected image identity: $identity" >&2; exit 1; }
           size=$(docker image inspect -f "{{.Size}}" "$local_tag")
@@ -473,7 +575,7 @@ jobs:
 
   publish-ghcr:
     name: Build and publish headless GHCR image (${{ matrix.arch }})
-    needs: validate
+    needs: [validate, verify-release-bundle]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
@@ -556,7 +658,7 @@ jobs:
           echo "GHCR_PUSHED arch=$ARCH digest=$digest"
 
       - name: Upload pushed image digest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ghcr-digest-${{ matrix.arch }}
           path: build/digest-${{ matrix.arch }}.txt
@@ -565,7 +667,7 @@ jobs:
 
   ghcr-manifest:
     name: Publish multi-architecture GHCR manifest
-    needs: [validate, build-static, publish-ghcr]
+    needs: [validate, publish-ghcr]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -585,7 +687,7 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
 
       - name: Download per-architecture image digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ghcr-digest-*
           path: digests

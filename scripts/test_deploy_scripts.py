@@ -10,18 +10,65 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "deploy/scripts"
 WINDOWS = os.name == "nt"
-BASH = (Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
-        if WINDOWS else shutil.which("bash"))
+
+
+def find_bash(windows=WINDOWS):
+    if not windows:
+        bash = shutil.which("bash")
+        if bash:
+            return Path(bash)
+        raise RuntimeError("Deployment tests require bash on PATH")
+
+    git = shutil.which("git.exe")
+    if git:
+        # PATH may point to the WSL launcher, which cannot run the Windows fixtures.
+        for parent in Path(git).resolve().parents:
+            for relative in ("bin/bash.exe", "usr/bin/bash.exe"):
+                candidate = (parent / relative).resolve()
+                if candidate.parent.name.casefold() == "system32":
+                    continue
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return candidate
+    raise RuntimeError("Deployment tests require Git for Windows with executable Git Bash near git.exe")
+
+
+BASH = find_bash()
 PREP = "prepare-solen-host.sh"
 CUT = "cutover-from-botagent.sh"
 BACK = "rollback-to-botagent.sh"
 OLD = f"{3:064d}"
 NEW = f"{1:064d}"
+
+
+class BashDiscovery(unittest.TestCase):
+    def test_missing_tools(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows), patch.object(shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "[Bb]ash"):
+                    find_bash(windows)
+
+    def test_windows_searches_above_nested_git_without_path_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            git = root / "mingw64/bin/git.exe"
+            bash = root / "usr/bin/bash.exe"
+            bash.parent.mkdir(parents=True)
+            bash.touch(mode=0o755)
+            bash.chmod(0o755)
+            with patch.object(shutil, "which", return_value=str(git)) as lookup:
+                self.assertEqual(find_bash(True), bash)
+                lookup.assert_called_once_with("git.exe")
+
+    def test_bash_rejects_invalid_syntax(self):
+        result = subprocess.run([BASH, "-n", "-c", "if then"], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+
 
 class Smoke(unittest.TestCase):
     def test_capabilities(self):

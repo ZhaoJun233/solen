@@ -8,11 +8,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,6 +21,8 @@ jobs:
     name: Format, Clippy, Layer Guard & Tests (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -37,15 +38,16 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust MSRV (1.95.0)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ubuntu-glibc-1.95.0-${{ matrix.variant }}-${{ hashFiles('Cargo.lock') }}
+          shared-key: ubuntu-glibc-1.95.0-${{ matrix.variant }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -53,16 +55,19 @@ jobs:
           python-version: "3.12"
 
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
 
       - name: Enforce Solen crate layer and file length guards
         run: |
+          set -euo pipefail
           python3 -B scripts/check-crate-layers.py
           python3 -B scripts/check-file-length.py
-          python3 -B -m unittest discover -v -s scripts -p 'test_*.py'
 
       - name: Validate brand SVG and JSON config files
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import json, pathlib, xml.etree.ElementTree as ET
           root = pathlib.Path(".")
@@ -76,34 +81,141 @@ jobs:
 
       - name: Install Node for opt-in builds
         if: matrix.web
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.22.2'
           package-manager-cache: false
       - name: Require real web assets
         if: matrix.web
         run: |
+          set -euo pipefail
           if cargo check --locked -p solen_server --features web-ui > missing.log 2>&1; then exit 1; fi
           grep -F 'missing web dist directory' missing.log
           cd frontend
           npm ci --no-audit --replace-registry-host=always
           npm run build
       - name: Check feature graph and run locked offline gates
+        env:
+          MATRIX_WEB: ${{ toJSON(matrix.web) }}
+          MATRIX_FLAGS: ${{ matrix.flags }}
         run: |
+          set -euo pipefail
+          read -r -a cargo_flags <<< "$MATRIX_FLAGS"
           cargo fetch --locked
-          cargo tree --workspace --locked --offline -e features -f '{p} {f}' ${{ matrix.flags }} > features.txt
-          if [[ '${{ matrix.web }}' == true ]]; then
+          cargo tree --workspace --locked --offline -e features -f '{p} {f}' "${cargo_flags[@]}" > features.txt
+          if [[ "$MATRIX_WEB" == true ]]; then
             grep -F web-ui features.txt
           elif grep -F web-ui features.txt; then
             exit 1
           fi
-          cargo clippy --workspace --all-targets --locked --offline ${{ matrix.flags }} -- -D warnings
-          cargo test --workspace --locked --offline ${{ matrix.flags }}
+          cargo clippy --workspace --all-targets --locked --offline "${cargo_flags[@]}" -- -D warnings
+          cargo test --workspace --locked --offline "${cargo_flags[@]}"
+
+  rust-windows:
+    name: Windows Rust Clippy, Tests & Script Guards (default)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV (1.95.0)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.95.0
+          components: clippy
+
+      - name: Restore Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-msvc-1.95.0-default
+          save-if: 'false'
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify MSVC, build tools and relative NTFS symlinks
+        id: preflight
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $compilers = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\cl.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $compilers) { throw 'MSVC x64 cl.exe not found' }
+          $compiler = @($compilers)[0]
+          & $compiler /?
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $drive = [IO.DriveInfo]::new('C:\')
+          if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { throw 'Local NTFS volume required' }
+          $temp = New-Item -ItemType Directory -Path "C:\st-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $target = New-Item -ItemType File -Path (Join-Path $temp.FullName 'target.txt')
+          $link = [IO.File]::CreateSymbolicLink((Join-Path $temp.FullName 'link.txt'), $target.Name)
+          $resolved = Resolve-Path -LiteralPath $link.FullName
+          if ([IO.File]::ResolveLinkTarget($resolved.Path, $true).FullName -ne $target.FullName) {
+            throw 'Relative symlink did not resolve to the expected file'
+          }
+          Remove-Item -LiteralPath $link.FullName, $target.FullName
+          "temp=$($temp.FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Fetch locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline Clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline workspace tests
+        shell: pwsh
+        env:
+          TEMP: ${{ steps.preflight.outputs.temp }}
+          TMP: ${{ steps.preflight.outputs.temp }}
+          TMPDIR: ${{ steps.preflight.outputs.temp }}
+          RUST_TEST_THREADS: '2'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --workspace --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run script guards and unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B scripts/check-crate-layers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/check-file-length.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/check-public-repo-hygiene.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -v -s scripts -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   frontend:
     name: Frontend Typecheck, Unit, Build & OpenAPI Drift
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,13 +227,20 @@ jobs:
         with:
           node-version: '22.22.2'
           package-manager-cache: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.95.0
+
+      - name: Restore web Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ubuntu-glibc-1.95.0-web
+          save-if: 'false'
 
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: |
+          set -euo pipefail
           npm ci --replace-registry-host=always
           npm audit --omit=dev --audit-level=high
           npm sbom --sbom-format=cyclonedx > "$RUNNER_TEMP/sbom.json"
@@ -139,25 +258,33 @@ jobs:
 
       - name: Run Vue / TypeScript strict typecheck
         working-directory: frontend
-        run: npm run typecheck
+        run: |
+          set -euo pipefail
+          npm run typecheck
 
       - name: Run frontend unit tests
         working-directory: frontend
-        run: npm run test:unit
+        run: |
+          set -euo pipefail
+          npm run test:unit
 
       - name: Build assets, manifest and enforce gzip budget
         working-directory: frontend
         run: |
+          set -euo pipefail
           npm run build
           sha256sum dist/assets-manifest.sha256
 
       - name: Verify zero OpenAPI schema drift
         working-directory: frontend
-        run: npm run check:openapi
+        run: |
+          set -euo pipefail
+          npm run check:openapi
 
       - name: Rebuild from warm cache and compare every asset
         working-directory: frontend
         run: |
+          set -euo pipefail
           npm run check:budget
           sha256sum dist/assets-manifest.sha256 > "$RUNNER_TEMP/manifest.sha256"
           rm -rf -- dist
@@ -168,6 +295,7 @@ jobs:
           (cd dist && sha256sum -c assets-manifest.sha256)
       - name: Exercise CSP and axe against a synthetic solend
         run: |
+          set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p solen_server --features web-ui
           cd frontend && npm run test:e2e
@@ -176,6 +304,8 @@ jobs:
     name: Repository Automation & Lint Floor Contract
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,21 +313,35 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust MSRV (1.95.0)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.95.0
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check repository guards and script tests
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-crate-layers.py
+          python3 -B scripts/check-file-length.py
+          python3 -B scripts/check-public-repo-hygiene.py
+          python3 -B -m unittest discover -v -s scripts -p 'test_*.py'
 
       - name: Validate repository contract, clippy rules, message guard, test-only features & lint floor
         uses: AsterCommunity/aster-automation@4d98c24422333f2d1044f3a2b7b5fc57d43b13d0 # v0.1.8
         with:
           mode: validate-repository
-          token: ${{ secrets.GITHUB_TOKEN }}
           config-path: .github/aster-automation.json
 
   audit:
     name: Dependency Policy (cargo-deny)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -205,20 +349,61 @@ jobs:
           persist-credentials: false
 
       - name: Run cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check --hide-inclusion-graph
 
       - name: Audit optional web dependencies
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           arguments: --features solen_server/web-ui
           command: check --hide-inclusion-graph
+
+  workflow-lint:
+    name: Workflow & Shell Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify actionlint and ShellCheck
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir actionlint shellcheck
+          curl -fSL --retry 3 --retry-delay 2 -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fSL --retry 3 --retry-delay 2 -o shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          echo '28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  shellcheck.tar.xz' | sha256sum -c -
+          tar -xzf actionlint.tar.gz -C actionlint actionlint
+          tar -xJf shellcheck.tar.xz -C shellcheck --strip-components=1 shellcheck-v0.12.0/shellcheck
+
+      - name: Lint workflows and deployment scripts
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/shellcheck/shellcheck" --version
+          "$RUNNER_TEMP/actionlint/actionlint" -shellcheck "$RUNNER_TEMP/shellcheck/shellcheck" -color
+          "$RUNNER_TEMP/shellcheck/shellcheck" -x -P deploy/scripts -S warning \
+            deploy/scripts/ci-smoke.sh \
+            deploy/scripts/musl-smoke.sh \
+            deploy/scripts/prepare-solen-host.sh \
+            deploy/scripts/cutover-from-botagent.sh \
+            deploy/scripts/rollback-to-botagent.sh
+          "$RUNNER_TEMP/shellcheck/shellcheck" -S warning -e SC2034 deploy/scripts/common.sh
 
   deploy:
     name: linux-x64 distroless (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -238,49 +423,71 @@ jobs:
           persist-credentials: false
       - name: Verify deployment contracts and Compose template
         run: |
+          set -euo pipefail
           for script in deploy/scripts/*.sh; do bash -n "$script"; done
-          python3 scripts/test_deploy_scripts.py
-          SOLEN_CONTROL_TOKEN=$(openssl rand -hex 32) docker compose -f deploy/docker-compose.solen.yml config --quiet
+          python3 -B -m unittest discover -v -s scripts -p 'test_deploy_scripts.py'
+          SOLEN_CONTROL_TOKEN="$(openssl rand -hex 32)"
+          export SOLEN_CONTROL_TOKEN
+          docker compose -f deploy/docker-compose.solen.yml config --quiet
+          docker compose --profile init -f docker-compose.yml config --quiet
       - name: Build locked release
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_REMINDERS: ${{ toJSON(matrix.reminders) }}
+          MATRIX_WEB: ${{ toJSON(matrix.web) }}
         run: |
+          set -euo pipefail
           flags=()
-          if [[ '${{ matrix.reminders }}' == false ]]; then
+          if [[ "$MATRIX_REMINDERS" == false ]]; then
             flags+=(--build-arg SOLEN_CARGO_FLAGS=--no-default-features)
           fi
-          docker build --platform linux/amd64 --target ${{ matrix.target }} -t solen:ci-smoke "${flags[@]}" .
-          if [[ '${{ matrix.web }}' == true ]]; then
+          docker build --platform linux/amd64 --target "$MATRIX_TARGET" -t solen:ci-smoke "${flags[@]}" .
+          if [[ "$MATRIX_WEB" == true ]]; then
             docker build --platform linux/amd64 --target manifest --output "type=local,dest=$RUNNER_TEMP/ui" .
           fi
       - name: Verify image, control plane, probes and idle RSS
         id: smoke
         env:
           SOLEN_MANIFEST: ${{ runner.temp }}/ui/assets-manifest.sha256
-        run: >-
-          bash deploy/scripts/ci-smoke.sh ${{ matrix.variant }}
-          --expect-reminders ${{ matrix.reminders }} --expect-web-ui ${{ matrix.web }}
-          --expect-arch amd64
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          MATRIX_REMINDERS: ${{ toJSON(matrix.reminders) }}
+          MATRIX_WEB: ${{ toJSON(matrix.web) }}
+        run: |
+          set -euo pipefail
+          bash deploy/scripts/ci-smoke.sh "$MATRIX_VARIANT" \
+            --expect-reminders "$MATRIX_REMINDERS" --expect-web-ui "$MATRIX_WEB" \
+            --expect-arch amd64
 
   deploy-arm64:
     name: linux-arm64 distroless (default)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build locked headless arm64 release
-        run: docker build --platform linux/arm64 --target headless -t solen:ci-smoke .
+        run: |
+          set -euo pipefail
+          docker build --platform linux/arm64 --target headless -t solen:ci-smoke .
       - name: Verify arm64 image, control plane, probes and idle RSS
-        run: bash deploy/scripts/ci-smoke.sh default --expect-arch arm64
+        run: |
+          set -euo pipefail
+          bash deploy/scripts/ci-smoke.sh default --expect-arch arm64
 
   ledger:
     needs: deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     steps:
       - name: Compare web and headless releases
         env:
           RESULTS: ${{ toJSON(needs.deploy.outputs) }}
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ['RESULTS'])

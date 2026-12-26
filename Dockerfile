@@ -62,6 +62,10 @@ RUN --network=none RUSTFLAGS='-C target-feature=+crt-static' cargo build --targe
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS web
 COPY --from=web-builder /rootfs/ /
 COPY --from=web-builder /out/solend /out/solen /usr/local/bin/
+LABEL org.opencontainers.image.title="Solen" \
+      org.opencontainers.image.description="Lightweight self-hosted AI messaging bot daemon (solend) and CLI (solen)" \
+      org.opencontainers.image.source="https://github.com/ZhaoJun233/solen" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
     SOLEN_PORT=18245 TZ=Asia/Shanghai
 USER 65532:65532
@@ -75,6 +79,10 @@ ENTRYPOINT ["/usr/local/bin/solend"]
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS headless
 COPY --from=headless-builder /rootfs/ /
 COPY --from=headless-builder /out/solend /out/solen /usr/local/bin/
+LABEL org.opencontainers.image.title="Solen" \
+      org.opencontainers.image.description="Lightweight self-hosted AI messaging bot daemon (solend) and CLI (solen)" \
+      org.opencontainers.image.source="https://github.com/ZhaoJun233/solen" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 ENV SOLEN_DATA_DIR=/data SOLEN_CONFIG=/etc/solen/config.toml SOLEN_BIND_HOST=0.0.0.0 \
     SOLEN_PORT=18245 TZ=Asia/Shanghai
 USER 65532:65532

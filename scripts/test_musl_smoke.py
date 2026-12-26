@@ -12,6 +12,11 @@ import tempfile
 import time
 import unittest
 
+if __package__:
+    from . import test_ci_workflow as guards
+else:
+    import test_ci_workflow as guards
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "deploy/scripts"
 WORKFLOW = ROOT / ".github/workflows/release-dryrun.yml"
@@ -107,12 +112,29 @@ class ReleaseDryRunWorkflow(unittest.TestCase):
             self.assertNotIn(f"{trigger}:", events)
 
     def test_read_only_permissions_and_no_continue_on_error(self):
-        permissions = [line.strip() for line in top_level_block(self.lines, "permissions")]
-        self.assertEqual(permissions, ["contents: read"])
+        doc = guards.parse_workflow(guards.read_yaml(WORKFLOW))
+        self.assertEqual(doc['permissions'], {})
+        self.assertEqual(doc['concurrency'], guards.CONCURRENCY['release-dryrun'])
+        job = doc['jobs']['musl-static']
+        self.assertEqual(job['permissions'], {'contents': 'read'})
+        cache, = guards.actions(job, guards.CACHE)
+        self.assertEqual(cache['with']['shared-key'], guards.MUSL_KEY)
+        self.assertEqual(cache['with']['save-if'], 'false')
+        self.assertNotIn('key', cache['with'])
         self.assertNotIn("continue-on-error", self.raw)
         self.assertNotRegex(self.raw, r"(?m)^\s*\w+:\s*write\s*$")
 
     def test_all_actions_pinned_to_matching_sha(self):
+        docs = guards.workflows()
+        pins = guards.action_pins(docs.values())
+        job = docs['release-dryrun']['jobs']['musl-static']
+        for action, sha, comment in (
+            (guards.CACHE, 'd1527c8f67ef9af357290475d4af4b0fab8f12e0', '# v2.9.3'),
+            ('actions/upload-artifact', 'cf430e030ddbb5b0abf93d22962f4752f3646cd9', '# v7.0.2'),
+        ):
+            step, = guards.actions(job, action)
+            self.assertEqual(step['uses'].comment, comment)
+            self.assertEqual(pins[action.lower()], sha)
         refs = action_refs(self.raw)
         self.assertGreaterEqual(len(refs), 5)
         self.assertIn("actions/upload-artifact", refs)

@@ -107,7 +107,7 @@ check_static() {
     (( interp == 0 )) || die "$label: expected 0 INTERP segments, found $interp"
 
     dyn=$(readelf -d "$path" 2>&1) || dyn_rc=$?
-    if (( dyn_rc != 0 )) && ! printf '%s\n' "$dyn" | grep -q 'There is no dynamic section'; then
+    if (( dyn_rc != 0 )) && ! grep -q 'There is no dynamic section' <<< "$dyn"; then
         die "$label: readelf -d failed (exit $dyn_rc)"
     fi
     needed=$(printf '%s\n' "$dyn" | awk '/\(NEEDED\)/ { n++ } END { print n + 0 }')

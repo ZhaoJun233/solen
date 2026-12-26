@@ -13,25 +13,44 @@ on:
     types: [completed]
 
 concurrency:
-  group: ci-diagnostics-${{ github.event.workflow_run.head_sha }}
+  group: ci-diagnostics-${{ github.event_name }}-${{ github.event.workflow_run.head_sha || github.run_id }}
   cancel-in-progress: false
 
-permissions:
-  actions: read
-  checks: write
-  contents: read
-  issues: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   summarize:
     name: Update PR gate and diagnostics
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: write
+      contents: read
+      issues: write
+      pull-requests: write
     steps:
+      - name: Validate manual CI run
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_RUN_ID: ${{ inputs.workflow_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$WORKFLOW_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Manual diagnostics require main and a positive workflow run ID.' >&2
+            exit 1
+          fi
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WORKFLOW_RUN_ID")"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg id "$WORKFLOW_RUN_ID" '
+            .repository.full_name == $repo and (.id | tostring) == $id and
+            .name == "CI" and .path == ".github/workflows/ci.yml"
+          ' <<< "$run" > /dev/null
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Reconcile diagnostics
