@@ -16,6 +16,8 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "control_api/models.rs"]
+mod models;
 #[path = "control_api/reload_env.rs"]
 mod reload_env;
 
@@ -170,7 +172,7 @@ async fn seed(storage: &SolenStorage) {
 async fn conversations_keyset_patch_clear_and_fact_scope() {
     let dir = TempDir::new().expect("tmp");
     let server = prepare_server_with_config_path(
-        &config(&dir),
+        &models::routed_config(&dir, "https://example.com"),
         Arc::new(SystemClock),
         options(Some(TOKEN)),
         None,

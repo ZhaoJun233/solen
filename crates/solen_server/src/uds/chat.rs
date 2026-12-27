@@ -9,8 +9,8 @@ use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::policy::{ChatVisibility, PrincipalRole};
 use solen_core::ports::{
-    AccessRuleRepo, InboundMessage, LocalIpcChatCode, LocalIpcChatRequest, LocalIpcChatResponse,
-    LocalIpcErrorResponse, LocalIpcResponse,
+    AccessRuleRepo, InboundMessage, LlmProviderPort, LocalIpcChatCode, LocalIpcChatRequest,
+    LocalIpcChatResponse, LocalIpcErrorResponse, LocalIpcResponse,
 };
 use solen_engine::TurnOutcome;
 use tokio_util::sync::CancellationToken;
@@ -40,7 +40,7 @@ pub(super) async fn handle_chat(
         }
     };
     if let Some(alias) = &request.model_alias
-        && !state.config.models.contains_key(alias)
+        && !state.providers.has_model_alias(alias)
     {
         return protocol_error(
             "unknown_model_alias",
@@ -211,12 +211,17 @@ async fn run_engine_turn(
             Some("policy_denied"),
             Some(reason),
         ),
-        Ok(Err(err)) => chat_response(
-            LocalIpcChatCode::InternalError,
-            trace_id,
-            Some(err.kind().as_str()),
-            Some("engine turn failed"),
-        ),
+        Ok(Err(err)) => {
+            if let Some(reason) = err.chat_rejection() {
+                return protocol_error(reason.as_str(), reason.safe_user_message(), trace_id);
+            }
+            chat_response(
+                LocalIpcChatCode::InternalError,
+                trace_id,
+                Some(err.kind().as_str()),
+                Some("engine turn failed"),
+            )
+        }
         Ok(Ok(outcome)) => map_turn_outcome(outcome, trace_id),
     }
 }
@@ -261,7 +266,7 @@ fn build_inbound(
         format!("local-uds-{}-{request_id}", key.as_str())
     } else {
         let seq = state.event_seq.fetch_add(1, Ordering::AcqRel);
-        format!("local-uds-{}-{seq}", std::process::id())
+        format!("local-uds-{}-{seq}", state.instance_id)
     };
     InboundMessage {
         channel: ChannelKind::Local,
@@ -279,10 +284,37 @@ fn build_inbound(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn incomplete_ordinary_receipts_do_not_expose_reply_text() {
+    use solen_core::ports::DeliveryStatus;
+    for status in [DeliveryStatus::PartialDelivered, DeliveryStatus::Uncertain] {
+        let response = map_turn_outcome(
+            TurnOutcome::Replied {
+                status,
+                reply_text: "synthetic".into(),
+                outbound_message_id: None,
+                provider_id: "mock".into(),
+            },
+            "trace".into(),
+        );
+        assert!(matches!(response, LocalIpcResponse::Chat(chat)
+            if chat.code == LocalIpcChatCode::InternalError && chat.reply.is_none()
+                && chat.error_code.as_deref() == Some("delivery_incomplete")
+                && chat.detail.as_deref() == Some(status.as_str())));
+    }
+}
+
 fn map_turn_outcome(outcome: TurnOutcome, trace_id: String) -> LocalIpcResponse {
     // Receipts come solely from the supervisor's per-request TurnOutcome; the shared production
     // LocalChannel delivery history is never consulted, so concurrent sessions cannot cross-talk.
     match outcome {
+        TurnOutcome::Replied { status, .. } if !status.is_complete() => chat_response(
+            LocalIpcChatCode::InternalError,
+            trace_id,
+            Some("delivery_incomplete"),
+            Some(status.as_str()),
+        ),
         TurnOutcome::Replied { reply_text, .. } => {
             LocalIpcResponse::Chat(LocalIpcChatResponse::replied(reply_text, trace_id))
         }

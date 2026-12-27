@@ -106,6 +106,9 @@ curl -fsS http://127.0.0.1:18245/readyz > /dev/null
 - `solen chat` requires an upstream LLM provider: pass `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` to `solen init` and export `LLM_API_KEY`. Without a provider, `init`, `doctor`, `status`, `rbac`, and `backup` still work.
 - Online `solen doctor`, `backup`, and `chat` use the Linux UDS socket `<data_dir>/run/solen.sock` (mode `0700`/`0600`, same-UID `SO_PEERCRED`). Online `solen rbac` talks to the loopback HTTP control plane (`/api/v1/access-rules`) using `SOLEN_CONTROL_TOKEN`. On Windows or non-Linux hosts the UDS path is unavailable; use `solen chat --standalone` for the explicit offline zero-tool single-process mode.
 
+- `solen chat --message` writes a complete normal reply to stdout and exits 0 only on success. Rejection, timeout, backpressure, cancellation, internal error, safety fallback, incomplete delivery, duplicate input and suppression produce a diagnostic on stderr and a nonzero exit code. Do not automatically retry duplicates. Interactive chat reports a failed turn and continues reading input.
+- Local CLI sessions cannot create reminders because they have no persistent push destination. Existing local reminders are retained and will not be replayed to the CLI. The scheduler can still claim and advance them on schedule. A run record does not prove delivery. List and cancel pending or recurring local reminders, then recreate any you need in a channel that can receive them.
+
 ### Path B — GHCR image + root `docker-compose.yml` (Linux + Docker)
 
 For chat, export LLM_API_KEY and substitute your provider URL and model. Replace the default init command in step 2 with this command.
@@ -128,10 +131,16 @@ docker compose up -d --wait
 docker compose exec solen solen doctor
 docker compose exec solen solen status
 docker compose exec solen solen rbac set --scope-key local:cli --principal-id cli-owner --role owner
-docker compose exec solen solen backup --output "/data/solen-backup-$(date +%s).db"
+name="solen-backup-$(date +%s).db"
+install -d -m 0700 "$HOME/solen-backups" &&
+docker compose exec solen solen backup --output "/backups/$name" &&
+docker compose cp "solen:/backups/$name" "$HOME/solen-backups/$name" &&
+chmod 0600 "$HOME/solen-backups/$name" &&
+sqlite3 -readonly "$HOME/solen-backups/$name" 'PRAGMA integrity_check;'
 # docker compose exec solen solen chat --message "hello solen"
 ```
 
+- Expect `ok` from the host SQLite CLI. Only the daemon mounts `solen-backups` at `/backups` (65532:65532, directory `0700`, files `0600`). Use a fresh name each time. Existing targets and paths under `/data` are rejected. The volume survives container replacement and `docker compose down`. `docker compose down -v` deletes the backup, data and config volumes. Keep a verified private copy off the volume.
 - The `solen` service is hardened (`user: 65532:65532`, `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, `mem_limit: 128m`), mounts the config volume `:ro`, and uses a project-scoped network isolated from any shared stack. See [deploy/README.md](deploy/README.md) for the legacy cutover template, systemd unit, and image build details.
 
 ## Build from Source
@@ -162,6 +171,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 - [Deployment & Compose Guide](deploy/README.md) — multi-arch image build, root `docker-compose.yml`, systemd unit, and legacy cutover scripts
 - [Optional Web UI Console](docs/web-ui.md) — screenshots, frontend stack, and `web-ui` build
 - [Legacy Migration Guide](docs/migration.md) — `solen migrate-from-botagent` (`v14..=v20`)
+- [Project decisions](docs/decisions.md) (Chinese)
 - [Brand & Visual Guide](docs/brand/BRAND-GUIDE.md)
 
 ## License

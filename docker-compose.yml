@@ -71,6 +71,8 @@ services:
     volumes:
       - solen-config:/etc/solen:ro
       - solen-data:/data
+      - solen-backups:/backups
 volumes:
   solen-config:
   solen-data:
+  solen-backups:

@@ -394,7 +394,78 @@ mod full_features {
             Some("group:10001")
         );
 
+        assert_local_reminder_denied(&provider, &ctx, &repos).await;
         assert_reminder_tool_guards(&provider, &ctx).await;
         server_task.abort();
+    }
+
+    async fn assert_local_reminder_denied(
+        provider: &BuiltinToolsProvider,
+        ctx: &ToolCallContext,
+        repos: &MockRepos,
+    ) {
+        let local = ToolCallContext {
+            conversation_key: ConversationKey::parse("local:test").expect("key"),
+            ..ctx.clone()
+        };
+        let denied = provider
+            .call(
+                &local,
+                "reminder",
+                json!({"action":"create", "channel":"group", "text":"test", "once_at_unix":2000}),
+            )
+            .await
+            .expect("domain error");
+        assert!(
+            denied.is_error
+                && denied.content.contains("local CLI")
+                && denied.content.contains("list or cancel")
+        );
+        let listed = provider
+            .call(&local, "reminder", json!({"action":"list"}))
+            .await
+            .expect("list");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed.content)
+                .expect("json")
+                .get("count"),
+            Some(&json!(0))
+        );
+        repos
+            .create_job(&NewScheduledJob {
+                id: "legacy".into(),
+                conversation_key: local.conversation_key.clone(),
+                created_by: local.caller_id.clone(),
+                schedule_kind: solen_core::ports::ScheduleKind::Once,
+                cron_expr: None,
+                next_run_at: 2000,
+                payload_text: "test".into(),
+                now_unix: 1000,
+            })
+            .await
+            .expect("seed legacy");
+        let cancel = json!({"action":"cancel", "job_id":"legacy"});
+        let foreign = provider
+            .call(ctx, "reminder", cancel.clone())
+            .await
+            .expect("foreign");
+        assert!(foreign.content.contains("not found"));
+        let listed = provider
+            .call(&local, "reminder", json!({"action":"list"}))
+            .await
+            .expect("list legacy");
+        assert!(listed.content.contains("legacy"));
+        let cancelled = provider
+            .call(&local, "reminder", cancel)
+            .await
+            .expect("cancel");
+        assert!(cancelled.content.contains("Cancelled"));
+        assert!(
+            repos
+                .list_jobs_for_conversation(&local.conversation_key)
+                .await
+                .expect("remaining")
+                .is_empty()
+        );
     }
 }

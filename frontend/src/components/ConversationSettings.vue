@@ -25,13 +25,14 @@ const persona = ref('');
 const draft = ref<ConversationPacingOverride>({});
 const notice = ref('');
 const error = ref('');
+const modelError = ref('');
 const confirm = ref(false);
 function restore() {
   muted.value = props.detail.muted;
   model.value = props.detail.model_override ?? '';
   persona.value = props.detail.persona_id ?? '';
   draft.value = pacing.value.state === 'corrupt' ? {} : { ...pacing.value.value };
-  notice.value = error.value = '';
+  notice.value = error.value = modelError.value = '';
 }
 watch(() => props.detail, restore, { immediate: true });
 const changes = computed(() => {
@@ -59,12 +60,23 @@ const count = computed(() => Object.keys(changes.value).length);
 async function submit(action: 'save' | 'reset' | 'clear') {
   const key = props.detail.conversation_key;
   confirm.value = false;
-  notice.value = error.value = '';
+  notice.value = error.value = modelError.value = '';
+  const patch = changes.value;
   try {
     if (action === 'clear') await props.clear(key);
-    else await props.save(key, action === 'reset' ? { pacing: null } : changes.value);
+    else await props.save(key, action === 'reset' ? { pacing: null } : patch);
     notice.value = action === 'reset' ? '节奏已重置' : '设置已保存';
   } catch (err) {
+    if (action === 'save' && patch.model_override && err instanceof SolenApiError && err.status === 400) {
+      if (err.code === 'unknown_model_alias') {
+        modelError.value = '找不到可用的模型别名。请输入已配置的别名，或清空以使用全局设置。';
+        return;
+      }
+      if (err.code === 'invalid_request') {
+        modelError.value = '设置未保存。请检查模型别名和其他已修改的字段后重试。';
+        return;
+      }
+    }
     error.value = err instanceof SolenApiError ? err.message : '操作失败，请刷新后重试。';
   }
 }
@@ -107,7 +119,11 @@ async function submit(action: 'save' | 'reset' | 'clear') {
         <div class="solen-setting">静音此对话
           <button type="button" role="switch" aria-label="静音此对话" class="solen-switch" :aria-checked="muted" @click="muted = !muted"><span class="solen-switch-thumb" /></button>
         </div>
-        <label class="solen-setting">指定对话模型<input v-model="model" class="solen-input" placeholder="使用全局设置" /></label>
+        <label class="solen-setting">指定对话模型
+          <input v-model="model" class="solen-input" placeholder="使用全局设置" @input="modelError = ''"
+            :aria-invalid="!!modelError" :aria-describedby="modelError ? 'model-error' : undefined" />
+        </label>
+        <p v-if="modelError" id="model-error" role="alert" class="solen-text-danger">{{ modelError }}</p>
         <label class="solen-setting">角色设定<input v-model="persona" class="solen-input" placeholder="使用全局设置" /></label>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-sm font-bold">回复节奏</h3>

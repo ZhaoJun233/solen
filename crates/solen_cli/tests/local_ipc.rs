@@ -125,11 +125,7 @@ async fn chat_standalone_enforces_zero_tools_boundary() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("[standalone] offline single-process mode: zero tools enabled"),
-        "{stdout}"
-    );
-    assert_eq!(stdout.lines().last(), Some("standalone-reply-10001"));
+    assert_eq!(stdout, "standalone-reply-10001\n");
 
     let requests = captured.0.lock().expect("lock captured");
     assert_eq!(requests.len(), 1);
@@ -140,6 +136,40 @@ async fn chat_standalone_enforces_zero_tools_boundary() {
     );
     assert!(request.get("tool_choice").is_none());
     drop(requests);
+    server.abort();
+}
+
+#[tokio::test]
+async fn standalone_rejections_never_call_the_provider() {
+    let (addr, server, captured) = spawn_capturing_mock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(&cfg, format!("[engine]\ncontext_token_budget = 256\n[storage]\ndata_dir = \"{}\"\n[[providers]]\nid = \"mock\"\nkind = \"openai_compatible\"\nbase_url = \"http://{addr}/v1\"\ndefault_model = \"mock-1\"\n", toml_path(&tmp.path().join("data")))).expect("config");
+    for (text, alias, code) in [
+        ("x".repeat(2048), None, "context_budget_exceeded"),
+        ("test".into(), Some("default"), "unknown_model_alias"),
+    ] {
+        let mut cmd = solen(tmp.path());
+        cmd.env("SOLEN_MASTER_KEY", SYNTHETIC_KEY)
+            .args(["chat", "--standalone", "--config"])
+            .arg(&cfg)
+            .args(["--message", &text]);
+        if let Some(alias) = alias {
+            cmd.args(["--model", alias]);
+        }
+        let output = tokio::task::spawn_blocking(move || cmd.output().expect("chat"))
+            .await
+            .expect("join");
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(code),
+            "{output:?}"
+        );
+        assert!(captured.0.lock().expect("capture").is_empty());
+    }
     server.abort();
 }
 
@@ -369,12 +399,77 @@ mod unix_tests {
     }
 
     #[tokio::test]
+    async fn chat_failures_are_nonzero_and_never_print_a_reply() {
+        use solen_core::ports::{LocalIpcChatCode as Code, LocalIpcChatResponse};
+        for (code, detail) in [
+            (Code::Duplicate, None),
+            (Code::Suppressed, None),
+            (Code::Cancelled, None),
+            (Code::Backpressure, None),
+            (Code::Timeout, None),
+            (Code::PolicyDenied, None),
+            (Code::InternalError, None),
+            (Code::SafeErrorDeliveryFailed, None),
+            (Code::SafeErrorDeliveryIncomplete, None),
+            (Code::InternalError, Some("safe_error_delivered")),
+            (Code::InternalError, Some("delivery_incomplete")),
+            (Code::Replied, None),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (cfg, data_dir) = write_config(tmp.path());
+            let (listener, _socket) = prepare_fake_socket(&data_dir);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let _request = read_request(&mut stream).await;
+                let mut receipt = LocalIpcChatResponse::new(code, "trace");
+                receipt.error_code = detail.map(str::to_owned);
+                receipt.detail = Some("uncertain".into());
+                if code != Code::Replied {
+                    receipt.reply = Some("fallback".into());
+                }
+                write_response(&mut stream, &LocalIpcResponse::Chat(receipt)).await;
+            });
+            let mut cmd = solen(tmp.path());
+            cmd.args(["chat", "--config", &cfg, "--message", "hello"]);
+            let output = tokio::task::spawn_blocking(move || cmd.output().expect("chat"))
+                .await
+                .expect("join");
+            server.await.expect("server");
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            let reason = if code == Code::Replied {
+                "empty_reply"
+            } else {
+                detail.unwrap_or(code.as_str())
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(reason), "{output:?}");
+            if detail == Some("delivery_incomplete") {
+                assert!(stderr.contains("uncertain"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn chat_online_interactive_opens_one_request_per_line_and_stops_on_exit() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (cfg, data_dir) = write_config(tmp.path());
         let (listener, _socket) = prepare_fake_socket(&data_dir);
         let interactive = tokio::spawn(async move {
             let mut requests = Vec::new();
+            let (mut stream, _) = listener.accept().await.expect("first denied");
+            requests.push(read_request(&mut stream).await);
+            write_response(
+                &mut stream,
+                &LocalIpcResponse::Chat(solen_core::ports::LocalIpcChatResponse::new(
+                    solen_core::ports::LocalIpcChatCode::PolicyDenied,
+                    "trace",
+                )),
+            )
+            .await;
+            drop(stream);
             for reply in ["first-reply-10001", "second-reply-10002"] {
                 let (mut stream, _) = listener.accept().await.expect("accept interactive");
                 requests.push(read_request(&mut stream).await);
@@ -400,7 +495,7 @@ mod unix_tests {
                 .expect("spawn interactive chat");
             if let Some(mut stdin) = child.stdin.take() {
                 stdin
-                    .write_all(b"first line\nsecond line\n/exit\n")
+                    .write_all(b"denied\nfirst line\nsecond line\n/exit\n")
                     .expect("write stdin");
             }
             child.wait_with_output().expect("wait interactive")
@@ -417,8 +512,9 @@ mod unix_tests {
         assert!(stdout.contains("first-reply-10001"), "{stdout}");
         assert!(stdout.contains("second-reply-10002"), "{stdout}");
         let requests = interactive.await.expect("interactive join");
-        assert_eq!(requests.len(), 2);
-        let second = requests.get(1).expect("second request");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("policy_denied"));
+        assert_eq!(requests.len(), 3);
+        let second = requests.get(2).expect("second request");
         assert!(matches!(
             second,
             LocalIpcRequest::Chat(request) if request.text == "second line"

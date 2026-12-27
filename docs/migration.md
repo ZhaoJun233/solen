@@ -41,6 +41,14 @@ solen migrate-from-botagent \
 - `--dry-run` (default) / `--apply`: explicit preflight vs. apply; the two flags conflict.
 - `--include-archived`, `--skip-unreadable-secrets`, `--format text|json`: optional behavior and receipt format.
 
+## Starting and moving the migrated installation
+
+Apply records the absolute path of the published `data` directory in `config.toml`, even for a relative `--output-dir`. Start with that configuration from any working directory. When the adjacent `migration-report.json` is present and `SOLEN_DATA_DIR` is unset, loading the configuration fails if the selected database is missing. Ordinary configurations keep their working-directory-relative path semantics.
+
+Before moving the installation, stop the service and back up the whole output directory, including the key and receipt. After the move, update `storage.data_dir` to the new absolute path or explicitly set `SOLEN_DATA_DIR` to the moved `data` directory. An override bypasses the missing-database check. Before restarting, open `solen.db` read-only and verify `migrated_from_botagent_schema_version` and `migrated_at_unix` in `meta`, then compare message and job counts with the receipt, accounting for later activity.
+
+If different working directories already have separate databases, stop all writers and back up each database and its matching key separately. Compare migration markers and subsequent activity before reconciling them. Do not overwrite either copy.
+
 ## Receipt and verification
 
 `solen migrate-from-botagent --format json` prints the full deterministic receipt. Apply mode also saves it as `migration-report.json`. The default `--format text` summarizes the scope, schema, digests, non-core source tables, per-target counters and warnings. The JSON receipt includes the following details.

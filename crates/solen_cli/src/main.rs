@@ -55,6 +55,10 @@ fn main() -> ExitCode {
         StorageOpenOptions::default(),
     )) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error @ solen_cli::CliError::ChatTurn(_)) => {
+            drop(writeln!(io::stderr().lock(), "{error}"));
+            ExitCode::FAILURE
+        }
         Err(error) => {
             drop(writeln!(io::stderr().lock(), "solen error: {error}"));
             ExitCode::FAILURE

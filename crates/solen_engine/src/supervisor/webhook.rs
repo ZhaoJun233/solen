@@ -496,10 +496,15 @@ pub(super) async fn enrich_batch(
     if !has_operation {
         return Ok(EnrichmentResult::Complete { media: None });
     }
-    let alias = anchor_alias
-        .or_else(|| conversation.and_then(|c| c.model_override.as_deref()))
-        .unwrap_or("default");
-    let vision = shared.ports.llm.supports_vision_for_alias(alias);
+    let explicit = anchor_alias.or_else(|| conversation.and_then(|c| c.model_override.as_deref()));
+    if explicit.is_some_and(|alias| !shared.ports.llm.has_model_alias(alias)) {
+        // The final policy snapshot decides rejection. Never enrich via a fallback route.
+        return Ok(EnrichmentResult::Complete { media: None });
+    }
+    let vision = shared
+        .ports
+        .llm
+        .supports_vision_for_alias(explicit.unwrap_or("default"));
     let media = if vision == VisionCapability::Supported && needs_media {
         shared
             .enrichment

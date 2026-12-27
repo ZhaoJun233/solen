@@ -7,7 +7,9 @@ import ci_smoke
 from pathlib import Path
 import secrets
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -71,6 +73,53 @@ class BashDiscovery(unittest.TestCase):
 
 
 class Smoke(unittest.TestCase):
+    def test_backup_volume_and_commands(self):
+        compose = (ROOT / 'docker-compose.yml').read_text(encoding='utf-8')
+        init, daemon = compose.split('\n  solen:\n')
+        self.assertNotIn('/backups', init)
+        self.assertEqual(daemon.count('      - solen-backups:/backups\n'), 1)
+        self.assertIn('\n  solen-backups:\n', daemon)
+        image = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('install -d -o 65532 -g 65532 -m 0700 /rootfs/data /rootfs/backups', image)
+        smoke = (SCRIPTS / 'ci-smoke.sh').read_text(encoding='utf-8')
+        for step in ('docker volume create', '-v "$backup_volume:/backups"', 'docker volume rm "$backup_volume"',
+                     '65532:65532:700', '65532:65532:600', 'docker cp "$cid:/backups/$name"',
+                     'backup_target_exists', 'sudo cmp', 'backup_target_in_data_dir', 'sudo test ! -e'):
+            self.assertIn(step, smoke)
+        command = 'solen backup --output "/backups/$name"'
+        self.assertEqual(smoke.count('docker exec "$cid" ' + command), 2)
+        self.assertIn('docker exec "$cid" solen backup --output "/data/$name"', smoke)
+        for file in ('README.md', 'README.zh.md'):
+            guide = (ROOT / file).read_text(encoding='utf-8')
+            self.assertIn('docker compose exec solen ' + command, guide)
+            self.assertIn('docker compose cp "solen:/backups/$name"', guide)
+
+    def test_backup_schema_probe(self):
+        smoke = (SCRIPTS / 'ci-smoke.sh').read_text(encoding='utf-8')
+        probe = smoke.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        self.assertIn('?mode=ro', probe)
+        self.assertIn('PRAGMA integrity_check', probe)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'backup.db'
+            tables = ('meta settings secrets model_providers conversations messages conversation_summaries '
+                      'memory_facts access_rules inbound_dedup token_budget_attempts seaql_migrations').split()
+            for reminders in ('false', 'true'):
+                db = sqlite3.connect(path)
+                try:
+                    if reminders == 'false':
+                        db.execute('CREATE VIRTUAL TABLE memory_facts_fts USING fts5(content)')
+                    for name in tables:
+                        db.execute(f'CREATE TABLE {name}(id INTEGER)')
+                finally:
+                    db.close()
+                for expected in ('false', 'true'):
+                    result = subprocess.run([sys.executable, '-B', '-c', probe, path, expected],
+                                            capture_output=True, encoding='utf-8')
+                    self.assertEqual(result.returncode == 0, expected == reminders, result.stderr)
+                    if expected != reminders:
+                        self.assertIn('unexpected backup schema', result.stderr)
+                tables = ['scheduled_jobs']
+
     def test_capabilities(self):
         # Stop at the first Docker call so even malformed input cannot touch a daemon.
         script = 'docker() { echo "$reminders $web"; exit 42; }; source deploy/scripts/ci-smoke.sh'

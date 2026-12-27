@@ -54,6 +54,10 @@ pub(super) async fn finalize_turn(
     match llm_result {
         Ok(response) => {
             let receipt = deliver_outbound(shared, inbound, &response.text, cancel).await?;
+            shared
+                .ordinary_deliveries
+                .counter(receipt.status)
+                .fetch_add(1, Ordering::AcqRel);
             let reply_text = receipt.delivered_text;
             let outbound_id = receipt.primary_message_id;
             persist_completed_turn(shared, inbound, batch, &reply_text, outbound_id.clone())
@@ -67,10 +71,17 @@ pub(super) async fn finalize_turn(
             Ok(TurnOutcome::Replied {
                 reply_text,
                 outbound_message_id: outbound_id,
+                status: receipt.status,
                 provider_id: response.provider_id,
             })
         }
         Err(err) if err.kind() == ErrorKind::Cancelled => Ok(TurnOutcome::Cancelled),
+        Err(err)
+            if inbound.channel == solen_core::channel::ChannelKind::Local
+                && err.chat_rejection().is_some() =>
+        {
+            Err(err)
+        }
         Err(err) => {
             let trace_num = shared.trace_seq.fetch_add(1, Ordering::AcqRel);
             let trace_id = format!("tr-{trace_num:06}");
@@ -79,7 +90,11 @@ pub(super) async fn finalize_turn(
                 error_kind = err.kind().as_str(),
                 "dialogue turn failed; returning redacted safe fallback message"
             );
-            let safe_message = format!("{} [trace: {trace_id}]", err.safe_user_message());
+            let message = err.chat_rejection().map_or_else(
+                || err.safe_user_message(),
+                |reason| reason.safe_user_message(),
+            );
+            let safe_message = format!("{message} [trace: {trace_id}]");
             match deliver_outbound(shared, inbound, &safe_message, cancel).await {
                 Ok(receipt) if receipt.is_fully_delivered() => Ok(TurnOutcome::RepliedSafeError {
                     safe_message,
@@ -248,6 +263,7 @@ async fn maybe_spawn_summary_compaction(
     let llm = Arc::clone(&shared.ports.llm);
     let updated_unix = read_now_unix(&*shared.ports.time_source);
 
+    let context_token_budget = shared.settings.context_token_budget;
     let handle = tokio::spawn(async move {
         let _reentrancy_guard = guard_token;
         let permit = tokio::select! {
@@ -265,6 +281,7 @@ async fn maybe_spawn_summary_compaction(
             SummaryCompactionRequest {
                 key,
                 fallback_covered_until_id: covered_until_id,
+                context_token_budget,
                 trigger_threshold: trigger,
                 updated_unix,
             },

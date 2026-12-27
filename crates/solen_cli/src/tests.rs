@@ -263,11 +263,7 @@ async fn chat_supports_single_message_pipe_and_interactive_multiturn_modes() {
     .await
     .expect("pipe chat ok");
     let pipe_text = String::from_utf8(pipe_out).expect("utf-8");
-    assert!(
-        pipe_text.contains("[standalone] offline single-process mode: zero tools enabled"),
-        "{pipe_text}"
-    );
-    assert_eq!(pipe_text.lines().last(), Some("cli-reply-2"));
+    assert_eq!(pipe_text, "cli-reply-2\n");
 
     // 2. Interactive mode continuing the same session across 2 lines then `/exit`.
     let mut repl_in = Cursor::new(b"Second turn\n/exit\n".to_vec());

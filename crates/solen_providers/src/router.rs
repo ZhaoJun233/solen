@@ -722,6 +722,24 @@ impl ProviderRouter {
 }
 
 impl LlmProviderPort for ProviderRouter {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        !alias.trim().is_empty()
+            && self.routes.get(alias).is_some_and(|chain| {
+                chain.iter().any(|candidate| {
+                    self.endpoints
+                        .get(&candidate.provider_id)
+                        .is_some_and(|endpoint| {
+                            !candidate
+                                .model
+                                .as_deref()
+                                .unwrap_or(&endpoint.default_model)
+                                .trim()
+                                .is_empty()
+                        })
+                })
+            })
+    }
+
     fn supports_vision_for_alias(&self, alias: &str) -> solen_core::ports::VisionCapability {
         use solen_core::ports::VisionCapability;
         if self

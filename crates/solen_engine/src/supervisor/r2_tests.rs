@@ -28,6 +28,8 @@ use crate::tests::{
     local_msg, scoped_tool_msg,
 };
 
+mod context_limits;
+
 fn build_supervisor_with_tools(
     settings: EngineSettings,
     repos: &Arc<InMemoryRepos>,
@@ -47,6 +49,7 @@ fn build_supervisor_with_tools(
         Arc::clone(repos) as Arc<dyn DedupRepo>,
     ));
     let mut channels: BTreeMap<ChannelKind, Arc<dyn ChannelOutboundPort>> = BTreeMap::new();
+    channels.insert(ChannelKind::QqPrivate, channel.clone());
     channels.insert(ChannelKind::Local, channel);
     let ports = Arc::new(EnginePorts {
         conversations: Arc::clone(repos) as Arc<dyn ConversationRepo>,
@@ -200,6 +203,7 @@ async fn safe_error_delivery_requires_confirmed_delivery_status() {
             | TurnOutcome::Cancelled => panic!("unexpected outcome for {status:?}"),
         }
         assert_eq!(channel.attempts.load(Ordering::Acquire), 1);
+        assert_eq!(supervisor.ordinary_delivery_count(status), 0);
         assert_eq!(
             supervisor.safe_error_delivery_failure_count(),
             expected_failures
@@ -209,7 +213,108 @@ async fn safe_error_delivery_requires_confirmed_delivery_status() {
     }
 }
 
+#[tokio::test]
+async fn ordinary_receipts_persist_and_count_only_confirmed_prefixes() {
+    for (status, bytes, rows) in [
+        (DeliveryStatus::Delivered, 32, 2),
+        (DeliveryStatus::PartialDelivered, 13, 2),
+        (DeliveryStatus::Uncertain, 0, 1),
+    ] {
+        let repos = Arc::new(InMemoryRepos::default());
+        let channel = Arc::new(ReceiptChannel {
+            status,
+            attempts: AtomicUsize::new(0),
+        });
+        let supervisor = build_supervisor_with_tools(
+            EngineSettings::default(),
+            &repos,
+            budget_llm(None, 0),
+            channel.clone(),
+            None,
+            None,
+        );
+        let msg = local_msg(
+            "local:receipt",
+            "receipt",
+            "hello",
+            ChatVisibility::Direct,
+            crate::MentionKind::Addressed,
+        );
+        let key = msg.conversation_key.clone();
+        let TurnOutcome::Replied {
+            status: reported,
+            reply_text,
+            ..
+        } = supervisor
+            .handle_message(msg, None, None)
+            .await
+            .expect("turn")
+        else {
+            panic!("expected ordinary receipt")
+        };
+        assert_eq!(reported, status);
+        assert_eq!(reported.is_complete(), bytes == 32);
+        assert_eq!(reply_text.len(), bytes);
+        let history = repos.recent_messages(&key, 10).await.expect("history");
+        assert_eq!(history.len(), rows);
+        assert_eq!(
+            history
+                .iter()
+                .find(|m| m.is_self)
+                .map_or("", |m| m.content.as_str()),
+            reply_text
+        );
+        assert_eq!(channel.attempts.load(Ordering::Acquire), 1);
+        assert_eq!(supervisor.ordinary_delivery_count(status), 1);
+        assert_eq!(supervisor.safe_error_delivery_failure_count(), 0);
+        supervisor.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn dropped_receivers_count_one_merged_send_and_no_retry() {
+    let repos = Arc::new(InMemoryRepos::default());
+    let channel = Arc::new(ReceiptChannel {
+        status: DeliveryStatus::Uncertain,
+        attempts: AtomicUsize::new(0),
+    });
+    let supervisor = build_supervisor_with_tools(
+        EngineSettings {
+            group_debounce_ms: 500,
+            group_debounce_max_messages: 2,
+            ..EngineSettings::default()
+        },
+        &repos,
+        budget_llm(None, 0),
+        channel.clone(),
+        None,
+        None,
+    );
+    for id in ["first", "second"] {
+        let msg = local_msg(
+            "local:batch",
+            id,
+            "hello",
+            ChatVisibility::Group,
+            crate::MentionKind::Addressed,
+        );
+        drop(supervisor.submit(msg, None, None).await.expect("submit"));
+    }
+    supervisor.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(channel.attempts.load(Ordering::Acquire), 1);
+    assert_eq!(
+        supervisor.ordinary_delivery_count(DeliveryStatus::Uncertain),
+        1
+    );
+    assert_eq!(
+        supervisor.ordinary_delivery_count(DeliveryStatus::Delivered),
+        0
+    );
+    assert_eq!(supervisor.safe_error_delivery_failure_count(), 0);
+}
+
 struct BudgetSharingLlm {
+    arguments: serde_json::Value,
     tool_to_call: Option<String>,
     reserve_tokens: u64,
     calls: AtomicUsize,
@@ -218,6 +323,10 @@ struct BudgetSharingLlm {
 }
 
 impl LlmProviderPort for BudgetSharingLlm {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        alias == "configured"
+    }
+
     fn provider_id(&self) -> &'static str {
         "budget_sharing_llm"
     }
@@ -266,7 +375,7 @@ impl LlmProviderPort for BudgetSharingLlm {
                     tool_calls: vec![LlmToolCall {
                         call_id: "call-budget-1".to_owned(),
                         tool_name: tool_name.clone(),
-                        arguments: serde_json::json!({}),
+                        arguments: self.arguments.clone(),
                     }],
                     usage: TokenUsage::default(),
                 });
@@ -284,6 +393,7 @@ impl LlmProviderPort for BudgetSharingLlm {
 
 fn budget_llm(tool_to_call: Option<&str>, reserve_tokens: u64) -> Arc<BudgetSharingLlm> {
     Arc::new(BudgetSharingLlm {
+        arguments: serde_json::json!({}),
         tool_to_call: tool_to_call.map(str::to_owned),
         reserve_tokens,
         calls: AtomicUsize::new(0),

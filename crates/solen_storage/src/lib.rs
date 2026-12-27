@@ -166,18 +166,17 @@ pub fn load_config_file(
     env: &EnvOverrides,
     port_policy: PortPolicy,
 ) -> Result<SolenConfig, ConfigLoadError> {
-    let raw = match path {
-        Some(file_path) => {
-            let content =
-                std::fs::read_to_string(file_path).map_err(|source| ConfigLoadError::ReadFile {
-                    path: file_path.to_path_buf(),
-                    source,
-                })?;
-            Some(content)
-        }
-        None => None,
-    };
-    load_config_from_str(raw.as_deref(), env, port_policy)
+    let raw = path
+        .map(|p| {
+            std::fs::read_to_string(p).map_err(|source| ConfigLoadError::ReadFile {
+                path: p.to_owned(),
+                source,
+            })
+        })
+        .transpose()?;
+    let config = load_config_from_str(raw.as_deref(), env, port_policy)?;
+    legacy_migrate::check_destination(path, env, &config)?;
+    Ok(config)
 }
 
 /// Resolves a possibly non-existent filesystem path by canonicalizing its deepest existing ancestor.

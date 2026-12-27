@@ -141,13 +141,19 @@ impl std::fmt::Debug for LocalChannel {
     }
 }
 
+/// Generates a per-instance namespace for local events without an explicit request ID.
+#[must_use]
+pub fn new_local_instance_id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
 impl LocalChannel {
     /// Creates a fresh [`LocalChannel`] adapter with a unique per-instance ID prefix so repeated
     /// CLI runs never collide in persistent `inbound_dedup` or `messages.platform_msg_id`.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            instance_id: Uuid::new_v4().simple().to_string(),
+            instance_id: new_local_instance_id(),
             delivered: Arc::new(Mutex::new(Vec::new())),
             seq: Arc::new(AtomicU64::new(1)),
         }
@@ -245,6 +251,15 @@ mod tests {
     use solen_core::channel::ChannelKind;
     use solen_core::content::ContentBlock;
     use solen_core::ports::{ChannelOutboundPort, OutboundMessage, ReadinessProbe};
+
+    #[test]
+    fn local_instance_prefix_is_fresh_simple_uuid_v4() {
+        let id = super::new_local_instance_id();
+        let parsed = uuid::Uuid::parse_str(&id).expect("uuid");
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(parsed.simple().to_string(), id);
+        assert_ne!(id, super::new_local_instance_id());
+    }
 
     #[test]
     fn baseline_registry_is_ready_with_local_channel() {

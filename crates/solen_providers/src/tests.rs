@@ -798,8 +798,16 @@ async fn vision_routes_exclude_text_only_and_never_encode_remote_references() {
         2,
         2,
     ));
+    assert!(!router.has_model_alias("default"));
+    router.set_model_route("broken", alias_single("missing"));
+    router.set_model_route("empty", Vec::new());
     router.set_model_route("default", alias_pair("text", "vision"));
     router.set_model_route("text", alias_single("text"));
+    for alias in ["broken", "empty", "other", "DEFAULT", " text", ""] {
+        assert!(!router.has_model_alias(alias));
+    }
+    assert!(router.has_model_alias("default"));
+    assert!(router.has_model_alias("text"));
     assert_eq!(
         router.supports_vision_for_alias("other"),
         VisionCapability::Supported

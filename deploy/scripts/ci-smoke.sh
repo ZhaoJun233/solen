@@ -47,11 +47,14 @@ export SOLEN_CONTROL_TOKEN
 SOLEN_CONTROL_TOKEN=$(openssl rand -hex 32)
 root=$(mktemp -d)
 cid=
+backup_volume=
 cleanup() {
     if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi
+    if [[ -n $backup_volume ]]; then docker volume rm "$backup_volume" >/dev/null; fi
     sudo rm -rf -- "$root"
 }
 trap cleanup EXIT
+backup_volume=$(docker volume create "solen-backups-${root##*/}")
 sudo install -d -m 0700 -o 65532 -g 65532 "$root/data"
 awk -v enabled="$reminders" '
     /^\[/ { reminders = ($0 == "[tools.reminders]") }
@@ -62,12 +65,44 @@ awk -v enabled="$reminders" '
 sudo install -m 0600 -o 65532 -g 65532 "$root/fixture" "$root/config.toml"
 cid=$(docker run -d --memory 128m --read-only --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges:true \
     --tmpfs /tmp:size=16m,noexec,nosuid -e SOLEN_CONTROL_TOKEN -p 127.0.0.1::18245 \
-    -v "$root/data:/data" -v "$root/config.toml:/etc/solen/config.toml:ro" "$image")
+    -v "$root/data:/data" -v "$backup_volume:/backups" -v "$root/config.toml:/etc/solen/config.toml:ro" "$image")
 port=$(docker port "$cid" 18245/tcp)
 base=http://$port
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors "$base/healthz" -o /dev/null
 curl -fsS "$base/readyz" -o /dev/null
 for probe in healthz readyz status; do docker exec "$cid" "$cli" status --probe "$probe" >/dev/null; done
+# Inspect the local runner's Docker volume without adding a shell to the image.
+backup_dir=$(docker volume inspect -f '{{.Mountpoint}}' "$backup_volume")
+[[ $(sudo stat -c '%u:%g:%a' "$backup_dir") == 65532:65532:700 ]]
+name="solen-backup-$(date +%s).db"
+docker exec "$cid" solen backup --output "/backups/$name"
+[[ $(sudo stat -c '%u:%g:%a' "$backup_dir/$name") == 65532:65532:600 ]]
+docker cp "$cid:/backups/$name" "$root/$name"
+python3 -B - "$root/$name" "$reminders" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
+    if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+        raise SystemExit('invalid SQLite backup')
+    # FTS5 virtual and shadow tables are not product tables.
+    tables = {row[0] for row in db.execute("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'")}
+    core = set('meta settings secrets model_providers conversations messages conversation_summaries '
+               'memory_facts access_rules inbound_dedup token_budget_attempts'.split())
+    if sys.argv[2] == 'true':
+        core.add('scheduled_jobs')
+    metadata = {'seaql_migrations', 'aster_forge_migrations'}
+    product = {name for name in tables if not name.startswith('sqlite_')} - metadata
+    if product != core:
+        raise SystemExit(f'unexpected backup schema ({len(product)} product tables)')
+PY
+if docker exec "$cid" solen backup --output "/backups/$name" 2>"$root/exists"; then exit 1; fi
+grep -q backup_target_exists "$root/exists"
+sudo cmp "$root/$name" "$backup_dir/$name"
+if docker exec "$cid" solen backup --output "/data/$name" 2>"$root/in-data"; then exit 1; fi
+grep -q backup_target_in_data_dir "$root/in-data"
+sudo test ! -e "$root/data/$name"
 if docker exec "$cid" /bin/sh -c true 2>/dev/null; then exit 1; fi
 [[ $(curl -sS -D "$root/headers" -o /dev/null -w "%{http_code}" "$base/web/assets/missing.js") == 404 ]]
 grep -iq "^cache-control: no-store" "$root/headers"

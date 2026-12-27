@@ -78,6 +78,9 @@ impl IntoResponse for ApiError {
             "conversation_not_found" => "Conversation not found.",
             "unauthorized" => "A valid bearer credential is required.",
             "control_auth_unconfigured" => "Control authentication unavailable.",
+            "unknown_model_alias" => {
+                solen_core::error::ChatRejection::UnknownModelAlias.safe_user_message()
+            }
             "invalid_request" => "Invalid request.",
             "invalid_cursor" => "Supply both cursor fields from the previous page.",
             "payload_too_large" => "Request body exceeds the allowed size.",

@@ -14,6 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+const MESSAGE_INSERT: &str = "INSERT INTO messages(conversation_key,platform_msg_id,sender_id,sender_name,role,content,is_self,created_unix) VALUES(?,?,?,?,?,?,?,?)";
+
 const INSERTS: &[(&str, &str)] = &[
     (
         "meta",
@@ -34,10 +36,6 @@ const INSERTS: &[(&str, &str)] = &[
     (
         "conversations",
         "INSERT INTO conversations(conversation_key,channel_kind,title_masked,last_active_unix,pacing_json) VALUES(?,?,?,?,?)",
-    ),
-    (
-        "messages",
-        "INSERT INTO messages(conversation_key,platform_msg_id,sender_id,sender_name,role,content,is_self,created_unix) VALUES(?,?,?,?,?,?,?,?)",
     ),
     (
         "memory_facts",
@@ -66,24 +64,36 @@ async fn persist(plan: &mut Plan, storage: &SolenStorage) -> Result<()> {
             .map_err(|_err| Error::Target)?;
         plan.insert("secrets", vec![name.into(), sealed.into(), plan.now.into()]);
     }
-    let rows = &plan.rows;
+    for &(table, sql) in INSERTS {
+        if let Some(batch) = plan.rows.remove(table) {
+            write_batch(storage, sql, &batch).await?;
+        }
+    }
+    for batch in plan.messages.batches() {
+        write_batch(storage, MESSAGE_INSERT, &batch?).await?;
+    }
+    verify(plan, storage).await
+}
+
+// Only the verified staging directory is published. Retries replay one private batch.
+async fn write_batch(
+    storage: &SolenStorage,
+    sql: &'static str,
+    batch: &[Vec<sea_orm::Value>],
+) -> Result<()> {
     with_transaction_retrying(
         storage.writer(),
         &RetryConfig::deadlock(),
         |Attempt { txn, .. }| {
             Box::pin(async move {
-                for &(table, sql) in INSERTS {
-                    if let Some(batch) = rows.get(table) {
-                        for params in batch {
-                            txn.execute_raw(Statement::from_sql_and_values(
-                                DatabaseBackend::Sqlite,
-                                sql,
-                                params.clone(),
-                            ))
-                            .await
-                            .map_err(crate::store::driver_db_err)?;
-                        }
-                    }
+                for params in batch {
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        sql,
+                        params.clone(),
+                    ))
+                    .await
+                    .map_err(crate::store::driver_db_err)?;
                 }
                 Ok::<(), DbError>(())
             })
@@ -91,7 +101,9 @@ async fn persist(plan: &mut Plan, storage: &SolenStorage) -> Result<()> {
         DbError::is_retryable,
     )
     .await
-    .map_err(|_err| Error::Target)?;
+    .map_err(|_err| Error::Target)
+}
+async fn verify(plan: &Plan, storage: &SolenStorage) -> Result<()> {
     storage
         .writer()
         .execute_raw(Statement::from_string(
@@ -135,11 +147,9 @@ pub(super) async fn stage(
 ) -> Result<TempDir> {
     let absolute = std::path::absolute(&spec.output_dir)?;
     let parent = absolute.parent().ok_or(Error::InvalidPath)?;
-    if parent.to_str().is_none_or(|s| s.contains(['?', '#', '%'])) {
-        return Err(Error::InvalidPath);
-    }
     fs::create_dir_all(parent)?;
     snapshot::validate_paths(spec)?;
+    plan.config.storage.data_dir = absolute.join("data");
     let staging = snapshot::private_dir(parent, ".solen-migrate-")?;
     let config = StorageConfig {
         data_dir: staging.path().join("data"),

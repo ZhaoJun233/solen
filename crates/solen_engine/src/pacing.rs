@@ -200,6 +200,17 @@ impl ReplyPacingState {
         )
     }
 
+    /// Actors keep the percentile sequence locally but share the deadline across eviction and clear.
+    pub(crate) fn evaluate_with_shared_cooldown(
+        &mut self,
+        input: PacingInput<'_>,
+        decider: &dyn InterjectionDecider,
+    ) -> PacingDecision {
+        let decision = self.evaluate_for_scope(input, decider);
+        self.last_interjection = None;
+        decision
+    }
+
     /// Evaluates whether the Bot should respond within `input.conversation_key`, strictly blocking
     /// unsolicited ambient interjections for muted conversations and the `official:` trust domain.
     #[must_use]

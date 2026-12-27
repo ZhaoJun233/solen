@@ -83,6 +83,118 @@ async fn stop_with_mock(server: ManagedServer, mock: tokio::task::JoinHandle<()>
 }
 
 #[tokio::test]
+async fn stale_model_is_rejected_unless_a_valid_turn_alias_takes_precedence() {
+    use solen_core::{
+        channel::ConversationKey,
+        policy::PrincipalRole,
+        ports::{ConversationPatch, ConversationRepo, FieldPatch},
+    };
+    let (addr, handle, mock) = spawn_mock_llm(MockMode::Echo {
+        delay: Duration::ZERO,
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("temp");
+    let server = start_server(&tmp, addr).await;
+    let scope = "local:stale";
+    server.allow_session(scope, PrincipalRole::Owner).await;
+    let request = chat_request(scope, "hello");
+    assert_eq!(
+        expect_chat(ipc_request(&server.socket, &request).await).code,
+        LocalIpcChatCode::Replied
+    );
+    server
+        .storage
+        .patch_conversation(
+            &ConversationKey::parse(scope).expect("key"),
+            &ConversationPatch {
+                model_override: FieldPatch::Set("retired".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed")
+        .expect("conversation");
+    assert_eq!(
+        expect_error_code(ipc_request(&server.socket, &request).await),
+        "unknown_model_alias"
+    );
+    assert_eq!(mock.request_count(), 1);
+    let valid = LocalIpcRequest::Chat(LocalIpcChatRequest {
+        model_alias: Some("default".into()),
+        ..direct_chat_request(scope, "override")
+    });
+    assert_eq!(
+        expect_chat(ipc_request(&server.socket, &valid).await).code,
+        LocalIpcChatCode::Replied
+    );
+    assert_eq!(mock.request_count(), 2);
+    stop_with_mock(server, handle).await;
+}
+
+#[tokio::test]
+async fn rebuilt_listener_separates_anonymous_events_and_preserves_explicit_history() {
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::DedupRepo;
+    let (addr, handle, mock) = spawn_mock_llm(MockMode::Echo {
+        delay: Duration::ZERO,
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("temp");
+    let first = start_server(&tmp, addr).await;
+    let scope = "local:restart";
+    first.allow_session(scope, PrincipalRole::Owner).await;
+    let anonymous = chat_request(scope, "same input");
+    let explicit = |key| {
+        LocalIpcRequest::Chat(LocalIpcChatRequest {
+            request_id: Some("stable-1".into()),
+            ..direct_chat_request(key, "explicit")
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            expect_chat(ipc_request(&first.socket, &anonymous).await).code,
+            LocalIpcChatCode::Replied
+        );
+    }
+    assert_eq!(
+        expect_chat(ipc_request(&first.socket, &explicit(scope)).await).code,
+        LocalIpcChatCode::Replied
+    );
+    first.stop().await;
+    let second = start_server(&tmp, addr).await;
+    for _ in 0..3 {
+        assert_eq!(
+            expect_chat(ipc_request(&second.socket, &anonymous).await).code,
+            LocalIpcChatCode::Replied
+        );
+    }
+    assert_eq!(
+        expect_chat(ipc_request(&second.socket, &explicit(scope)).await).code,
+        LocalIpcChatCode::Duplicate
+    );
+    assert_eq!(mock.request_count(), 6);
+    assert!(second.storage.prune_before(i64::MAX).await.expect("prune") >= 6);
+    assert_eq!(
+        expect_chat(ipc_request(&second.socket, &explicit(scope)).await).code,
+        LocalIpcChatCode::Duplicate
+    );
+    assert_eq!(mock.request_count(), 6);
+    assert_eq!(
+        expect_chat(ipc_request(&second.socket, &anonymous).await).code,
+        LocalIpcChatCode::Replied
+    );
+    second
+        .allow_session("local:other", PrincipalRole::Owner)
+        .await;
+    assert_eq!(
+        expect_chat(ipc_request(&second.socket, &explicit("local:other")).await).code,
+        LocalIpcChatCode::Replied
+    );
+    assert_eq!(mock.request_count(), 8);
+    stop_with_mock(second, handle).await;
+}
+
+#[tokio::test]
 async fn invalid_frames_and_chat_validation_fail_closed_without_llm_calls() {
     let (addr, mock_handle, mock) = spawn_mock_llm(MockMode::Echo {
         delay: Duration::ZERO,

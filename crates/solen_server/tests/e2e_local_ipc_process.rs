@@ -122,10 +122,15 @@ async fn handle_mock_chat(
         tokio::time::sleep(Duration::from_millis(state.delay_ms)).await;
     }
     drop(active);
-    let reply = format!("echo:{text}");
-    let payload = serde_json::json!({
-        "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
-    });
+    let payload = if text == "show-model" {
+        serde_json::json!({"choices":[{"delta":{"content":body.get("model")},"finish_reason":"stop"}]})
+    } else if matches!(text.as_str(), "create-reminder" | "list-reminders") {
+        reminder_payload(&body, &text)
+    } else {
+        serde_json::json!({
+            "choices": [{"delta": {"content": format!("echo:{text}")}, "finish_reason": "stop"}]
+        })
+    };
     let usage = serde_json::json!({
         "choices": [],
         "usage": {"prompt_tokens": 10, "completion_tokens": 4}
@@ -136,6 +141,24 @@ async fn handle_mock_chat(
         .header("content-type", "text/event-stream")
         .body(Body::from(sse))
         .expect("synthetic mock sse response")
+}
+
+fn reminder_payload(body: &Value, text: &str) -> Value {
+    use serde_json::json;
+    if let Some(last) = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|m| m.last())
+        && last.get("role").and_then(Value::as_str) == Some("tool")
+    {
+        return json!({"choices":[{"delta":{"content":last.get("content")},"finish_reason":"stop"}]});
+    }
+    let args = if text == "create-reminder" {
+        json!({"action":"create","text":"synthetic","once_at_unix":4_000_000_000_i64})
+    } else {
+        json!({"action":"list"})
+    };
+    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rem-call","type":"function","function":{"name":"reminder","arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
 }
 
 async fn spawn_mock_llm(
@@ -227,7 +250,7 @@ async fn seed_access_rules(data_dir: &Path, sessions: &[&str]) {
                 principal_id: CLI_OWNER_PRINCIPAL_ID.to_owned(),
                 role: PrincipalRole::Owner,
                 direct_allowlisted: false,
-                allowed_tools: Vec::new(),
+                allowed_tools: vec!["reminder".into()],
                 updated_unix: 1,
             })
             .await
@@ -252,7 +275,7 @@ fn write_config(tmp: &TempDir, data_dir: &Path, mock_addr: SocketAddr, port: u16
          [storage]\ndata_dir = \"{data_dir}\"\n\n\
          [[providers]]\nid = \"mock\"\nkind = \"openai_compatible\"\n\
          base_url = \"http://{mock_addr}/v1\"\ndefault_model = \"mock-1\"\n\n\
-         [models]\ndefault = [{{ provider_id = \"mock\" }}]\n"
+         [models]\nsecondary = [{{ provider_id = \"mock\", model = \"B\" }}]\n"
     );
     std::fs::write(&config_path, body).expect("write config");
     #[cfg(unix)]
@@ -374,6 +397,91 @@ fn assert_reply(output: &Output, expected: &str, forbidden: &str) {
             "chat stdout contained another session's reply: {stdout}"
         );
     }
+}
+
+async fn run_turn(mut cmd: Command) -> Output {
+    tokio::task::spawn_blocking(move || cmd.output().expect("chat"))
+        .await
+        .expect("join")
+}
+
+#[tokio::test]
+async fn rejected_chat_exits_nonzero_without_upstream_traffic() {
+    let harness = start_daemon(&["allowed"], 0).await;
+    let mut unknown = chat_command(&harness, "allowed", "test");
+    unknown.args(["--model", "default"]);
+    for (cmd, reason) in [
+        (chat_command(&harness, "blocked", "denied"), "policy_denied"),
+        (unknown, "unknown_model_alias"),
+        (
+            chat_command(&harness, "allowed", &"x".repeat(26000)),
+            "context_budget_exceeded",
+        ),
+    ] {
+        let output = run_turn(cmd).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+        assert!(harness.mock.texts().is_empty());
+    }
+    let output = run_turn(chat_command(&harness, "allowed", "authorized")).await;
+    assert_reply(&output, "echo:authorized", "denied");
+    assert_eq!(harness.mock.texts(), ["authorized"]);
+    let mut secondary = chat_command(&harness, "allowed", "show-model");
+    secondary.args(["--model", "secondary"]);
+    assert_reply(&run_turn(secondary).await, "B", "mock-1");
+    assert_reply(
+        &run_turn(chat_command(&harness, "allowed", "show-model")).await,
+        "mock-1",
+        "B",
+    );
+    harness.stop();
+}
+
+#[cfg(feature = "reminders")]
+#[tokio::test]
+async fn local_reminder_is_rejected_before_persistence_across_disconnects() {
+    use solen_core::ports::ReminderStorePort;
+    let mut harness = start_daemon(&["tasks"], 0).await;
+    for (text, expected) in [
+        ("list-reminders", "\"count\":0"),
+        ("create-reminder", "local CLI cannot receive reminders"),
+        ("list-reminders", "\"count\":0"),
+    ] {
+        let output = run_turn(chat_command(&harness, "tasks", text)).await;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(expected),
+            "{output:?}"
+        );
+    }
+    harness.child.kill_and_wait();
+    let storage = SolenStorage::open_with_options(
+        &StorageConfig {
+            data_dir: harness.tmp.path().join("data"),
+        },
+        Arc::new(SystemClock),
+        StorageOpenOptions {
+            master_key: MasterKeySource::Explicit(MasterKey::new(MASTER_KEY).expect("key")),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("reopen");
+    let key = solen_core::channel::ConversationKey::parse("local:tasks").expect("key");
+    assert!(
+        storage
+            .list_jobs_for_conversation(&key)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    storage.checkpoint_and_close().await.expect("close");
+    harness.stop();
 }
 
 #[tokio::test]

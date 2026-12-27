@@ -29,13 +29,14 @@ class PublicPaths(unittest.TestCase):
     def test_public_paths(self):
         allowed = [
             "README.md", "README.zh.md", "deploy/README.md", "docs/brand/BRAND-GUIDE.md",
-            "docs/migration.md", "docs/web-ui.md", "frontend/README.md", "deploy/.env.solen.example",
+            "docs/decisions.md", "docs/migration.md", "docs/web-ui.md", "frontend/README.md", "deploy/.env.solen.example",
             "devops/config", "archive.rs", "docs/architecture-diagram.svg", "assets/plans.png",
         ]
         self.assertEqual(hygiene.check_tracked_paths(allowed), [])
 
     def test_private_paths(self):
         forbidden = [
+            "docs/Decisions.md", "docs/decisions/review.md", "docs/decisions-plan.md",
             "docs/RFC-0001.md", "CI-HARDENING-PLAN-REVIEW.md", "docs/implementation-plan-v2.md",
             "frontend/docs/plans/x.md", "REVIEW.md", "AGENTS.md", "CLAUDE.md", "a/CODEX.md",
             "a/GEMINI.md", "Readme.MD", "docs/Migration.md", "x/.CursorRules", "a/.clinerules",
