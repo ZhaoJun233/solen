@@ -320,6 +320,9 @@ struct AliasVisionMock {
     supported_alias: &'static str,
 }
 impl LlmProviderPort for AliasVisionMock {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        alias == self.supported_alias || alias == "text-only"
+    }
     fn provider_id(&self) -> &'static str {
         "vision_mock"
     }
@@ -480,7 +483,6 @@ async fn route_override_while_queued_uses_latest_conversation_model_alias() {
     assert_eq!(enricher.hits.load(Ordering::Acquire), 0);
     assert_eq!(llm.calls.load(Ordering::Acquire), 1);
 }
-
 #[tokio::test]
 async fn access_revoked_while_waiting_for_turn_permit_skips_enrichment_model_and_outbound() {
     let repos = Arc::new(InMemoryRepos::default());
@@ -523,7 +525,6 @@ async fn access_revoked_while_waiting_for_turn_permit_skips_enrichment_model_and
     assert_eq!(llm.calls.load(Ordering::Acquire), 0);
     assert_eq!(repos.sent_outbound.lock().expect("outbound").len(), 0);
 }
-
 #[derive(Default)]
 struct CaptureLlm {
     calls: AtomicUsize,
@@ -925,7 +926,6 @@ async fn blocked_mention_removal_still_replies_to_remaining_addressed_member() {
     assert!(prompt.contains("prompt_a"));
     assert!(!prompt.contains("prompt_b"));
 }
-
 mod r5_policy_consistency {
     use super::*;
     use solen_core::channel::ConversationKey;

@@ -32,14 +32,14 @@ pub(crate) async fn run_chat_uds(
                 "chat message must not be empty".to_owned(),
             ));
         }
-        return send_uds_chat_turn(
+        let result = send_uds_chat_turn(
             &socket_path,
             conversation_key.as_str(),
             trimmed,
             model_alias,
-            out,
         )
         .await;
+        return crate::render_chat_turn(result, out);
     }
     let mut line = String::new();
     loop {
@@ -55,14 +55,14 @@ pub(crate) async fn run_chat_uds(
         if matches!(trimmed, "/exit" | "/quit") {
             break;
         }
-        send_uds_chat_turn(
+        let result = send_uds_chat_turn(
             &socket_path,
             conversation_key.as_str(),
             trimmed,
             model_alias.clone(),
-            out,
         )
-        .await?;
+        .await;
+        crate::render_interactive_turn(result, out)?;
     }
     Ok(())
 }
@@ -72,8 +72,7 @@ async fn send_uds_chat_turn(
     conversation_key: &str,
     text: &str,
     model_alias: Option<String>,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
+) -> Result<String, CliError> {
     let request = LocalIpcRequest::Chat(LocalIpcChatRequest {
         conversation_key: conversation_key.to_owned(),
         text: text.to_owned(),
@@ -84,41 +83,36 @@ async fn send_uds_chat_turn(
     let response = send_local_ipc_request(socket_path, &request, timeout)
         .await
         .map_err(|err| CliError::LocalIpc(describe_local_ipc_error(&err, socket_path)))?;
+    chat_reply(response)
+}
+
+fn chat_reply(response: LocalIpcResponse) -> Result<String, CliError> {
     match response {
-        LocalIpcResponse::Chat(chat) => match chat.code {
-            LocalIpcChatCode::Replied => {
-                if let Some(reply) = chat.reply {
-                    writeln!(out, "{reply}")?;
-                } else {
-                    writeln!(out, "[replied]")?;
+        LocalIpcResponse::Chat(chat)
+            if chat.code == LocalIpcChatCode::Replied && chat.error_code.is_none() =>
+        {
+            Ok(chat.reply.unwrap_or_default())
+        }
+        LocalIpcResponse::Chat(chat) => {
+            let mut reason = chat.code.as_str().to_owned();
+            if let Some(code) = chat.error_code {
+                reason.push_str(" (");
+                reason.push_str(&code);
+                reason.push(')');
+                if code == "delivery_incomplete"
+                    && let Some(status) = chat.detail
+                {
+                    reason.push(' ');
+                    reason.push_str(&status);
                 }
             }
-            LocalIpcChatCode::Suppressed
-            | LocalIpcChatCode::Duplicate
-            | LocalIpcChatCode::Backpressure
-            | LocalIpcChatCode::Cancelled
-            | LocalIpcChatCode::Timeout
-            | LocalIpcChatCode::PolicyDenied
-            | LocalIpcChatCode::SafeErrorDeliveryFailed
-            | LocalIpcChatCode::SafeErrorDeliveryIncomplete
-            | LocalIpcChatCode::InternalError => {
-                let suffix = chat
-                    .error_code
-                    .map_or_else(String::new, |code| format!(" ({code})"));
-                writeln!(out, "[{}]{suffix}", chat.code.as_str())?;
-            }
-        },
-        LocalIpcResponse::Error(err) => {
-            return Err(CliError::LocalIpc(format!("{}: {}", err.code, err.detail)));
+            Err(CliError::ChatTurn(reason))
         }
-        LocalIpcResponse::Backup(_) | LocalIpcResponse::Doctor(_) => {
-            return Err(CliError::LocalIpc(
-                "unexpected response command for chat request".to_owned(),
-            ));
-        }
+        LocalIpcResponse::Error(err) => Err(CliError::ChatTurn(err.code)),
+        LocalIpcResponse::Backup(_) | LocalIpcResponse::Doctor(_) => Err(CliError::LocalIpc(
+            "unexpected response command for chat request".to_owned(),
+        )),
     }
-    out.flush()?;
-    Ok(())
 }
 
 fn describe_local_ipc_error(err: &LocalIpcClientError, socket_path: &Path) -> String {

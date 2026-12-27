@@ -104,7 +104,41 @@ impl From<sea_orm::DbErr> for Error {
     }
 }
 
+pub(crate) fn check_destination(
+    path: Option<&std::path::Path>,
+    env: &solen_core::config::EnvOverrides,
+    config: &SolenConfig,
+) -> std::result::Result<(), crate::ConfigLoadError> {
+    let Some(path) = path.filter(|_| env.data_dir.is_none()) else {
+        return Ok(());
+    };
+    let receipt = path.with_file_name("migration-report.json");
+    if !receipt
+        .try_exists()
+        .map_err(|source| crate::ConfigLoadError::ReadFile {
+            path: receipt,
+            source,
+        })?
+    {
+        return Ok(());
+    }
+    let db = config.storage.database_path();
+    match std::fs::metadata(&db) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        result => Err(crate::ConfigLoadError::ReadFile {
+            path: path.to_owned(),
+            source: std::io::Error::new(
+                result
+                    .err()
+                    .map_or(std::io::ErrorKind::InvalidData, |e| e.kind()),
+                "migrated database missing, empty or inaccessible. Check storage.data_dir before startup",
+            ),
+        }),
+    }
+}
+
 struct Plan {
+    messages: history::Messages,
     report: MigrationReport,
     now: i64,
     config: SolenConfig,
@@ -144,18 +178,22 @@ impl Plan {
         scope
     }
     fn insert(&mut self, table: &'static str, row: Vec<Value>) {
-        self.rows.entry(table).or_default().push(row);
+        if self.report.mode == MigrationMode::Apply {
+            self.rows.entry(table).or_default().push(row);
+        }
+        if table != "secrets" {
+            let stats = self.stats(table);
+            stats.migrated_rows = stats.migrated_rows.saturating_add(1);
+        }
     }
     fn finish(&mut self) {
         for (table, stats) in &mut self.report.target_tables {
             if stats.status == TableStatus::FeatureDisabled {
                 continue;
             }
-            stats.migrated_rows = if table == "secrets" {
-                self.secrets.len()
-            } else {
-                self.rows.get(table.as_str()).map_or(0, Vec::len)
-            } as u64;
+            if table == "secrets" {
+                stats.migrated_rows = self.secrets.len() as u64;
+            }
             // Secondary sources can expand or supplement the filtered primary input.
             // E.g. one scoped own-message may insert an entirely new history row.
             match table.as_str() {
@@ -211,6 +249,7 @@ pub async fn migrate_from_botagent(
     let mut plan = Plan {
         now,
         config: SolenConfig::default(),
+        messages: history::Messages::new(spec.mode)?,
         rows: BTreeMap::new(),
         secrets: BTreeMap::new(),
         report: MigrationReport {

@@ -69,11 +69,40 @@ impl BackpressureCounters {
     }
 }
 
+#[derive(Default)]
+struct DeliveryCounters {
+    delivered: AtomicU64,
+    partial: AtomicU64,
+    uncertain: AtomicU64,
+}
+
+impl DeliveryCounters {
+    fn counter(&self, status: DeliveryStatus) -> &AtomicU64 {
+        match status {
+            DeliveryStatus::Delivered => &self.delivered,
+            DeliveryStatus::PartialDelivered => &self.partial,
+            DeliveryStatus::Uncertain => &self.uncertain,
+        }
+    }
+}
+
+impl crate::EngineRuntime {
+    /// Ordinary outbound receipts of this status, including turns without a waiting client.
+    #[must_use]
+    pub fn ordinary_delivery_count(&self, status: DeliveryStatus) -> u64 {
+        self.supervisor
+            .as_ref()
+            .map_or(0, |supervisor| supervisor.ordinary_delivery_count(status))
+    }
+}
+
 /// Terminal result for a single submitted inbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnOutcome {
-    /// Assistant reply was generated, delivered outbound, and persisted.
+    /// Assistant reply was generated. Only the confirmed prefix is persisted.
     Replied {
+        /// Delivery certainty for the ordinary response.
+        status: DeliveryStatus,
         /// Final reply text delivered to the channel.
         reply_text: String,
         /// Optional platform message identifier returned by the channel adapter.
@@ -207,6 +236,7 @@ struct ActorSharedContext {
     trace_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     actor_deaths: Arc<AtomicU64>,
+    ordinary_deliveries: DeliveryCounters,
     safe_error_delivery_failures: Arc<AtomicU64>,
     // Per-turn token ceiling shared by every LLM call in one turn; `None` disables the cap.
     per_turn_max_tokens: Mutex<Option<u64>>,
@@ -322,6 +352,7 @@ impl ConversationSupervisor {
             trace_seq: Arc::new(AtomicU64::new(1)),
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             actor_deaths: Arc::new(AtomicU64::new(0)),
+            ordinary_deliveries: DeliveryCounters::default(),
             safe_error_delivery_failures: Arc::new(AtomicU64::new(0)),
             per_turn_max_tokens: Mutex::new(None),
         });
@@ -461,6 +492,15 @@ impl ConversationSupervisor {
     pub fn safe_error_delivery_failure_count(&self) -> u64 {
         self.shared
             .safe_error_delivery_failures
+            .load(Ordering::Acquire)
+    }
+
+    /// Counts one ordinary receipt per send, independently of batch size and fallback sends.
+    #[must_use]
+    pub fn ordinary_delivery_count(&self, status: DeliveryStatus) -> u64 {
+        self.shared
+            .ordinary_deliveries
+            .counter(status)
             .load(Ordering::Acquire)
     }
 
@@ -631,10 +671,15 @@ impl ConversationSupervisor {
             token.cancel();
         }
         self.shared.ports.memory.delete_summary(key).await?;
-        // Context text is assembled per turn. Only pacing state survives on the actor.
-        if let Ok(mut cooldowns) = self.shared.cooldowns.lock() {
-            cooldowns.remove(key);
-        }
+        // Both resident and recreated actors consult this same deadline map.
+        self.shared
+            .cooldowns
+            .lock()
+            .map_err(|_poisoned| SolenError::Internal {
+                component: "engine",
+                detail: "interjection cooldown lock poisoned".to_owned(),
+            })?
+            .remove(key);
         Ok(())
     }
 

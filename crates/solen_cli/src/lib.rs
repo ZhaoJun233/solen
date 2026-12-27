@@ -271,6 +271,9 @@ pub enum CliError {
         "online local chat over the local UDS socket is only supported on Linux; pass --standalone for the offline zero-tool single-process mode"
     )]
     OnlineChatUnsupported,
+    /// A completed chat request without a normal reply.
+    #[error("chat failed: {0}")]
+    ChatTurn(String),
     /// Local UDS IPC transport or protocol failure.
     #[error("local IPC failed: {0}")]
     LocalIpc(String),
@@ -594,10 +597,12 @@ async fn run_chat_standalone(
         }
         Err(err) => return Err(CliError::Storage(err)),
     };
-    writeln!(
-        out,
-        "[standalone] offline single-process mode: zero tools enabled (no MCP or built-in tools are loaded or called)"
-    )?;
+    if single_message.is_none() {
+        writeln!(
+            out,
+            "[standalone] offline single-process mode: zero tools enabled (no MCP or built-in tools are loaded or called)"
+        )?;
+    }
     let storage_arc = Arc::new(storage.clone());
 
     let monotonic: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
@@ -653,7 +658,10 @@ async fn run_chat_standalone(
     .with_per_turn_max_tokens(loaded.budget.per_turn_max_tokens);
 
     let turn_res = if let Some(msg) = single_message {
-        execute_single_chat_turn(&engine, &local_channel, session, &msg, model_alias, out).await
+        render_chat_turn(
+            execute_single_chat_turn(&engine, &local_channel, session, &msg, model_alias).await,
+            out,
+        )
     } else {
         run_interactive_chat_loop(
             &engine,
@@ -683,8 +691,7 @@ async fn execute_single_chat_turn(
     session: &str,
     text: &str,
     model_alias: Option<String>,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
+) -> Result<String, CliError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(CliError::InvalidInput(
@@ -701,8 +708,17 @@ async fn execute_single_chat_turn(
             Some(Arc::clone(&sink) as Arc<dyn LlmStreamSink>),
             None,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            let reason = err
+                .chat_rejection()
+                .map_or_else(|| err.kind().as_str(), |reason| reason.as_str());
+            CliError::ChatTurn(reason.to_owned())
+        })?;
     match outcome {
+        TurnOutcome::Replied { status, .. } if !status.is_complete() => Err(CliError::ChatTurn(
+            format!("delivery_incomplete ({})", status.as_str()),
+        )),
         TurnOutcome::Replied { reply_text, .. } => {
             let streamed = sink.take_text();
             let rendered = if streamed.is_empty() {
@@ -710,28 +726,48 @@ async fn execute_single_chat_turn(
             } else {
                 streamed
             };
-            writeln!(out, "{rendered}")?;
+            Ok(rendered)
         }
-        TurnOutcome::RepliedSafeError { safe_message, .. } => {
-            writeln!(out, "{safe_message}")?;
+        TurnOutcome::RepliedSafeError { .. } => {
+            Err(CliError::ChatTurn("safe_error_delivered".into()))
         }
-        TurnOutcome::SafeErrorDeliveryFailed { trace_id } => {
-            writeln!(out, "[error delivery failed] [trace: {trace_id}]")?;
+        TurnOutcome::SafeErrorDeliveryFailed { .. } => {
+            Err(CliError::ChatTurn("safe_error_delivery_failed".into()))
         }
-        TurnOutcome::SafeErrorDeliveryIncomplete { trace_id, status } => {
-            writeln!(
-                out,
-                "[error delivery incomplete: {}] [trace: {trace_id}]",
-                status.as_str()
-            )?;
-        }
-        TurnOutcome::Cancelled => {
-            writeln!(out, "[cancelled]")?;
-        }
-        TurnOutcome::Duplicate | TurnOutcome::Suppressed(_) | TurnOutcome::DroppedBackpressure => {}
+        TurnOutcome::SafeErrorDeliveryIncomplete { status, .. } => Err(CliError::ChatTurn(
+            format!("safe_error_delivery_incomplete ({})", status.as_str()),
+        )),
+        TurnOutcome::Cancelled => Err(CliError::ChatTurn("cancelled".into())),
+        TurnOutcome::Duplicate => Err(CliError::ChatTurn("duplicate".into())),
+        TurnOutcome::Suppressed(_) => Err(CliError::ChatTurn("suppressed".into())),
+        TurnOutcome::DroppedBackpressure => Err(CliError::ChatTurn("backpressure".into())),
     }
+}
+
+fn render_chat_turn(
+    result: Result<String, CliError>,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = result?;
+    if reply.trim().is_empty() {
+        return Err(CliError::ChatTurn("empty_reply".into()));
+    }
+    writeln!(out, "{reply}")?;
     out.flush()?;
     Ok(())
+}
+
+fn render_interactive_turn(
+    result: Result<String, CliError>,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match render_chat_turn(result, out) {
+        Err(error @ CliError::ChatTurn(_)) => {
+            writeln!(std::io::stderr().lock(), "{error}")?;
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 async fn run_interactive_chat_loop(
@@ -756,15 +792,15 @@ async fn run_interactive_chat_loop(
         if matches!(trimmed, "/exit" | "/quit") {
             break;
         }
-        execute_single_chat_turn(
+        let result = execute_single_chat_turn(
             engine,
             local,
             session,
             trimmed,
             model_alias.map(str::to_owned),
-            out,
         )
-        .await?;
+        .await;
+        render_interactive_turn(result, out)?;
     }
     Ok(())
 }

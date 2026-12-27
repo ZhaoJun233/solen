@@ -87,6 +87,12 @@ pub(super) fn validate_paths(spec: &LegacyMigrationSpec) -> Result<PathBuf> {
     crate::preflight_legacy_migration(spec).map_err(|_err| Error::InvalidPath)?;
     let source = fs::canonicalize(&spec.source_db)?;
     let root = source.parent().ok_or(Error::InvalidPath)?;
+    if std::path::absolute(&spec.output_dir)?
+        .to_str()
+        .is_none_or(|s| s.contains(['?', '#', '%']))
+    {
+        return Err(Error::InvalidPath);
+    }
     let output = crate::resolve_path_without_creating(&spec.output_dir)?;
     if output.starts_with(root)
         || source.starts_with(&output)

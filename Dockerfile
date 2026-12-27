@@ -25,7 +25,7 @@ RUN case "$TARGETARCH" in \
 COPY crates/ crates/
 ARG SOLEN_CARGO_FLAGS=""
 RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac && \
-    install -d -o 65532 -g 65532 -m 0700 /rootfs/data && \
+    install -d -o 65532 -g 65532 -m 0700 /rootfs/data /rootfs/backups && \
     install -d -o 65532 -g 65532 -m 0755 /rootfs/etc/solen
 
 FROM sources AS headless-builder

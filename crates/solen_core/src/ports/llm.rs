@@ -242,6 +242,12 @@ impl StreamDeltaState {
 
 /// Layer 1 LLM routing and streaming execution port.
 pub trait LlmProviderPort: Send + Sync {
+    /// Only an exact configured route qualifies for an explicit override. Internal aliases may
+    /// still use fallback routing. Providers without a route catalog reject overrides by default.
+    fn has_model_alias(&self, _alias: &str) -> bool {
+        false
+    }
+
     /// Whether the effective route can accept validated inline images.
     fn supports_vision_for_alias(&self, _model_alias: &str) -> VisionCapability {
         VisionCapability::Unsupported
@@ -292,6 +298,26 @@ mod tests {
     use super::{
         LlmRequest, LlmStreamEvent, LlmStreamSink, StreamDeltaState, TokenUsage, TurnBudgetTracker,
     };
+
+    #[test]
+    fn providers_without_routes_reject_explicit_aliases() {
+        struct NoRoutes;
+        impl super::LlmProviderPort for NoRoutes {
+            fn provider_id(&self) -> &'static str {
+                "synthetic"
+            }
+
+            fn complete<'a>(
+                &'a self,
+                _: &'a LlmRequest,
+            ) -> super::BoxFuture<'a, Result<super::LlmResponse, super::SolenError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let provider: &dyn super::LlmProviderPort = &NoRoutes;
+        assert!(!provider.has_model_alias("default"));
+        assert!(!provider.has_model_alias("missing"));
+    }
 
     #[derive(Default)]
     struct RecordingSink {

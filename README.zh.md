@@ -105,6 +105,9 @@ curl -fsS http://127.0.0.1:18245/readyz > /dev/null
 - `solen chat` 需要上游 LLM 供应商：在 `solen init` 中追加 `--provider-id default --provider-base-url https://llm.example.com/v1 --provider-model your-model --provider-api-key-ref '${LLM_API_KEY}'` 并导出 `LLM_API_KEY`；未配置供应商时 `init`、`doctor`、`status`、`rbac` 与 `backup` 仍可正常使用。
 - 在线 `solen doctor`、`backup` 与 `chat` 走 Linux UDS 套接字 `<data_dir>/run/solen.sock`（权限 `0700`/`0600`，同 UID `SO_PEERCRED` 校验）；在线 `solen rbac` 通过回环 HTTP 控制面（`/api/v1/access-rules`）通信，需携带 `SOLEN_CONTROL_TOKEN`。Windows 或非 Linux 宿主不提供 UDS 在线路径，请显式使用 `solen chat --standalone` 的离线零工具单进程模式。
 
+- `solen chat --message` 仅在获得完整正常答复时将答复写入 stdout 并退出 0。拒绝、超时、背压、取消、内部错误、安全兜底、投递不完整、重复和抑制均将原因写入 stderr 并以非零状态退出。请勿自动重试已处理的重复请求。交互模式报告单轮问题后继续读取输入。
+- 本地 CLI 没有常驻推送终点，禁止新建提醒。旧本地提醒不会自动删除，也不会补发到 CLI。调度器仍可能按原计划领取并推进任务，运行记录不代表送达。请查询并取消未到期或周期性的本地任务，按需在能接收推送的通道重建。
+
 ### 路径 B — GHCR 镜像 + 根目录 `docker-compose.yml`（Linux + Docker）
 
 如需对话，首次初始化前导出 LLM_API_KEY，替换供应商地址和模型，用下面的命令替代第 2 步的默认初始化命令。
@@ -127,11 +130,18 @@ docker compose up -d --wait
 docker compose exec solen solen doctor
 docker compose exec solen solen status
 docker compose exec solen solen rbac set --scope-key local:cli --principal-id cli-owner --role owner
-docker compose exec solen solen backup --output "/data/solen-backup-$(date +%s).db"
+name="solen-backup-$(date +%s).db"
+install -d -m 0700 "$HOME/solen-backups" &&
+docker compose exec solen solen backup --output "/backups/$name" &&
+docker compose cp "solen:/backups/$name" "$HOME/solen-backups/$name" &&
+chmod 0600 "$HOME/solen-backups/$name" &&
+sqlite3 -readonly "$HOME/solen-backups/$name" 'PRAGMA integrity_check;'
 # docker compose exec solen solen chat --message "hello solen"
 ```
 
 - `solen` 服务强制最小权限与资源护栏（`user: 65532:65532`、`read_only: true`、`cap_drop: ["ALL"]`、`no-new-privileges:true`、`mem_limit: 128m`），配置卷以 `:ro` 挂载，并使用项目独立的默认网络，不接入任何共享外部网络。旧部署模板、systemd 单元与迁移脚本见 [deploy/README.md](deploy/README.md)。
+
+- 宿主机 SQLite 命令应返回 `ok`。只有守护服务挂载 `solen-backups` 到 `/backups`（属主 `65532:65532`，目录 `0700`，文件 `0600`）。每次请使用新文件名，已有目标和 `/data` 内的路径都会被拒绝。重建容器或执行 `docker compose down` 会保留卷，`docker compose down -v` 会删除备份、数据和配置卷。请在卷外保留已校验的私有副本。
 
 ## 从源码构建
 
@@ -161,6 +171,7 @@ cargo run -p solen_cli --bin solen -- config check --config config.example.toml
 - [部署与 Compose 指南](deploy/README.md) — 多架构镜像构建、根目录 `docker-compose.yml`、systemd 单元与旧库切换脚本
 - [可选 Web UI 控制台](docs/web-ui.md) — 产品截图、前端技术栈与 `web-ui` 构建方式
 - [旧库迁移指南](docs/migration.md) — `solen migrate-from-botagent`（`v14..=v20`）
+- [项目关键决策记录](docs/decisions.md)
 - [Solen 品牌与视觉规范](docs/brand/BRAND-GUIDE.md)
 
 ## 开源协议

@@ -48,6 +48,18 @@ impl BuiltinToolsProvider {
         let now_unix = read_now_unix(&*self.deps.time_source);
 
         match action {
+            "create"
+                if ctx
+                    .conversation_key
+                    .as_str()
+                    .split_once(':')
+                    .is_some_and(|(channel, _)| channel.eq_ignore_ascii_case("local")) =>
+            {
+                Ok(ToolOutput::err_bounded(
+                    "Cannot create a reminder. The local CLI cannot receive reminders when due. You can list or cancel existing reminders.",
+                    ctx.max_output_bytes,
+                ))
+            }
             "create" => self.reminder_create(ctx, store, arguments, now_unix).await,
             "list" => {
                 let jobs = store

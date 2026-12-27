@@ -5,7 +5,7 @@ use std::sync::Arc;
 use solen_core::channel::ConversationKey;
 use solen_core::config::EngineSettings;
 use solen_core::content::ContentBlock;
-use solen_core::error::SolenError;
+use solen_core::error::{ChatRejection, SolenError};
 use solen_core::ports::{
     CancelTokenPort, ConversationRecord, ConversationRepo, ConversationSummary, InboundMessage,
     LlmMessage, LlmProviderPort, LlmRequest, MemoryRepo, StoredMessage, ToolSpec,
@@ -24,6 +24,99 @@ pub struct AssembledContext {
     pub estimated_tokens: usize,
     /// Highest message ID already covered by the stored rolling summary (0 if none).
     pub summary_covered_until_id: i64,
+    history_count: usize,
+    system_boundaries: Vec<usize>,
+}
+
+fn tool_tokens(tools: &[ToolSpec]) -> usize {
+    tools.iter().fold(0usize, |total, tool| {
+        total
+            .saturating_add(estimate_text_tokens(tool.name.as_str()))
+            .saturating_add(estimate_text_tokens(&tool.description))
+            .saturating_add(estimate_text_tokens(&tool.input_schema.to_string()))
+    })
+}
+
+fn message_tokens(message: &LlmMessage) -> usize {
+    let blocks = estimate_blocks_tokens(&message.blocks)
+        .saturating_add(
+            message
+                .tool_call_id
+                .as_deref()
+                .map_or(0, estimate_text_tokens),
+        )
+        .saturating_add(message.tool_name.as_deref().map_or(0, estimate_text_tokens));
+    message.tool_calls.iter().fold(blocks, |total, call| {
+        total
+            .saturating_add(estimate_text_tokens(&call.call_id))
+            .saturating_add(estimate_text_tokens(&call.tool_name))
+            .saturating_add(estimate_text_tokens(&call.arguments.to_string()))
+    })
+}
+
+fn request_tokens(request: &LlmRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .map(message_tokens)
+        .fold(tool_tokens(&request.tools), usize::saturating_add)
+}
+
+impl AssembledContext {
+    /// Only the initial history and appended system sections may be evicted. Tool pairs are mandatory.
+    pub(crate) fn fit_request(&mut self, budget: usize) -> Result<(), SolenError> {
+        let mut used = request_tokens(&self.request);
+        if used <= budget {
+            self.estimated_tokens = used;
+            return Ok(());
+        }
+        let mut remove = 0usize;
+        for old in self
+            .request
+            .messages
+            .iter()
+            .skip(1)
+            .take(self.history_count)
+        {
+            if used <= budget {
+                break;
+            }
+            used = used.saturating_sub(message_tokens(old));
+            remove = remove.saturating_add(1);
+        }
+        self.request.messages.drain(1..=remove);
+        self.history_count = self.history_count.saturating_sub(remove);
+        if let Some(ContentBlock::Text { text }) = self
+            .request
+            .messages
+            .first_mut()
+            .and_then(|msg| msg.blocks.first_mut())
+        {
+            while used > budget {
+                let Some(boundary) = self.system_boundaries.pop() else {
+                    break;
+                };
+                used = used.saturating_sub(estimate_text_tokens(text).max(1));
+                text.truncate(boundary);
+                used = used.saturating_add(estimate_text_tokens(text).max(1));
+            }
+        }
+        self.estimated_tokens = request_tokens(&self.request);
+        if self.estimated_tokens > budget {
+            return Err(ChatRejection::ContextBudgetExceeded.into());
+        }
+        Ok(())
+    }
+}
+
+fn append_optional(text: &mut String, boundaries: &mut Vec<usize>, section: &str, limit: usize) {
+    let start = text.len();
+    text.push_str(section);
+    if estimate_text_tokens(text).max(1) <= limit {
+        boundaries.push(start);
+    } else {
+        text.truncate(start);
+    }
 }
 
 /// Estimates token count conservatively from UTF-8 character count (`ceil(chars / 4)`).
@@ -81,11 +174,22 @@ pub fn extract_query_text(blocks: &[ContentBlock]) -> String {
     parts.join(" ")
 }
 
+fn persona_prompt(settings: &EngineSettings, conversation: Option<&ConversationRecord>) -> String {
+    let mut prompt = settings.system_prompt.clone();
+    if let Some(persona) = conversation.and_then(|c| c.persona_id.as_deref())
+        && !persona.trim().is_empty()
+    {
+        prompt.push_str("\nActive persona: ");
+        prompt.push_str(persona.trim());
+    }
+    prompt
+}
+
 /// Assembles persona + rolling summary + scoped FTS5 memory recall + sliding-window history
 /// within `settings.context_token_budget`.
 ///
 /// # Errors
-/// Propagates storage port read failures.
+/// Rejects mandatory content over budget and propagates storage read failures.
 pub async fn assemble_context(
     settings: &EngineSettings,
     conversation: Option<&ConversationRecord>,
@@ -95,16 +199,17 @@ pub async fn assemble_context(
     memory_repo: &dyn MemoryRepo,
 ) -> Result<AssembledContext, SolenError> {
     let budget = settings.context_token_budget;
-    let mut used_tokens: usize = 0;
+    let mut system_boundaries = Vec::new();
     let mut messages = Vec::new();
 
     // 1. Persona system prompt.
-    let mut system_text = settings.system_prompt.clone();
-    if let Some(persona) = conversation.and_then(|c| c.persona_id.as_deref())
-        && !persona.trim().is_empty()
-    {
-        system_text.push_str("\nActive persona: ");
-        system_text.push_str(persona.trim());
+    let mut system_text = persona_prompt(settings, conversation);
+
+    let current_msg = LlmMessage::new("user", inbound.blocks.clone());
+    let reserved = message_tokens(&current_msg).saturating_add(tool_tokens(&visible_tools));
+    let system_limit = budget.saturating_sub(reserved);
+    if estimate_text_tokens(&system_text).max(1) > system_limit {
+        return Err(ChatRejection::ContextBudgetExceeded.into());
     }
 
     // 2. Rolling summary (if present).
@@ -113,8 +218,12 @@ pub async fn assemble_context(
     if let Some(ref rolling) = summary
         && !rolling.summary_text.trim().is_empty()
     {
-        system_text.push_str("\n\nConversation summary:\n");
-        system_text.push_str(rolling.summary_text.trim());
+        append_optional(
+            &mut system_text,
+            &mut system_boundaries,
+            &format!("\n\nConversation summary:\n{}", rolling.summary_text.trim()),
+            system_limit,
+        );
     }
 
     // 3. On-demand FTS5 memory recall strictly scoped to `inbound.conversation_key`.
@@ -131,25 +240,25 @@ pub async fn assemble_context(
                 settings.memory_recall_limit.min(100),
             )
             .await?;
-        if !facts.is_empty() {
-            system_text.push_str("\n\nRelevant scoped memory facts:");
-            for fact in facts {
-                system_text.push_str("\n- [");
-                system_text.push_str(&fact.category);
-                system_text.push_str("] ");
-                system_text.push_str(&fact.content);
-            }
+        let before_facts = system_boundaries.len();
+        for fact in facts {
+            let header = if system_boundaries.len() == before_facts {
+                "\n\nRelevant scoped memory facts:"
+            } else {
+                ""
+            };
+            append_optional(
+                &mut system_text,
+                &mut system_boundaries,
+                &format!("{header}\n- [{}] {}", fact.category, fact.content),
+                system_limit,
+            );
         }
     }
 
     let system_msg = LlmMessage::new("system", vec![ContentBlock::Text { text: system_text }]);
-    used_tokens = used_tokens.saturating_add(estimate_blocks_tokens(&system_msg.blocks));
+    let history_budget = system_limit.saturating_sub(message_tokens(&system_msg));
     messages.push(system_msg);
-
-    // Reserve tokens for the current user message so it is never dropped.
-    let current_msg = LlmMessage::new("user", inbound.blocks.clone());
-    let current_tokens = estimate_blocks_tokens(&current_msg.blocks);
-    let history_budget = budget.saturating_sub(used_tokens.saturating_add(current_tokens));
 
     // 4. Sliding-window recent messages (keep newest messages first within remaining budget).
     let recent = conv_repo
@@ -172,11 +281,10 @@ pub async fn assemble_context(
         selected_history.push(candidate);
     }
     selected_history.reverse();
-    used_tokens = used_tokens.saturating_add(history_tokens);
+    let history_count = selected_history.len();
     messages.extend(selected_history);
 
     // 5. Current inbound message.
-    used_tokens = used_tokens.saturating_add(current_tokens);
     messages.push(current_msg);
 
     let model_alias = inbound
@@ -185,7 +293,9 @@ pub async fn assemble_context(
         .or_else(|| conversation.and_then(|c| c.model_override.clone()))
         .unwrap_or_else(|| "default".to_owned());
 
-    Ok(AssembledContext {
+    let mut assembled = AssembledContext {
+        history_count,
+        system_boundaries,
         request: LlmRequest {
             model_alias,
             messages,
@@ -193,13 +303,17 @@ pub async fn assemble_context(
             max_output_tokens: None,
             turn_budget: None,
         },
-        estimated_tokens: used_tokens,
+        estimated_tokens: 0,
         summary_covered_until_id,
-    })
+    };
+    assembled.fit_request(budget)?;
+    Ok(assembled)
 }
 
 /// Parameters controlling a single background rolling-summary compaction job.
 pub struct SummaryCompactionRequest {
+    /// Same input ceiling as foreground completions.
+    pub context_token_budget: usize,
     /// Target conversation scope key.
     pub key: ConversationKey,
     /// Fallback `covered_until_msg_id` floor when no summary row is cached yet.
@@ -221,6 +335,7 @@ pub async fn maybe_compact_summary(
     commit_gate: &tokio::sync::Mutex<()>,
 ) {
     let SummaryCompactionRequest {
+        context_token_budget,
         key,
         fallback_covered_until_id,
         trigger_threshold,
@@ -285,6 +400,9 @@ pub async fn maybe_compact_summary(
         turn_budget: None,
     };
 
+    if request_tokens(&request) > context_token_budget {
+        return;
+    }
     match llm.complete_stream(&request, None, cancel).await {
         Ok(resp) if !resp.text.trim().is_empty() => {
             // Serialize only the final validation and write with clear; never hold across generation.

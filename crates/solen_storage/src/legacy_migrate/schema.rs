@@ -223,7 +223,84 @@ pub(super) async fn inspect<'a>(
     }
     Ok(Source { db, present })
 }
+const PAGE: usize = 256;
+
 impl Source<'_> {
+    pub(super) async fn check_message_keys(&self) -> Result<()> {
+        if !self.present.contains("messages") {
+            return Ok(());
+        }
+        // Older exports need not declare a primary key. Check actual values in the immutable snapshot.
+        let sql = "SELECT 1 FROM messages GROUP BY source_key,seq
+                   HAVING count(*) > 1 OR typeof(source_key) != 'text'
+                       OR typeof(seq) != 'integer' LIMIT 1";
+        if !query(self.db, sql).await?.is_empty() {
+            return Err(Error::CorruptSourceDatabase);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn message_page(
+        &self,
+        after: Option<(String, i64)>,
+    ) -> Result<Vec<QueryResult>> {
+        if !self.present.contains("messages") {
+            return Ok(Vec::new());
+        }
+        let (filter, params) = match after {
+            None => ("", vec![]),
+            Some((key, seq)) => (
+                "WHERE (source_key,seq) > (?,?)",
+                vec![sea_orm::Value::from(key), seq.into()],
+            ),
+        };
+        let sql = format!(
+            "SELECT source_key,seq,qq_message_id,recalled,archived
+                           FROM messages {filter} ORDER BY source_key,seq LIMIT {PAGE}"
+        );
+        let statement = Statement::from_sql_and_values(DatabaseBackend::Sqlite, sql, params);
+        Ok(self.db.query_all_raw(statement).await?)
+    }
+
+    pub(super) async fn bodies(&self, keys: Vec<(String, i64)>) -> Result<Vec<QueryResult>> {
+        let count = keys.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["(?,?)"; count].join(",");
+        let params = keys
+            .into_iter()
+            .flat_map(|(key, seq)| [sea_orm::Value::from(key), seq.into()]);
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "WITH wanted(source_key,seq) AS (VALUES {placeholders})
+            SELECT m.source_key,m.seq,role,text,time_unix,sender_name,sender_id,qq_message_id,images
+            FROM wanted JOIN messages m ON m.source_key=wanted.source_key AND m.seq=wanted.seq
+            ORDER BY m.source_key,m.seq"
+                ),
+                params,
+            ))
+            .await?;
+        if rows.len() != count {
+            return Err(Error::CorruptSourceDatabase);
+        }
+        Ok(rows)
+    }
+
+    pub(super) async fn scoped_page(&self, offset: u64) -> Result<Vec<QueryResult>> {
+        if !self.present.contains("own_messages_scoped") {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT conversation_key,native_message_id,text,at_unix
+                           FROM own_messages_scoped ORDER BY conversation_key,native_message_id
+                           LIMIT {PAGE} OFFSET {offset}"
+        );
+        query(self.db, &sql).await
+    }
     pub(super) async fn rows(
         &self,
         table: &'static str,

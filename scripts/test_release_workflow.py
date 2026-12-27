@@ -323,7 +323,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertEqual({url for url in links if not url.startswith("https://")},
                          {"LICENSE-MIT", "LICENSE-APACHE", "config.example.toml"})
         for path in ("README.zh.md", "deploy/README.md", "docs/web-ui.md",
-                     "docs/migration.md", "docs/brand/BRAND-GUIDE.md"):
+                     "docs/decisions.md", "docs/migration.md", "docs/brand/BRAND-GUIDE.md"):
             self.assertIn(blob + path, links)
         for theme in ("light", "dark"):
             self.assertIn(raw + f"assets/brand/solen-{theme}.svg", links)

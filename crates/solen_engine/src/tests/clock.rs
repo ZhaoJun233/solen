@@ -90,6 +90,67 @@ pub(super) fn build_with_clocks(
 }
 
 #[tokio::test]
+async fn summary_clear_resets_cooldown_with_or_without_actor_eviction() {
+    use solen_core::ports::BotControlPort as _;
+    for reap in [false, true] {
+        for clear in [false, true] {
+            let monotonic = Arc::new(ManualClock::default());
+            let repos = Arc::new(InMemoryRepos::default());
+            let engine = build_with_clocks(
+                EngineSettings {
+                    group_interjection_enabled: true,
+                    group_interjection_cooldown_secs: 30,
+                    group_debounce_ms: 0,
+                    actor_idle_evict_secs: 10,
+                    ..EngineSettings::default()
+                },
+                &repos,
+                Arc::new(InspectingLlm::default()),
+                Arc::new(VirtualClock::new(1000)),
+                Arc::new(AlwaysInterject),
+                monotonic.clone(),
+            );
+            let msg = |id| {
+                local_msg(
+                    "local:clear",
+                    id,
+                    "hello",
+                    ChatVisibility::Group,
+                    MentionKind::Ambient,
+                )
+            };
+            let next = msg("second");
+            assert!(matches!(
+                engine.handle_message(msg("first"), None, None).await,
+                Ok(TurnOutcome::Replied { .. })
+            ));
+            monotonic.advance(11);
+            if reap {
+                assert_eq!(engine.reap_idle_actors().await, 1);
+            }
+            if clear {
+                engine
+                    .clear_conversation_context(&next.conversation_key)
+                    .await
+                    .expect("clear");
+            }
+            assert_eq!(engine.active_actor_count(), usize::from(!reap));
+            assert_eq!(repos.messages.lock().expect("messages").len(), 2);
+            let outcome = engine.handle_message(next, None, None).await.expect("turn");
+            if clear {
+                assert!(matches!(outcome, TurnOutcome::Replied { .. }));
+            } else {
+                assert_eq!(
+                    outcome,
+                    TurnOutcome::Suppressed(PacingDecision::SuppressedPacing)
+                );
+            }
+            engine.shutdown(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn wall_clock_jumps_do_not_change_idle_or_interjection_deadlines() {
     let wall = Arc::new(VirtualClock::new(1_700_000_000));
     let monotonic = Arc::new(ManualClock::default());

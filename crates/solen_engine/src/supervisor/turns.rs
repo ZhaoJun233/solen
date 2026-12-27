@@ -50,10 +50,9 @@ fn check_batch_pacing(
     } else {
         MentionKind::Ambient
     };
-    // A re-created actor can pass its local check while the supervisor still holds a
-    // cooldown. A denied attempt must not start a second cooldown at the retry time.
+    // A denied reservation must not advance the actor's percentile sequence.
     let previous_state = pacing_state.clone();
-    let pacing_decision = pacing_state.evaluate_for_scope(
+    let pacing_decision = pacing_state.evaluate_with_shared_cooldown(
         PacingInput {
             defaults: effective_pacing,
             conversation_key: &head.inbound.conversation_key,
@@ -424,15 +423,41 @@ impl PreparedTurn<'_> {
         let merged_inbound = build_merged_inbound(self.batch, head);
         let (snapshot_version, visible_tools) =
             visible_tools_for_turn(self.shared, &auth, &merged_inbound);
-        let assembled = assemble_context(
-            &self.shared.settings,
-            self.existing_conv.as_ref(),
-            &merged_inbound,
-            visible_tools,
-            &*self.shared.ports.conversations,
-            &*self.shared.ports.memory,
-        )
-        .await?;
+        let explicit = merged_inbound.model_alias.as_deref().or_else(|| {
+            self.existing_conv
+                .as_ref()
+                .and_then(|c| c.model_override.as_deref())
+        });
+        let assembled =
+            if explicit.is_some_and(|alias| !self.shared.ports.llm.has_model_alias(alias)) {
+                Err(solen_core::error::ChatRejection::UnknownModelAlias.into())
+            } else {
+                assemble_context(
+                    &self.shared.settings,
+                    self.existing_conv.as_ref(),
+                    &merged_inbound,
+                    visible_tools,
+                    &*self.shared.ports.conversations,
+                    &*self.shared.ports.memory,
+                )
+                .await
+            };
+        let assembled = match assembled {
+            Ok(context) => context,
+            Err(err) if err.chat_rejection().is_some() => {
+                drop(media);
+                return finalize_turn(
+                    &head.turn_cancel,
+                    self.shared,
+                    &merged_inbound,
+                    self.batch,
+                    0,
+                    Err(err),
+                )
+                .await;
+            }
+            Err(err) => return Err(err),
+        };
         let muted_now =
             match load_conversation_cancellable(self.shared, self.key, self.cancel_token).await {
                 Ok(record) => record.is_some_and(|item| item.muted),
@@ -456,11 +481,12 @@ impl PreparedTurn<'_> {
         let Some(head) = self.batch.get(trigger_idx) else {
             return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
         };
+        let summary_covered_until_id = assembled.summary_covered_until_id;
         let llm_result = run_llm_and_tool_loop(
             self.shared,
             head,
             &auth,
-            assembled.request,
+            assembled,
             snapshot_version,
             &self.snapshot,
             head.sink.as_deref(),
@@ -476,7 +502,7 @@ impl PreparedTurn<'_> {
             self.shared,
             &merged_inbound,
             self.batch,
-            assembled.summary_covered_until_id,
+            summary_covered_until_id,
             llm_result,
         )
         .await

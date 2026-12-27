@@ -10,9 +10,9 @@ use solen_core::{
         AccessRule, AccessRuleRepo, BackpressureStatus, BotControlPort, ChannelStatus,
         ControlAdminPort, ControlAuthPort, ControlFuture, ControlPortError as Error,
         ControlRuntime, ControlStatus, ConversationDetail, ConversationListQuery, ConversationPage,
-        ConversationPatch, ConversationRecord, ConversationRepo, MemoryFact, MemoryRepo,
-        ProviderStatus, ReloadResult, ReminderMetadata, SecretStore, SecretValue, SummaryWatermark,
-        ToolRegistryPort,
+        ConversationPatch, ConversationRecord, ConversationRepo, FieldPatch, LlmProviderPort,
+        MemoryFact, MemoryRepo, ProviderStatus, ReloadResult, ReminderMetadata, SecretStore,
+        SecretValue, SummaryWatermark, ToolRegistryPort,
     },
 };
 use solen_engine::EngineRuntime;
@@ -168,6 +168,15 @@ impl ControlAdminPort for ControlFacade {
         patch: ConversationPatch,
     ) -> ControlFuture<'_, ConversationRecord> {
         Box::pin(async move {
+            if let FieldPatch::Set(alias) = &patch.model_override
+                && !self.providers.has_model_alias(alias)
+            {
+                let reason = solen_core::error::ChatRejection::UnknownModelAlias;
+                return Err(Error::InvalidRequest {
+                    code: reason.as_str(),
+                    message: reason.safe_user_message().into(),
+                });
+            }
             self.storage
                 .patch_conversation(&key, &patch)
                 .await?

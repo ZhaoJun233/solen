@@ -538,6 +538,7 @@ pub(super) fn build_merged_inbound(batch: &[TurnWork], anchor: &TurnWork) -> Inb
     merged
 }
 
+/// The shared deadline is authoritative even when an actor survives a context clear.
 pub(super) fn reserve_interjection(
     shared: &ActorSharedContext,
     key: &ConversationKey,

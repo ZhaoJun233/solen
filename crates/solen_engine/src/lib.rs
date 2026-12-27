@@ -2541,7 +2541,6 @@ mod tests {
         assert_eq!((r1.claimed, r1.delivered, r1.failed), (2, 1, 1));
         assert_eq!(dispatcher.tick_once().await.claimed, 0);
         assert_eq!(repos.sent_outbound.lock().expect("lock").len(), 1);
-
         let cancel = CancellationToken::new();
         let handle = dispatcher.spawn(cancel.clone());
         cancel.cancel();
@@ -2550,7 +2549,6 @@ mod tests {
             .expect("dispatcher stops within 2s")
             .expect("dispatcher joins cleanly");
     }
-
     #[derive(Default)]
     struct InspectingLlm {
         requests: Mutex<Vec<LlmRequest>>,
@@ -2559,8 +2557,10 @@ mod tests {
         fast_max_concurrent: AtomicUsize,
         fail_fast: std::sync::atomic::AtomicBool,
     }
-
     impl LlmProviderPort for InspectingLlm {
+        fn has_model_alias(&self, alias: &str) -> bool {
+            alias == "smart-alias"
+        }
         fn provider_id(&self) -> &'static str {
             "inspecting_llm"
         }

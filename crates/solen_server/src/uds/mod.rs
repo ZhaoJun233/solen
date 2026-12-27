@@ -96,6 +96,9 @@ pub(crate) struct LocalIpcState {
     pub(super) gate: TurnGate,
     pub(super) sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     pub(super) connections: Arc<Semaphore>,
+    providers: Arc<ProviderRouter>,
+    instance_id: String,
+    trace_seq: AtomicU64,
     pub(super) event_seq: AtomicU64,
     pub(super) limits: LocalIpcLimits,
 }
@@ -128,6 +131,9 @@ impl LocalIpcState {
             gate: TurnGate::new(limits.max_concurrent_turns, limits.max_queued_requests),
             sessions: Mutex::new(BTreeMap::new()),
             connections: Arc::new(Semaphore::new(limits.max_connections.max(1))),
+            providers: Arc::clone(providers),
+            instance_id: solen_channels::new_local_instance_id(),
+            trace_seq: AtomicU64::new(1),
             event_seq: AtomicU64::new(1),
             limits,
         }
@@ -152,7 +158,7 @@ impl LocalIpcState {
     }
 
     pub(super) fn next_trace_id(&self) -> String {
-        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel);
+        let seq = self.trace_seq.fetch_add(1, Ordering::AcqRel);
         format!("uds-{}-{seq}", std::process::id())
     }
 

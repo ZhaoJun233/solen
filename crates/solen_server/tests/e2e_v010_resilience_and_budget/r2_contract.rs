@@ -21,9 +21,26 @@ use tokio::net::TcpStream;
 
 use super::support::{VirtualClock, budget_config};
 use super::{
-    FailingLlm, build_supervisor, close_storage, local_inbound, send_local_turn, server_config,
-    stop_server,
+    ChatVisibility, ContentBlock, ConversationKey, FailingLlm, InboundMessage, build_supervisor,
+    close_storage, send_local_turn, server_config, stop_server,
 };
+
+pub(super) fn local_inbound(scope: &str, event_id: &str) -> InboundMessage {
+    InboundMessage {
+        channel: ChannelKind::Local,
+        conversation_key: ConversationKey::parse(scope).expect("local key"),
+        event_id: event_id.to_owned(),
+        platform_msg_id: Some(format!("pmid-{event_id}")),
+        sender_id: "owner-10001".to_owned(),
+        sender_name: "Owner".to_owned(),
+        visibility: ChatVisibility::Direct,
+        mentions_bot: true,
+        blocks: vec![ContentBlock::Text {
+            text: "synthetic-resilience-body-10001".to_owned(),
+        }],
+        model_alias: Some("default".to_owned()),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // B11: safe error fallback requires confirmed full delivery
@@ -65,6 +82,52 @@ impl ChannelOutboundPort for ReceiptChannel {
                 delivered_text,
             })
         })
+    }
+}
+
+#[tokio::test]
+async fn ordinary_receipt_counts_survive_dropped_waiters() {
+    let statuses = [
+        DeliveryStatus::Delivered,
+        DeliveryStatus::PartialDelivered,
+        DeliveryStatus::Uncertain,
+    ];
+    for status in statuses {
+        let tmp = TempDir::new().expect("tempdir");
+        let channel = Arc::new(ReceiptChannel {
+            status,
+            attempts: AtomicUsize::new(0),
+        });
+        let (supervisor, storage) = build_supervisor(
+            tmp.path(),
+            Arc::new(super::PanicOnceLlm {
+                panic_once: false.into(),
+            }),
+            Arc::clone(&channel) as Arc<dyn ChannelOutboundPort>,
+        )
+        .await;
+        drop(
+            supervisor
+                .submit(local_inbound("local:counts", "event-1"), None, None)
+                .await
+                .expect("submit"),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while supervisor.ordinary_delivery_count(status) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("delivery counted");
+        for bucket in statuses {
+            assert_eq!(
+                supervisor.ordinary_delivery_count(bucket),
+                u64::from(bucket == status)
+            );
+        }
+        assert_eq!(channel.attempts.load(Ordering::Acquire), 1);
+        assert_eq!(supervisor.safe_error_delivery_failure_count(), 0);
+        close_storage(supervisor, storage).await;
     }
 }
 

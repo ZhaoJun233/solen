@@ -165,17 +165,29 @@ fn attach_turn_budget(shared: &ActorSharedContext, request: &mut solen_core::por
     request.turn_budget = Some(tracker);
 }
 
+fn prepare_convergence(request: &mut solen_core::ports::LlmRequest) {
+    request.tools.clear();
+    request.messages.push(LlmMessage::new(
+        "system",
+        vec![ContentBlock::Text {
+            text: "Tool round limit reached. Provide your final answer directly without calling additional tools."
+                .to_owned(),
+        }],
+    ));
+}
+
 pub(super) async fn run_llm_and_tool_loop(
     shared: &ActorSharedContext,
     work: &TurnWork,
     turn_auth: &TurnAuth,
-    mut request: solen_core::ports::LlmRequest,
+    mut context: crate::context::AssembledContext,
     snapshot_version: u64,
     policy: &PolicySnapshot,
     sink: Option<&dyn LlmStreamSink>,
 ) -> Result<LlmResponse, SolenError> {
     let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
-    attach_turn_budget(shared, &mut request);
+    attach_turn_budget(shared, &mut context.request);
+    let context_budget = shared.settings.context_token_budget;
     let budget_token = work.turn_cancel.child_token();
     let cancel_adapter = EngineCancelAdapter {
         token: budget_token.clone(),
@@ -195,10 +207,12 @@ pub(super) async fn run_llm_and_tool_loop(
                     component: "engine",
                 });
             }
+            context.fit_request(context_budget)?;
+            let request = &mut context.request;
             let response = shared
                 .ports
                 .llm
-                .complete_stream(&request, sink, Some(&cancel_adapter))
+                .complete_stream(request, sink, Some(&cancel_adapter))
                 .await?;
             if response.tool_calls.is_empty() {
                 return Ok(response);
@@ -240,18 +254,12 @@ pub(super) async fn run_llm_and_tool_loop(
 
         // Bounded convergence: once `max_tool_rounds` is exhausted, strip all tools and request a
         // final direct summary so a looping model can never spin indefinitely.
-        request.tools.clear();
-        request.messages.push(LlmMessage::new(
-            "system",
-            vec![ContentBlock::Text {
-                text: "Tool round limit reached. Provide your final answer directly without calling additional tools."
-                    .to_owned(),
-            }],
-        ));
+        prepare_convergence(&mut context.request);
+        context.fit_request(context_budget)?;
         let mut final_response = shared
             .ports
             .llm
-            .complete_stream(&request, sink, Some(&cancel_adapter))
+            .complete_stream(&context.request, sink, Some(&cancel_adapter))
             .await?;
         final_response.tool_calls.clear();
         if final_response.text.trim().is_empty() {

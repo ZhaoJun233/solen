@@ -10,7 +10,7 @@ import sys
 
 PUBLIC_MARKDOWN = {
     "README.md", "README.zh.md", "deploy/README.md", "docs/brand/BRAND-GUIDE.md",
-    "docs/migration.md", "docs/web-ui.md", "frontend/README.md",
+    "docs/decisions.md", "docs/migration.md", "docs/web-ui.md", "frontend/README.md",
 }
 PRIVATE_DIRS = {"plans", "rfcs", "reviews", "agent-docs", "archive", "ops"}
 PRIVATE_NAMES = {

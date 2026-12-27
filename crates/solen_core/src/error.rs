@@ -108,7 +108,65 @@ pub enum SolenError {
     },
 }
 
+/// Non-retryable input failures that chat clients can act on without inspecting diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRejection {
+    /// An explicit model selection has no configured route.
+    UnknownModelAlias,
+    /// Required context exceeds the configured input limit.
+    ContextBudgetExceeded,
+}
+
+impl ChatRejection {
+    /// Stable code for control and local chat clients.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownModelAlias => "unknown_model_alias",
+            Self::ContextBudgetExceeded => "context_budget_exceeded",
+        }
+    }
+
+    /// Safe guidance without the rejected alias or message.
+    #[must_use]
+    pub const fn safe_user_message(self) -> &'static str {
+        match self {
+            Self::UnknownModelAlias => "Choose a configured model alias or clear the override.",
+            Self::ContextBudgetExceeded => {
+                "The required context exceeds the input budget. Shorten the request or raise the limit."
+            }
+        }
+    }
+}
+
+impl From<ChatRejection> for SolenError {
+    fn from(reason: ChatRejection) -> Self {
+        Self::Permanent {
+            component: "chat_request",
+            detail: reason.as_str().to_owned(),
+        }
+    }
+}
+
 impl SolenError {
+    /// Only expose known request codes, never arbitrary provider or storage details.
+    #[must_use]
+    pub fn chat_rejection(&self) -> Option<ChatRejection> {
+        let Self::Permanent {
+            component: "chat_request",
+            detail,
+        } = self
+        else {
+            return None;
+        };
+        [
+            ChatRejection::UnknownModelAlias,
+            ChatRejection::ContextBudgetExceeded,
+        ]
+        .into_iter()
+        .find(|reason| reason.as_str() == detail)
+    }
+
     /// Returns the structured [`ErrorKind`] for routing, metrics, and retry decisions.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
@@ -137,7 +195,35 @@ impl SolenError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorKind, SolenError};
+    use super::{ChatRejection, ErrorKind, SolenError};
+
+    #[test]
+    fn chat_rejections_are_permanent_and_allowlisted() {
+        for (reason, code) in [
+            (ChatRejection::UnknownModelAlias, "unknown_model_alias"),
+            (
+                ChatRejection::ContextBudgetExceeded,
+                "context_budget_exceeded",
+            ),
+        ] {
+            let error = SolenError::from(reason);
+            assert_eq!(error.kind(), ErrorKind::Permanent);
+            assert!(!error.is_retryable());
+            assert_eq!(error.chat_rejection(), Some(reason));
+            assert_eq!(reason.as_str(), code);
+            assert!(!reason.safe_user_message().is_empty());
+        }
+        for (component, detail) in [
+            ("provider", "unknown_model_alias"),
+            ("chat_request", "other"),
+        ] {
+            let error = SolenError::Permanent {
+                component,
+                detail: detail.into(),
+            };
+            assert_eq!(error.chat_rejection(), None);
+        }
+    }
 
     #[test]
     fn classifies_all_six_error_kinds_and_retryability() {

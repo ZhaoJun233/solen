@@ -147,6 +147,9 @@ impl ScriptedToolLlm {
 }
 
 impl LlmProviderPort for ScriptedToolLlm {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        alias == "default"
+    }
     fn provider_id(&self) -> &'static str {
         "synthetic-scripted-llm"
     }

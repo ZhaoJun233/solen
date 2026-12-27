@@ -22,7 +22,7 @@ LEGACY_WHITELIST: dict[str, int] = {
     "crates/solen_engine/src/lib.rs": 3082,
     "crates/solen_engine/src/tests/webhook.rs": 4011,
     "crates/solen_server/tests/e2e_phase3_onebot_memory_and_stability.rs": 1598,
-    "crates/solen_storage/src/lib.rs": 2175,
+    "crates/solen_storage/src/lib.rs": 2174,
 }
 
 

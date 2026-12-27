@@ -300,6 +300,9 @@ struct PanicOnceLlm {
 }
 
 impl LlmProviderPort for PanicOnceLlm {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        alias == "default"
+    }
     fn provider_id(&self) -> &'static str {
         "panic_once_llm"
     }
@@ -336,6 +339,9 @@ impl LlmProviderPort for PanicOnceLlm {
 struct FailingLlm;
 
 impl LlmProviderPort for FailingLlm {
+    fn has_model_alias(&self, alias: &str) -> bool {
+        alias == "default"
+    }
     fn provider_id(&self) -> &'static str {
         "failing_llm"
     }
@@ -399,22 +405,7 @@ impl ChannelOutboundPort for FailingChannel {
     }
 }
 
-fn local_inbound(scope: &str, event_id: &str) -> InboundMessage {
-    InboundMessage {
-        channel: ChannelKind::Local,
-        conversation_key: ConversationKey::parse(scope).expect("local key"),
-        event_id: event_id.to_owned(),
-        platform_msg_id: Some(format!("pmid-{event_id}")),
-        sender_id: "owner-10001".to_owned(),
-        sender_name: "Owner".to_owned(),
-        visibility: ChatVisibility::Direct,
-        mentions_bot: true,
-        blocks: vec![ContentBlock::Text {
-            text: "synthetic-resilience-body-10001".to_owned(),
-        }],
-        model_alias: Some("default".to_owned()),
-    }
-}
+use r2_contract::local_inbound;
 
 async fn build_supervisor(
     dir: &Path,
