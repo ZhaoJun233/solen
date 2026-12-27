@@ -33,14 +33,15 @@ enum GzipSupport {
 
 fn parse_q(raw: &str) -> Option<u16> {
     let raw = raw.trim();
-    if raw == "1" {
-        return Some(1000);
+    // RFC 9110 §12.4.2 permits an empty fraction and only zeroes after 1.
+    let (whole, rest) = raw.split_once('.').unwrap_or((raw, ""));
+    if rest.len() > 3 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if raw == "0" {
-        return Some(0);
+    if whole == "1" {
+        return rest.bytes().all(|b| b == b'0').then_some(1000);
     }
-    let rest = raw.strip_prefix("0.")?;
-    if rest.is_empty() || rest.len() > 3 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+    if whole != "0" {
         return None;
     }
     let mut value = 0u16;
@@ -56,6 +57,25 @@ fn parse_q(raw: &str) -> Option<u16> {
         digits = digits.saturating_add(1);
     }
     Some(value)
+}
+
+#[cfg(test)]
+#[test]
+fn qvalues_preserve_thousandths_and_distinguish_zero_from_invalid() {
+    for (raw, expected) in [
+        ("0", 0),
+        ("0.", 0),
+        ("0.1", 100),
+        ("0.12", 120),
+        ("0.123", 123),
+        ("1.", 1000),
+        ("1.000", 1000),
+    ] {
+        assert_eq!(parse_q(raw), Some(expected), "{raw}");
+    }
+    for raw in ["", "00", ".5", "1.001", "1.0000", "0.1234", "0.x", "0.."] {
+        assert_eq!(parse_q(raw), None, "{raw}");
+    }
 }
 
 fn negotiate(headers: &HeaderMap, support: GzipSupport) -> EncodingChoice {

@@ -7,7 +7,10 @@ mod budget;
 mod conversations;
 mod dedup;
 mod memory;
+pub(crate) mod paths;
 mod providers;
+#[cfg(test)]
+mod regression_tests;
 #[cfg(feature = "reminders")]
 mod reminders;
 mod revisions;
@@ -39,7 +42,7 @@ use solen_core::ports::{ReadinessProbe, StoragePort};
 use thiserror::Error;
 
 use crate::StorageLayout;
-use crate::lock::{InstanceLock, LockError, restrict_file_permissions_0600};
+use crate::lock::{InstanceLock, LockError};
 use crate::migration::{CURRENT_SCHEMA_VERSION, read_schema_version, record_schema_version};
 use crate::secrets::{EnvLookupFn, MasterKeySource, SecretCipher, SecretEnvelopeError};
 
@@ -54,16 +57,7 @@ pub(crate) const CREDENTIAL_REVISION_UNSTABLE: u64 = u64::MAX;
 /// Default `SQLite` read-only connection pool size (`mode=ro`, `query_only=ON`).
 pub const DEFAULT_READER_POOL_SIZE: u32 = 4;
 
-const WRITER_PRAGMAS: &[&str] = &[
-    "PRAGMA journal_mode = WAL;",
-    "PRAGMA synchronous = NORMAL;",
-    "PRAGMA foreign_keys = ON;",
-    "PRAGMA busy_timeout = 5000;",
-    "PRAGMA journal_size_limit = 16777216;",
-    "PRAGMA temp_store = MEMORY;",
-    "PRAGMA mmap_size = 33554432;",
-];
-
+// The upstream writer hook owns WAL, NORMAL, foreign keys and the 15 s busy timeout.
 const READER_PRAGMAS: &[&str] = &[
     "PRAGMA busy_timeout = 5000;",
     "PRAGMA synchronous = NORMAL;",
@@ -161,6 +155,7 @@ pub enum StorageError {
 
 #[derive(Clone)]
 struct StorageHandles {
+    active: paths::ActiveFile,
     writer: DatabaseConnection,
     reader: DatabaseConnection,
     split_reader: bool,
@@ -247,12 +242,12 @@ impl SolenStorage {
         time_source: Arc<dyn TimeSource>,
         options: StorageOpenOptions,
     ) -> Result<Self, StorageError> {
-        let layout = StorageLayout::from_config(config);
+        let layout = paths::layout(&config.data_dir)?;
         let instance_lock = Arc::new(InstanceLock::acquire(layout.data_dir())?);
         let cipher =
             SecretCipher::initialize(layout.data_dir(), &options.master_key, options.env_lookup)?;
 
-        let db_url = sqlite_file_url(layout.database_path());
+        let (active, db_url) = paths::prepare_database(layout.database_path())?;
         let db_cfg = DatabaseConfig {
             url: CredentialedUrl::from(db_url),
             pool_size: options.reader_pool_size.max(1),
@@ -265,7 +260,8 @@ impl SolenStorage {
             .await
             .map_err(|err| StorageError::Open(Box::new(err)))?;
 
-        if let Err(err) = apply_pragmas(writer.writer(), WRITER_PRAGMAS).await {
+        active.check()?;
+        if let Err(err) = paths::verify(writer.writer(), layout.database_path()).await {
             let _closed = writer.close().await;
             return Err(err);
         }
@@ -316,8 +312,6 @@ impl SolenStorage {
             }
         };
 
-        restrict_file_permissions_0600(layout.database_path())?;
-
         // Open a dedicated read-only (`mode=ro`) pool whose `after_connect` hook applies all
         // reader PRAGMAs (`busy_timeout`, `query_only`, `temp_store`, `mmap_size`, ...) to every
         // connection opened or recycled by the pool.
@@ -332,6 +326,7 @@ impl SolenStorage {
                 }
             };
         let handles = StorageHandles {
+            active,
             writer: writer.writer().clone(),
             reader: reader_conn,
             split_reader: true,
@@ -470,7 +465,7 @@ pub(super) async fn open_sqlite_reader_pool(
     db_path: &Path,
     pool_size: u32,
 ) -> Result<DatabaseConnection, StorageError> {
-    let reader_url = sqlite_reader_url(db_path);
+    let reader_url = paths::url(db_path, "ro")?;
     let mut opt = ConnectOptions::new(reader_url);
     opt.max_connections(pool_size.max(1))
         .min_connections(1)
@@ -487,16 +482,11 @@ pub(super) async fn open_sqlite_reader_pool(
                 })
             })
         });
-    SqlxSqliteConnector::connect(opt)
+    let reader = SqlxSqliteConnector::connect(opt)
         .await
-        .map_err(driver_op_error)
-}
-
-async fn apply_pragmas(db: &DatabaseConnection, pragmas: &[&str]) -> Result<(), StorageError> {
-    for pragma in pragmas {
-        db.execute_sql(pragma).await.map_err(driver_op_error)?;
-    }
-    Ok(())
+        .map_err(driver_op_error)?;
+    paths::verify(&reader, db_path).await?;
+    Ok(reader)
 }
 
 /// Verifies every pre-existing encrypted secret row under the active master key so a key
@@ -543,29 +533,11 @@ pub(super) async fn open_sqlite_immutable_connection(
 ) -> Result<sea_orm::sqlx::SqliteConnection, sea_orm::sqlx::Error> {
     use sea_orm::sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
     let options = SqliteConnectOptions::new()
-        .filename(db_path)
+        .filename(paths::absolute(db_path)?)
         .read_only(true)
         .immutable(true)
         .create_if_missing(false);
     SqliteConnection::connect_with(&options).await
-}
-
-fn sqlite_url_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc}");
-    }
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
-}
-
-fn sqlite_file_url(path: &Path) -> String {
-    let raw = sqlite_url_path(path);
-    format!("sqlite://{raw}?mode=rwc")
-}
-
-fn sqlite_reader_url(path: &Path) -> String {
-    let raw = sqlite_url_path(path);
-    format!("sqlite://{raw}?mode=ro")
 }
 
 fn opt_str_value(opt: Option<String>) -> SeaValue {

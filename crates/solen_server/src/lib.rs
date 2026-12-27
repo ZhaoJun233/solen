@@ -4,7 +4,7 @@
 //! `solen_channels`, `solen_plugins`, `solen_engine`, `solen_control`), installs panic and
 //! logging hooks via `AsterForge`, wires live `ReadinessProbe` aggregation, and drives the
 //! headless Axum HTTP listener inside `AsterRuntime` with deterministic shutdown and
-//! `PRAGMA wal_checkpoint(PASSIVE)`.
+//! `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 #![cfg_attr(
     not(test),
@@ -184,7 +184,7 @@ impl PreparedServer {
 
     /// Runs `AsterRuntime` until termination signal or cancellation, then stops UDS IPC, the
     /// reminder dispatcher, drains engine actors, shuts down MCP sessions/subprocesses, checkpoints
-    /// `SQLite` WAL (`PRAGMA wal_checkpoint(PASSIVE)`), and shuts down metrics.
+    /// `SQLite` WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), and shuts down metrics.
     ///
     /// # Errors
     /// Returns [`ServerError`] if the HTTP server, runtime lifecycle, checkpoint, or metrics shutdown fails.
@@ -405,6 +405,12 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
     )
     .await?;
     let bound = server.local_addr();
-    info!(listen_addr = %bound, version = env!("CARGO_PKG_VERSION"), "solend started");
+    info!(
+        listen_addr = %bound,
+        version = env!("CARGO_PKG_VERSION"),
+        sqlite_writer_busy_timeout_ms = 15_000,
+        sqlite_reader_busy_timeout_ms = 5_000,
+        "solend started"
+    );
     server.run().await
 }

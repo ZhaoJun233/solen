@@ -38,6 +38,128 @@ fn write_config(path: &Path, port: u16, data_dir: &Path) {
     std::fs::write(path, toml).expect("write config");
 }
 
+fn init_provider(
+    mut cmd: Command,
+    config: &Path,
+    data: &Path,
+    id: &str,
+    base: &str,
+    model: &str,
+) -> Output {
+    cmd.args([
+        "init",
+        "--non-interactive",
+        "--owner",
+        "cli-owner",
+        "--provider-id",
+        id,
+        "--provider-base-url",
+        base,
+        "--provider-model",
+        model,
+        "--provider-api-key-ref",
+        "${TEST_PROVIDER_KEY}",
+        "--config",
+    ])
+    .arg(config)
+    .arg("--data-dir")
+    .arg(data)
+    .output()
+    .expect("init")
+}
+
+#[test]
+fn provider_errors_stop_init_config_check_and_offline_doctor_before_io() {
+    use solen_core::config::{EnvOverrides, PortPolicy};
+    use solen_storage::load_config_from_str;
+    use std::net::TcpListener;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").expect("listen");
+    upstream.set_nonblocking(true).expect("nonblocking");
+    let url = format!("http://{}", upstream.local_addr().expect("address"));
+    let marker = "synthetic-provider-value-10001";
+    let valid = r#"{ provider_id = "mock" }"#;
+    let blank = r#"{ provider_id = "mock", model = "  " }"#;
+    let mixed = format!("{blank}, {valid}");
+    for (id, base, chain, expected) in [
+        (" mock ", url.as_str(), valid, "surrounding whitespace"),
+        ("mock", "http://127.0.0.1:bad", valid, "base_url"),
+        (
+            "mock",
+            &url,
+            mixed.as_str(),
+            "candidate model must not be blank",
+        ),
+        ("mock", &url, blank, "candidate model must not be blank"),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = tmp.path().join("config.toml");
+        let data = tmp.path().join("data");
+        let command = || {
+            let mut cmd = solen(tmp.path());
+            cmd.env("TEST_PROVIDER_KEY", marker);
+            cmd
+        };
+        let reject = |out: Output, detail: &str| {
+            assert!(!out.status.success());
+            let output = format!("{}{}", stdout_text(&out), stderr_text(&out));
+            assert!(!output.contains(marker));
+            assert!(output.contains(detail), "{output}");
+            assert!(!data.exists());
+            assert_eq!(
+                upstream.accept().expect_err("no upstream IO").kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
+        // Init flags expose only one default model. Exercise arbitrary chains at the
+        // same TOML validation boundary used by init before it publishes a file.
+        let model = if chain == valid { "default" } else { "  " };
+        let init = init_provider(command(), &config, &data, id, base, model);
+        reject(
+            init,
+            if chain == valid {
+                expected
+            } else {
+                "default_model must not be empty"
+            },
+        );
+        assert!(!config.exists());
+        write_config(&config, 19438, &data);
+        let text = format!(
+            r#"{}
+[[providers]]
+id = "{id}"
+kind = "openai_compatible"
+base_url = "{base}"
+default_model = "default"
+api_key_ref = "${{TEST_PROVIDER_KEY}}"
+[models]
+default = [{chain}]
+"#,
+            std::fs::read_to_string(&config).expect("read")
+        );
+        let error = load_config_from_str(
+            Some(&text),
+            &EnvOverrides::default(),
+            PortPolicy::RequireExplicitPort,
+        )
+        .expect_err("init validation");
+        assert!(error.to_string().contains(expected), "{error}");
+        std::fs::write(&config, text).expect("config");
+        for args in [["config", "check"], ["doctor", "--offline"]] {
+            reject(
+                command()
+                    .args(args)
+                    .arg("--config")
+                    .arg(&config)
+                    .output()
+                    .expect("run"),
+                expected,
+            );
+        }
+    }
+}
+
 #[test]
 fn config_check_uses_solen_config_env_and_rejects_bad_toml() {
     let tmp = tempfile::tempdir().expect("tempdir");

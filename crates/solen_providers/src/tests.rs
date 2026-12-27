@@ -405,7 +405,7 @@ async fn configured_blank_reference_is_not_an_anonymous_request() {
     let mut endpoint = endpoint_cfg(
         "mock",
         ProviderProtocol::OpenAiCompatible,
-        String::new(),
+        "https://example.com".into(),
         "test",
         0,
         1,
@@ -417,9 +417,13 @@ async fn configured_blank_reference_is_not_an_anonymous_request() {
             &BTreeMap::new(),
             Some(store.clone()),
             Arc::new(VirtualClock::new(0)),
-        )
-        .expect("router");
+        );
+        if key.trim().is_empty() {
+            assert_invalid_key(router.expect_err("blank reference"));
+            continue;
+        }
         let error = router
+            .expect("valid reference")
             .complete(&multimodal_request("default"))
             .await
             .expect_err("blank");
@@ -431,8 +435,14 @@ async fn configured_blank_reference_is_not_an_anonymous_request() {
     }
 }
 
-#[tokio::test]
-async fn padded_provider_database_key_is_not_a_different_reference() {
+fn assert_invalid_key(error: crate::ProviderBuildError) {
+    assert!(matches!(error, crate::ProviderBuildError::Configuration(
+        solen_core::config::ConfigError::InvalidProvider { detail }
+    ) if detail == "invalid provider api_key_ref"));
+}
+
+#[test]
+fn padded_provider_database_key_is_not_a_different_reference() {
     let store = Arc::new(MapSecrets(BTreeMap::from([(
         "db-key".to_owned(),
         "test-token".to_owned(),
@@ -440,7 +450,7 @@ async fn padded_provider_database_key_is_not_a_different_reference() {
     let mut endpoint = endpoint_cfg(
         "mock",
         ProviderProtocol::OpenAiCompatible,
-        String::new(),
+        "https://example.com".into(),
         "test",
         0,
         1,
@@ -451,20 +461,12 @@ async fn padded_provider_database_key_is_not_a_different_reference() {
         &BTreeMap::new(),
         Some(store),
         Arc::new(VirtualClock::new(0)),
-    )
-    .expect("router");
-    let error = router
-        .complete(&multimodal_request("default"))
-        .await
-        .expect_err("padded key");
-    assert!(
-        matches!(error, solen_core::error::SolenError::Permanent { detail, .. }
-        if detail == "invalid provider secret name")
     );
+    assert_invalid_key(router.expect_err("padded key"));
 }
 
-#[tokio::test]
-async fn malformed_provider_env_refs_are_rejected_before_secret_lookup() {
+#[test]
+fn malformed_provider_env_refs_are_rejected_before_secret_lookup() {
     let invalid = ["${", "${KEY", "${}", "${1A}", "${A-B}", "${A}tail", "${é}"];
     let store: Arc<dyn SecretStore> = Arc::new(MapSecrets(
         invalid
@@ -475,7 +477,7 @@ async fn malformed_provider_env_refs_are_rejected_before_secret_lookup() {
     let mut endpoint = endpoint_cfg(
         "mock",
         ProviderProtocol::OpenAiCompatible,
-        String::new(),
+        "https://example.com".into(),
         "test",
         0,
         1,
@@ -488,15 +490,8 @@ async fn malformed_provider_env_refs_are_rejected_before_secret_lookup() {
                 &BTreeMap::new(),
                 backend,
                 Arc::new(VirtualClock::new(0)),
-            )
-            .expect("router");
-            let err = router
-                .complete(&multimodal_request("default"))
-                .await
-                .expect_err("invalid reference");
-            assert!(
-                matches!(err, solen_core::error::SolenError::Permanent { detail, .. } if detail == "invalid environment secret reference")
             );
+            assert_invalid_key(router.expect_err("invalid reference"));
         }
     }
 }
@@ -519,6 +514,91 @@ fn alias_pair(primary: &str, fallback: &str) -> Vec<ModelRouteCandidate> {
             model: None,
         },
     ]
+}
+
+#[tokio::test]
+async fn invalid_registrations_and_unknown_aliases_never_reach_the_upstream() {
+    let state = Arc::new(MockServerState::default());
+    let (base, server) = spawn_mock_llm_server(state.clone()).await;
+    let clock = Arc::new(VirtualClock::new(0));
+    let endpoint = endpoint_cfg(
+        "mock",
+        ProviderProtocol::OpenAiCompatible,
+        format!("{base}/openai"),
+        "provider-default",
+        1,
+        2,
+    );
+    let mut router = make_test_router(&[], &BTreeMap::new(), "fixture", clock.clone());
+    for (id, url) in [
+        (" mock ", endpoint.base_url.as_str()),
+        ("mock", "http://127.0.0.1:bad"),
+        ("mock", "   "),
+    ] {
+        let invalid = ProviderEndpointConfig {
+            id: id.into(),
+            base_url: url.into(),
+            ..endpoint.clone()
+        };
+        let err = ProviderRouter::from_config(
+            std::slice::from_ref(&invalid),
+            &BTreeMap::new(),
+            None,
+            clock.clone(),
+        )
+        .expect_err("invalid endpoint");
+        assert!(matches!(err, crate::ProviderBuildError::Configuration(_)));
+        router
+            .register_endpoint(invalid)
+            .expect_err("invalid endpoint");
+        assert!(router.providers().is_empty());
+        assert!(
+            router
+                .complete(&multimodal_request("default"))
+                .await
+                .is_err()
+        );
+    }
+    router
+        .register_endpoint(endpoint.clone())
+        .expect("valid endpoint");
+    router
+        .set_model_route("default", alias_single("mock"))
+        .expect("valid default");
+    for mut chain in [alias_single("mock"), alias_pair("mock", "mock")] {
+        chain.first_mut().expect("head").model = Some("  ".into());
+        let invalid_models = BTreeMap::from([("default".to_owned(), chain.clone())]);
+        let err = ProviderRouter::from_config(
+            std::slice::from_ref(&endpoint),
+            &invalid_models,
+            None,
+            clock.clone(),
+        )
+        .expect_err("invalid chain");
+        assert!(matches!(err, crate::ProviderBuildError::Configuration(_)));
+        router
+            .set_model_route("invalid", chain)
+            .expect_err("blank override");
+        assert!(!router.has_model_alias("invalid"));
+        assert!(
+            router
+                .complete(&multimodal_request("invalid"))
+                .await
+                .is_err()
+        );
+    }
+    let mut unknown = crate::budget_test_support::text_request(None);
+    unknown.model_alias = "unknown".into();
+    assert!(router.complete(&unknown).await.is_err());
+    assert_eq!(state.fallback_calls.load(Ordering::Acquire), 0);
+    assert!(router.has_model_alias("default"));
+    router
+        .complete(&multimodal_request("default"))
+        .await
+        .expect("valid default");
+    assert_eq!(state.fallback_calls.load(Ordering::Acquire), 1);
+    assert!(captured_body_text(&state.last_openai_body).contains("provider-default"));
+    server.abort();
 }
 
 fn captured_body_text(slot: &Mutex<Option<Value>>) -> String {
@@ -789,20 +869,30 @@ async fn vision_routes_exclude_text_only_and_never_encode_remote_references() {
         2,
     );
     ep.supports_vision = false;
-    router.register_endpoint(ep);
-    router.register_endpoint(endpoint_cfg(
-        "vision",
-        ProviderProtocol::Gemini,
-        "https://example.com".into(),
-        "test",
-        2,
-        2,
-    ));
+    router.register_endpoint(ep).expect("text endpoint");
+    router
+        .register_endpoint(endpoint_cfg(
+            "vision",
+            ProviderProtocol::Gemini,
+            "https://example.com".into(),
+            "test",
+            2,
+            2,
+        ))
+        .expect("vision endpoint");
     assert!(!router.has_model_alias("default"));
-    router.set_model_route("broken", alias_single("missing"));
-    router.set_model_route("empty", Vec::new());
-    router.set_model_route("default", alias_pair("text", "vision"));
-    router.set_model_route("text", alias_single("text"));
+    router
+        .set_model_route("broken", alias_single("missing"))
+        .expect_err("missing endpoint");
+    router
+        .set_model_route("empty", Vec::new())
+        .expect_err("empty chain");
+    router
+        .set_model_route("default", alias_pair("text", "vision"))
+        .expect("default chain");
+    router
+        .set_model_route("text", alias_single("text"))
+        .expect("text chain");
     for alias in ["broken", "empty", "other", "DEFAULT", " text", ""] {
         assert!(!router.has_model_alias(alias));
     }
@@ -810,7 +900,7 @@ async fn vision_routes_exclude_text_only_and_never_encode_remote_references() {
     assert!(router.has_model_alias("text"));
     assert_eq!(
         router.supports_vision_for_alias("other"),
-        VisionCapability::Supported
+        VisionCapability::Unsupported
     );
     assert_eq!(
         router.supports_vision_for_alias("text"),

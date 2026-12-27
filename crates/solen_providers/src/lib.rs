@@ -34,6 +34,9 @@ pub use stream::DEFAULT_STREAM_PHASE_TIMEOUT_MS;
 /// Errors raised while constructing [`ProviderRouter`].
 #[derive(Debug, Error)]
 pub enum ProviderBuildError {
+    /// Invalid endpoint or model route.
+    #[error(transparent)]
+    Configuration(#[from] solen_core::config::ConfigError),
     /// Failed to build the shared `aster_forge_http::HttpClient` pool.
     #[error("failed to build provider HTTP client: {0}")]
     HttpClient(#[from] HttpClientBuildError),

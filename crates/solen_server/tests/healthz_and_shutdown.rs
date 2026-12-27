@@ -1,7 +1,7 @@
 //! Integration tests verifying real `solend` startup via `AsterRuntime` on both IPv4 and IPv6
 //! loopback addresses, real `SolenStorage` WAL + `aster-fs` lock wiring, live TCP `/healthz`,
 //! `/readyz` (real component aggregation), `/metrics`, `/web/assets/*` 404, and deterministic
-//! graceful shutdown with `wal_checkpoint(PASSIVE)`.
+//! graceful shutdown with `wal_checkpoint(TRUNCATE)`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -40,6 +40,76 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
         .await
         .expect("read HTTP response");
     String::from_utf8(response).expect("utf-8 HTTP response")
+}
+
+#[tokio::test]
+async fn solend_rejects_invalid_provider_routes_before_storage_or_network_io() {
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    upstream.set_nonblocking(true).expect("nonblocking");
+    let url = format!("http://{}", upstream.local_addr().expect("address"));
+    let valid = r#"{ provider_id = "mock" }"#;
+    let blank = r#"{ provider_id = "mock", model = "  " }"#;
+    let mixed = format!("{blank}, {valid}");
+    let marker = "synthetic-provider-value-10001";
+    for (id, base, chain, expected) in [
+        (" mock ", url.as_str(), valid, "surrounding whitespace"),
+        ("mock", "http://127.0.0.1:bad", valid, "base_url"),
+        (
+            "mock",
+            &url,
+            mixed.as_str(),
+            "candidate model must not be blank",
+        ),
+        ("mock", &url, blank, "candidate model must not be blank"),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let config = tmp.path().join("config.toml");
+        let text = format!(
+            r#"
+[storage]
+data_dir = "data"
+[[providers]]
+id = "{id}"
+kind = "openai_compatible"
+base_url = "{base}"
+default_model = "default"
+api_key_ref = "${{TEST_PROVIDER_KEY}}"
+[models]
+default = [{chain}]
+"#
+        );
+        std::fs::write(&config, text).expect("config");
+        let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_solend"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("SOLEN_") {
+                daemon.env_remove(name);
+            }
+        }
+        let result = daemon
+            .current_dir(tmp.path())
+            .env("TEST_PROVIDER_KEY", marker)
+            .arg("--config")
+            .arg(&config)
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(10), result)
+            .await
+            .expect("startup timeout")
+            .expect("solend");
+        assert!(!out.status.success());
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!output.contains(marker));
+        assert!(output.contains(expected), "{output}");
+        assert!(!tmp.path().join("data").exists());
+        assert_eq!(
+            upstream.accept().expect_err("no upstream IO").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[tokio::test]

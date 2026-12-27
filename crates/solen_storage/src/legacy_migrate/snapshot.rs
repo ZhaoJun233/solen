@@ -173,11 +173,7 @@ impl Snapshot {
             .ok_or(Error::InvalidPath)?
             .path()
             .join("source-snapshot.db");
-        let file = path
-            .to_str()
-            .filter(|p| !p.contains(['?', '%', '#']))
-            .ok_or(Error::InvalidPath)?;
-        let mut opts = ConnectOptions::new(format!("sqlite://{file}?mode=ro"));
+        let mut opts = ConnectOptions::new(crate::store::paths::url(&path, "ro")?);
         opts.sqlx_logging(false)
             .max_connections(1)
             .min_connections(1)

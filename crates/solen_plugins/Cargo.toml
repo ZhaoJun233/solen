@@ -43,6 +43,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

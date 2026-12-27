@@ -132,6 +132,107 @@ async fn stale_model_is_rejected_unless_a_valid_turn_alias_takes_precedence() {
 }
 
 #[tokio::test]
+async fn hyphenated_session_and_request_ids_do_not_collide() {
+    use solen_core::policy::PrincipalRole;
+    let explicit = |scope, id: &str| {
+        LocalIpcRequest::Chat(LocalIpcChatRequest {
+            request_id: Some(id.to_owned()),
+            ..direct_chat_request(scope, "explicit")
+        })
+    };
+    let a = explicit("local:task", "a-10001");
+    let b = explicit("local:task-a", "10001");
+    for (first, second, concurrent, restart) in [
+        (&a, &b, false, false),
+        (&b, &a, false, false),
+        (&a, &b, true, false),
+        (&a, &b, false, true),
+        (&b, &a, false, true),
+    ] {
+        let (addr, handle, mock) = spawn_mock_llm(MockMode::Echo {
+            delay: Duration::ZERO,
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("temp");
+        let mut server = start_server(&tmp, addr).await;
+        for scope in ["local:task", "local:task-a"] {
+            server.allow_session(scope, PrincipalRole::Owner).await;
+        }
+        let (left, right) = if concurrent {
+            tokio::join!(
+                ipc_request(&server.socket, first),
+                ipc_request(&server.socket, second)
+            )
+        } else {
+            let left = ipc_request(&server.socket, first).await;
+            if restart {
+                server.stop().await;
+                server = start_server(&tmp, addr).await;
+            }
+            (left, ipc_request(&server.socket, second).await)
+        };
+        for response in [left, right] {
+            assert_eq!(expect_chat(response).code, LocalIpcChatCode::Replied);
+        }
+        for retry in [first, second] {
+            assert_eq!(
+                expect_chat(ipc_request(&server.socket, retry).await).code,
+                LocalIpcChatCode::Duplicate
+            );
+        }
+        assert_eq!(mock.request_count(), 2);
+        stop_with_mock(server, handle).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_local_collision_expires_without_refreshing_or_seeding_v2() {
+    use solen_core::channel::ChannelKind;
+    use solen_core::policy::PrincipalRole;
+    use solen_core::ports::{DedupRepo, DedupStatus};
+
+    let (addr, handle, mock) = spawn_mock_llm(MockMode::Echo {
+        delay: Duration::ZERO,
+    })
+    .await;
+    let tmp = tempfile::tempdir().expect("temp");
+    let server = start_server(&tmp, addr).await;
+    assert_eq!(
+        server
+            .storage
+            .record_if_new(ChannelKind::Local, "local-uds-local:task-a-10001", 1)
+            .await
+            .expect("seed legacy event"),
+        DedupStatus::Fresh
+    );
+    let mut requests = Vec::new();
+    for (scope, id) in [("local:task", "a-10001"), ("local:task-a", "10001")] {
+        server.allow_session(scope, PrincipalRole::Owner).await;
+        let request = LocalIpcRequest::Chat(LocalIpcChatRequest {
+            request_id: Some(id.to_owned()),
+            ..direct_chat_request(scope, "explicit")
+        });
+        assert_eq!(
+            expect_chat(ipc_request(&server.socket, &request).await).code,
+            LocalIpcChatCode::Duplicate
+        );
+        requests.push(request);
+    }
+    assert_eq!(mock.request_count(), 0);
+    assert_eq!(server.storage.prune_before(2).await.expect("prune"), 1);
+    for expected in [LocalIpcChatCode::Replied, LocalIpcChatCode::Duplicate] {
+        for request in &requests {
+            assert_eq!(
+                expect_chat(ipc_request(&server.socket, request).await).code,
+                expected
+            );
+        }
+    }
+    assert_eq!(mock.request_count(), 2);
+    stop_with_mock(server, handle).await;
+}
+
+#[tokio::test]
 async fn rebuilt_listener_separates_anonymous_events_and_preserves_explicit_history() {
     use solen_core::policy::PrincipalRole;
     use solen_core::ports::DedupRepo;
@@ -173,7 +274,6 @@ async fn rebuilt_listener_separates_anonymous_events_and_preserves_explicit_hist
         LocalIpcChatCode::Duplicate
     );
     assert_eq!(mock.request_count(), 6);
-    assert!(second.storage.prune_before(i64::MAX).await.expect("prune") >= 6);
     assert_eq!(
         expect_chat(ipc_request(&second.socket, &explicit(scope)).await).code,
         LocalIpcChatCode::Duplicate
@@ -191,7 +291,22 @@ async fn rebuilt_listener_separates_anonymous_events_and_preserves_explicit_hist
         LocalIpcChatCode::Replied
     );
     assert_eq!(mock.request_count(), 8);
-    stop_with_mock(second, handle).await;
+    assert!(second.storage.prune_before(i64::MAX).await.expect("prune") >= 8);
+    // Only fresh admissions populate this listener's in-memory cache.
+    assert_eq!(
+        expect_chat(ipc_request(&second.socket, &explicit("local:other")).await).code,
+        LocalIpcChatCode::Duplicate
+    );
+    assert_eq!(mock.request_count(), 8);
+    second.stop().await;
+    // The persistent record was pruned above. Restart to drop the in-memory guard too.
+    let third = start_server(&tmp, addr).await;
+    assert_eq!(
+        expect_chat(ipc_request(&third.socket, &explicit(scope)).await).code,
+        LocalIpcChatCode::Replied
+    );
+    assert_eq!(mock.request_count(), 9);
+    stop_with_mock(third, handle).await;
 }
 
 #[tokio::test]

@@ -248,10 +248,7 @@ async fn http_transport_timeout_maps_to_timeout_instead_of_transient() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
     let addr = listener.local_addr().expect("stall addr");
-    let stall = tokio::spawn(async move {
-        let (_socket, _peer) = listener.accept().await.expect("accept stalled client");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    });
+    // Leave the connection queued in the listener backlog so no headers can arrive.
     let client = SsrfSafeHttpClient::new().with_allow_loopback_for_test();
     let mut req = SsrfRequest::get(format!("http://{addr}/stall"));
     req.timeout = Duration::from_millis(200);
@@ -271,5 +268,5 @@ async fn http_transport_timeout_maps_to_timeout_instead_of_transient() {
             component: "ssrf_http"
         }
     ));
-    stall.abort();
+    drop(listener);
 }

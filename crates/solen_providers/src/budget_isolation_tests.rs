@@ -122,10 +122,12 @@ async fn budget_releases_reservation_when_request_never_dispatched() {
     let (base, server) = spawn_router(app).await;
     let clock = Arc::new(VirtualClock::new(140_000));
 
-    // Local encode failure is detected before reservation: no ledger row is ever created.
+    // Invalid URLs now fail at construction. Missing credentials still fail before reservation.
     let fake_local = Arc::new(FakeBudget::new());
+    let mut endpoint = endpoint_cfg("primary", base.clone(), 10, 3, 1_000);
+    endpoint.api_key_ref = Some("missing-key".into());
     let router_local = build_router(
-        &[endpoint_cfg("primary", "   ".to_owned(), 10, 3, 1_000)],
+        &[endpoint],
         &["primary"],
         &clock,
         &fake_local,
@@ -134,7 +136,7 @@ async fn budget_releases_reservation_when_request_never_dispatched() {
     let local_err = router_local
         .complete(&text_request(None))
         .await
-        .expect_err("local encode failure");
+        .expect_err("missing credentials");
     assert_eq!(local_err.kind(), ErrorKind::Permanent);
     assert!(fake_local.reserves().is_empty());
     assert!(fake_local.releases().is_empty());

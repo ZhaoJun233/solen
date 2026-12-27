@@ -1,7 +1,7 @@
 //! End-to-end Phase 1 integration test verifying real `solend` assembly (`SolenStorage`,
 //! `ProviderRouter`, `EngineRuntime`, `LocalChannel`, and `ControlPlane`) against a local
 //! synthetic Mock SSE LLM for multi-turn persistence, context re-read consistency, mid-stream
-//! cancellation, and deterministic graceful shutdown with `PRAGMA wal_checkpoint(PASSIVE)`.
+//! cancellation, and deterministic graceful shutdown with `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

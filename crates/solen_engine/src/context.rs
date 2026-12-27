@@ -390,7 +390,12 @@ pub async fn maybe_compact_summary(
     );
 
     let request = LlmRequest {
-        model_alias: "fast".to_owned(),
+        model_alias: if llm.has_model_alias("fast") {
+            "fast"
+        } else {
+            "default"
+        }
+        .to_owned(),
         messages: vec![LlmMessage::new(
             "user",
             vec![ContentBlock::Text { text: prompt }],
