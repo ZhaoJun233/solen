@@ -101,6 +101,17 @@ impl DedupRepo for SolenStorage {
                 |Attempt { txn, .. }| {
                     let event_key = event_key.clone();
                     Box::pin(async move {
+                        if channel == ChannelKind::Local
+                            && let Some(legacy) = solen_core::ports::legacy_local_ipc_event_id(&event_key)
+                            && txn.query_one_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "SELECT 1 FROM inbound_dedup WHERE channel_kind = ? AND event_key = ?",
+                                vec![channel.as_str().into(), legacy.into()],
+                            )).await.map_err(driver_db_err)?.is_some()
+                        {
+                            // Never refresh ambiguous legacy keys. Normal pruning ends compatibility.
+                            return Ok(0);
+                        }
                         let res = txn
                             .execute_raw(Statement::from_sql_and_values(
                                 DatabaseBackend::Sqlite,

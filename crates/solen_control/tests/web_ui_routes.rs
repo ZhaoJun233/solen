@@ -510,6 +510,38 @@ mod embedded {
     }
 
     #[tokio::test]
+    async fn assets_accept_rfc_qvalues_and_reject_invalid_weights() {
+        let router = router_with(Some(TOKEN), MetricsAuthMode::Public);
+        let asset = find_hashed_js_asset();
+        let path = format!("/web/{asset}");
+        let js = dist_file(&asset);
+        for weight in ["1", "1.", "1.0", "1.00", "1.000", "0.8", "0.01", "0.001"] {
+            let value = format!("gzip;q={weight}, identity;q=0");
+            let response = request(&router, "GET", &path, &[("accept-encoding", &value)]).await;
+            assert_eq!(response.status(), StatusCode::OK, "{value}");
+            assert_eq!(
+                header_str(response.headers(), "content-encoding"),
+                Some("gzip")
+            );
+            assert_eq!(decode_gzip(&body_bytes(response).await).expect("gzip"), js);
+        }
+        for value in ["identity;q=1.0", "gzip;q=0., identity;q=1.000"] {
+            let response = request(&router, "GET", &path, &[("accept-encoding", value)]).await;
+            assert_eq!(response.status(), StatusCode::OK, "{value}");
+            assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+            assert_eq!(body_bytes(response).await, js);
+        }
+        for weight in [
+            "0", "0.", "1.001", "1.0000", "0.1234", "0.x", "1.a", "2", ".5",
+        ] {
+            let value = format!("gzip;q={weight}, identity;q=0");
+            let response = request(&router, "GET", &path, &[("accept-encoding", &value)]).await;
+            assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE, "{value}");
+            assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn assets_honor_weights_rejections_and_identity_only_formats() {
         let router = router_with(Some(TOKEN), MetricsAuthMode::Public);
         let js_rel = find_hashed_js_asset();

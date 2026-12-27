@@ -9,8 +9,8 @@ use aster_forge_http::HttpClient;
 use aster_forge_utils::time::{SystemClock, TimeSource};
 use serde::{Deserialize, Serialize};
 use solen_core::config::{
-    BudgetConfig, ModelRouteCandidate, ProviderEndpointConfig, ProviderProtocol,
-    is_valid_secret_ref, parse_env_var_ref,
+    BudgetConfig, ConfigError, ModelRouteCandidate, ProviderEndpointConfig, ProviderProtocol,
+    SolenConfig, is_valid_secret_ref, parse_env_var_ref,
 };
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
@@ -211,7 +211,7 @@ impl ProviderRouter {
     /// first-byte and per-frame read-idle bounds are applied per attempt around each wait.
     ///
     /// # Errors
-    /// Returns [`ProviderBuildError`] if the underlying `aster_forge_http::HttpClient` cannot be built.
+    /// Returns [`ProviderBuildError`] for invalid routes or HTTP client construction failure.
     pub fn from_config(
         providers: &[ProviderEndpointConfig],
         models: &BTreeMap<String, Vec<ModelRouteCandidate>>,
@@ -230,7 +230,7 @@ impl ProviderRouter {
     /// Uses a separate monotonic clock for all breaker cooldowns, including later registrations.
     ///
     /// # Errors
-    /// Returns [`ProviderBuildError`] if the HTTP client cannot be built.
+    /// Returns [`ProviderBuildError`] for invalid routes or HTTP client construction failure.
     pub fn from_config_with_clock(
         providers: &[ProviderEndpointConfig],
         models: &BTreeMap<String, Vec<ModelRouteCandidate>>,
@@ -238,6 +238,7 @@ impl ProviderRouter {
         time_source: Arc<dyn TimeSource>,
         monotonic: Arc<dyn MonotonicClock>,
     ) -> Result<Self, ProviderBuildError> {
+        SolenConfig::validate_provider_routes(providers, models)?;
         let http = HttpClient::builder()
             .user_agent(concat!("solen/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -258,7 +259,7 @@ impl ProviderRouter {
             budget_metrics: Arc::new(NoopBudgetMetrics),
         };
         for endpoint in providers {
-            router.register_endpoint(endpoint.clone());
+            router.install_endpoint(endpoint.clone());
         }
         Ok(router)
     }
@@ -297,7 +298,19 @@ impl ProviderRouter {
     }
 
     /// Registers a live HTTP/SSE provider endpoint together with its independent circuit breaker.
-    pub fn register_endpoint(&mut self, endpoint: ProviderEndpointConfig) {
+    ///
+    /// # Errors
+    /// Rejects invalid endpoints before changing the current registration.
+    pub fn register_endpoint(
+        &mut self,
+        endpoint: ProviderEndpointConfig,
+    ) -> Result<(), ConfigError> {
+        SolenConfig::validate_provider_routes(std::slice::from_ref(&endpoint), &BTreeMap::new())?;
+        self.install_endpoint(endpoint);
+        Ok(())
+    }
+
+    fn install_endpoint(&mut self, endpoint: ProviderEndpointConfig) {
         let descriptor = ProviderDescriptor {
             id: endpoint.id.clone(),
             kind: endpoint.kind,
@@ -321,12 +334,19 @@ impl ProviderRouter {
     }
 
     /// Configures an ordered candidate chain for a logical model alias (for example `default`, `fast`, `vision`).
+    ///
+    /// # Errors
+    /// Rejects the entire update if any candidate is invalid.
     pub fn set_model_route(
         &mut self,
         alias: impl Into<String>,
         candidates: Vec<ModelRouteCandidate>,
-    ) {
-        self.routes.insert(alias.into(), candidates);
+    ) -> Result<(), ConfigError> {
+        let update = BTreeMap::from([(alias.into(), candidates)]);
+        let endpoints = self.endpoints.values().cloned().collect::<Vec<_>>();
+        SolenConfig::validate_provider_routes(&endpoints, &update)?;
+        self.routes.extend(update);
+        Ok(())
     }
 
     /// Returns configured provider descriptors ordered by ascending priority.
@@ -365,24 +385,19 @@ impl ProviderRouter {
     }
 
     fn route_candidates(&self, alias: &str) -> Vec<(ProviderEndpointConfig, String)> {
-        if let Some(entries) = self
-            .routes
-            .get(alias)
-            .or_else(|| self.routes.get("default"))
-        {
+        if let Some(entries) = self.routes.get(alias) {
             return entries
                 .iter()
-                .filter_map(|candidate| {
+                .map(|candidate| {
                     let ep = self.endpoints.get(&candidate.provider_id)?;
-                    Some((
-                        ep.clone(),
-                        candidate
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| ep.default_model.clone()),
-                    ))
+                    Some((ep.clone(), candidate.resolve_model(ep)?.to_owned()))
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+        }
+        // Only the implicit default may use endpoint priority without a configured chain.
+        if alias != "default" {
+            return Vec::new();
         }
         let mut sorted: Vec<_> = self.endpoints.values().collect();
         sorted.sort_by_key(|ep| (ep.priority, ep.id.as_str()));
@@ -723,21 +738,7 @@ impl ProviderRouter {
 
 impl LlmProviderPort for ProviderRouter {
     fn has_model_alias(&self, alias: &str) -> bool {
-        !alias.trim().is_empty()
-            && self.routes.get(alias).is_some_and(|chain| {
-                chain.iter().any(|candidate| {
-                    self.endpoints
-                        .get(&candidate.provider_id)
-                        .is_some_and(|endpoint| {
-                            !candidate
-                                .model
-                                .as_deref()
-                                .unwrap_or(&endpoint.default_model)
-                                .trim()
-                                .is_empty()
-                        })
-                })
-            })
+        self.routes.contains_key(alias) && !self.route_candidates(alias).is_empty()
     }
 
     fn supports_vision_for_alias(&self, alias: &str) -> solen_core::ports::VisionCapability {

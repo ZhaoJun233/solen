@@ -46,6 +46,7 @@ impl SolenStorage {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed);
         }
+        self.handles.active.check()?;
         let validated = validate_backup_target(self.layout.database_path(), target)?;
         let stage_parent = validated
             .parent()
@@ -129,6 +130,16 @@ impl SolenStorage {
     /// integrity-failing, or corrupt-WAL snapshot reports [`StorageInspectionStatus::Corrupted`];
     /// otherwise `meta.schema_version` is classified against [`CURRENT_SCHEMA_VERSION`].
     pub async fn inspect_readonly(data_dir: &Path) -> StorageInspection {
+        let data_dir = match super::paths::data_dir(data_dir) {
+            Ok(dir) => dir,
+            Err(err) => {
+                return inspection_with_detail(
+                    StorageInspectionStatus::Corrupted,
+                    None,
+                    err.to_string(),
+                );
+            }
+        };
         let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
         if !data_dir.is_dir() {
             return inspection_with_detail(
@@ -213,6 +224,7 @@ async fn run_backup_worker(
     // Exclusively create and pin the staging object before SQLite ever touches the path.
     guard.create_stage_file()?;
     ensure_not_cancelled(cancelled)?;
+    handles.active.check()?;
     let pre_snapshot = snapshot::read_source_snapshot(handles.writer()).await?;
     ensure_not_cancelled(cancelled)?;
     #[cfg(unix)]
@@ -518,10 +530,10 @@ fn validate_backup_target(active_db: &Path, target: &Path) -> Result<PathBuf, St
             reason: "backup target path must not be empty",
         });
     }
-    if target.to_string_lossy().contains('\0') {
+    if super::paths::absolute(target).is_err() {
         return Err(StorageError::InvalidBackupTarget {
             path: target.to_path_buf(),
-            reason: "backup target path contains NUL byte",
+            reason: "backup target path is invalid or not UTF-8",
         });
     }
     let parent = target

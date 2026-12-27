@@ -73,7 +73,10 @@ pub(super) async fn handle_chat(
             Ok(slots) => slots,
             Err(response) => return response,
         };
-    let inbound = build_inbound(state, &key, &request);
+    let inbound = match build_inbound(state, &key, &request) {
+        Ok(inbound) => inbound,
+        Err(err) => return protocol_error(err.code(), "invalid local event id", trace_id),
+    };
     run_engine_turn(state, inbound, turn_cancel, trace_id, deadline).await
 }
 
@@ -261,18 +264,20 @@ fn build_inbound(
     state: &LocalIpcState,
     key: &ConversationKey,
     request: &LocalIpcChatRequest,
-) -> InboundMessage {
+) -> Result<InboundMessage, solen_core::ports::LocalIpcValidationError> {
+    let seq = state.event_seq.fetch_add(1, Ordering::AcqRel);
+    let delivery_id = format!("local-uds-{}-{seq}", state.instance_id);
     let event_id = if let Some(request_id) = &request.request_id {
-        format!("local-uds-{}-{request_id}", key.as_str())
+        solen_core::ports::local_ipc_event_id(key.as_str(), request_id)?
     } else {
-        let seq = state.event_seq.fetch_add(1, Ordering::AcqRel);
-        format!("local-uds-{}-{seq}", state.instance_id)
+        delivery_id.clone()
     };
-    InboundMessage {
+    Ok(InboundMessage {
         channel: ChannelKind::Local,
         conversation_key: key.clone(),
-        event_id: event_id.clone(),
-        platform_msg_id: Some(format!("local-uds-in-{event_id}")),
+        event_id,
+        // History outlives the dedup window. A reusable request ID cannot identify a message.
+        platform_msg_id: Some(format!("local-uds-in-{delivery_id}")),
         sender_id: LOCAL_IPC_PRINCIPAL_ID.to_owned(),
         sender_name: LOCAL_IPC_SENDER_NAME.to_owned(),
         visibility: ChatVisibility::Direct,
@@ -281,7 +286,7 @@ fn build_inbound(
             text: request.text.clone(),
         }],
         model_alias: request.model_alias.clone(),
-    }
+    })
 }
 
 #[cfg(test)]

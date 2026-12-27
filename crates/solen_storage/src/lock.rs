@@ -45,9 +45,13 @@ impl InstanceLock {
     /// # Errors
     /// Returns [`LockError::AlreadyLocked`] if another process holds the lock, or [`LockError::Io`] on IO failure.
     pub fn acquire(data_dir: &Path) -> Result<Self, LockError> {
+        let data_dir = crate::store::paths::data_dir(data_dir).map_err(|source| LockError::Io {
+            path: data_dir.to_owned(),
+            source,
+        })?;
         let path = data_dir.join(INSTANCE_LOCK_FILENAME);
-        std::fs::create_dir_all(data_dir).map_err(|source| LockError::Io {
-            path: data_dir.to_path_buf(),
+        std::fs::create_dir_all(&data_dir).map_err(|source| LockError::Io {
+            path: data_dir.clone(),
             source,
         })?;
         let file = OpenOptions::new()
@@ -103,18 +107,14 @@ impl Drop for InstanceLock {
 pub fn restrict_file_permissions_0600(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    if path.exists() {
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
-    }
-    Ok(())
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-/// No-op permission tightening on non-Unix platforms.
+/// Checks file existence on non-Unix platforms.
 ///
 /// # Errors
-/// Never returns an error on non-Unix targets.
+/// Returns an error if the file is missing or inaccessible.
 #[cfg(not(unix))]
-pub fn restrict_file_permissions_0600(_path: &Path) -> io::Result<()> {
-    Ok(())
+pub fn restrict_file_permissions_0600(path: &Path) -> io::Result<()> {
+    std::fs::metadata(path).map(|_| ())
 }

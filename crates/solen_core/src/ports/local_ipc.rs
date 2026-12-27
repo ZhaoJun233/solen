@@ -179,6 +179,52 @@ fn validate_local_request_id(request_id: &str) -> Result<(), LocalIpcValidationE
     Ok(())
 }
 
+const EXPLICIT_EVENT_PREFIX: &str = "local-uds:v2:";
+
+/// Encodes an explicit local request. Neither validated segment permits `:`.
+///
+/// # Errors
+/// Rejects invalid `local:<session>` keys and request identifiers.
+pub fn local_ipc_event_id(
+    conversation_key: &str,
+    request_id: &str,
+) -> Result<String, LocalIpcValidationError> {
+    validate_local_conversation_key(conversation_key)?;
+    validate_local_request_id(request_id)?;
+    Ok(format!(
+        "{EXPLICIT_EVENT_PREFIX}{conversation_key}:{request_id}"
+    ))
+}
+
+/// Lookup only. Writing this ambiguous key would reintroduce cross-session collisions.
+#[must_use]
+pub fn legacy_local_ipc_event_id(event_id: &str) -> Option<String> {
+    let (key, request_id) = event_id
+        .strip_prefix(EXPLICIT_EVENT_PREFIX)?
+        .rsplit_once(':')?;
+    validate_local_conversation_key(key).ok()?;
+    validate_local_request_id(request_id).ok()?;
+    Some(format!("local-uds-{key}-{request_id}"))
+}
+
+#[test]
+fn explicit_event_ids_separate_legacy_collisions() {
+    let first = local_ipc_event_id("local:task", "a-10001").expect("valid pair");
+    let second = local_ipc_event_id("local:task-a", "10001").expect("valid pair");
+    assert_eq!(first, "local-uds:v2:local:task:a-10001");
+    assert_ne!(first, second);
+    for id in [first, second] {
+        assert_eq!(
+            legacy_local_ipc_event_id(&id).as_deref(),
+            Some("local-uds-local:task-a-10001")
+        );
+    }
+    assert!(local_ipc_event_id("local:a:b", "c").is_err());
+    assert!(local_ipc_event_id("local:a", "b:c").is_err());
+    assert!(legacy_local_ipc_event_id("local-uds-instance-1").is_none());
+    assert!(legacy_local_ipc_event_id("local-uds:v2:local:a:b:c").is_none());
+}
+
 /// Validates an absolute pure Unix backup target path without touching the filesystem.
 ///
 /// # Errors

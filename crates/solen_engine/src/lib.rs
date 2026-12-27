@@ -2250,6 +2250,10 @@ mod tests {
     }
 
     #[cfg(feature = "reminders")]
+    mod reminder_receipts;
+
+    #[cfg(feature = "reminders")]
+    #[derive(Default)]
     struct InMemoryReminderStore {
         jobs: Mutex<Vec<solen_core::ports::ScheduledJob>>,
     }
@@ -2446,9 +2450,7 @@ mod tests {
             .expect("pending claim unblocks on cancel")
             .expect("dispatcher joins cleanly");
 
-        let jobs = Arc::new(InMemoryReminderStore {
-            jobs: Mutex::new(Vec::new()),
-        });
+        let jobs = Arc::new(InMemoryReminderStore::default());
         jobs.create_job(&NewScheduledJob {
             id: "rem-cancel-resolve".into(),
             conversation_key: ConversationKey::parse("local:pending").expect("key"),
@@ -2487,9 +2489,7 @@ mod tests {
         use solen_core::ports::{NewScheduledJob, ReminderStorePort, ScheduleKind};
 
         let repos = Arc::new(InMemoryRepos::default());
-        let store = Arc::new(InMemoryReminderStore {
-            jobs: Mutex::new(Vec::new()),
-        });
+        let store = Arc::new(InMemoryReminderStore::default());
         store
             .create_job(&NewScheduledJob {
                 id: "rem-due-1".to_owned(),
@@ -2559,7 +2559,7 @@ mod tests {
     }
     impl LlmProviderPort for InspectingLlm {
         fn has_model_alias(&self, alias: &str) -> bool {
-            alias == "smart-alias"
+            matches!(alias, "smart-alias" | "fast")
         }
         fn provider_id(&self) -> &'static str {
             "inspecting_llm"

@@ -661,22 +661,25 @@ mod tests {
         config.providers = vec![synthetic_provider(Some("missing-synthetic-key-10001"))];
         let storage = open_storage(&config).await;
 
-        let run_probe = |storage: &SolenStorage, providers: &[ProviderEndpointConfig]| {
-            let config = SolenConfig {
-                providers: providers.to_vec(),
-                ..config.clone()
-            };
-            let router = ProviderRouter::from_config(
+        // Inject malformed references only into the doctor snapshot, not the validated router.
+        let router = Arc::new(
+            ProviderRouter::from_config(
                 &config.providers,
                 &config.models,
                 None,
                 Arc::new(SystemClock),
             )
-            .expect("router");
+            .expect("router"),
+        );
+        let run_probe = |storage: &SolenStorage, providers: &[ProviderEndpointConfig]| {
+            let config = SolenConfig {
+                providers: providers.to_vec(),
+                ..config.clone()
+            };
             let probe = ServerDoctorProbe::new(
                 Arc::new(storage.clone()),
                 Arc::new(ToolRegistry::empty()),
-                Arc::new(router),
+                Arc::clone(&router),
                 Arc::new(config),
                 Arc::new(SystemClock),
                 Arc::new(AtomicUsize::new(0)),
@@ -722,7 +725,9 @@ mod tests {
         .await
         .expect("store secret");
         for invalid in ["", "  ", " synthetic_provider_key "] {
-            let failed = run_probe(&storage, &[synthetic_provider(Some(invalid))]).await;
+            let malformed = [synthetic_provider(Some(invalid))];
+            assert!(SolenConfig::validate_provider_routes(&malformed, &config.models).is_err());
+            let failed = run_probe(&storage, &malformed).await;
             assert_eq!(failed.status, OnlineDoctorStatus::Fail);
             assert!(failed.latency_ms.is_some());
         }

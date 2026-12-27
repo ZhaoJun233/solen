@@ -103,17 +103,93 @@ pub struct ModelRouteCandidate {
     pub model: Option<String>,
 }
 
+// Accept HTTP(S) authorities with a DNS name, IPv4 or bracketed IPv6 and an optional port.
+// Keep parsing in L0 without pulling in a transport or resolving hosts.
+fn valid_base_url(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if raw.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let port = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = ip.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if suffix.is_empty() {
+            return true;
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            return false;
+        };
+        port
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.len() > 253
+            || !name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            })
+        {
+            return false;
+        }
+        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && name.parse::<std::net::Ipv4Addr>().is_err()
+        {
+            return false;
+        }
+        let Some(port) = port else { return true };
+        port
+    };
+    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|value| value != 0)
+}
+
+impl ModelRouteCandidate {
+    /// Resolves only against the named endpoint. An explicit blank never means default.
+    #[must_use]
+    pub fn resolve_model<'a>(&'a self, endpoint: &'a ProviderEndpointConfig) -> Option<&'a str> {
+        let model = self.model.as_deref().unwrap_or(&endpoint.default_model);
+        (self.provider_id == endpoint.id && !model.trim().is_empty()).then_some(model)
+    }
+}
+
 impl SolenConfig {
     pub(super) fn validate_providers(&self) -> Result<(), ConfigError> {
-        let mut seen_ids = std::collections::BTreeSet::new();
-        for provider in &self.providers {
-            let id = provider.id.trim();
-            if id.is_empty() {
+        Self::validate_provider_routes(&self.providers, &self.models)
+    }
+
+    /// Checks provider configuration before constructing a router from standalone tables.
+    ///
+    /// # Errors
+    /// Returns `InvalidProvider` when the tables cannot form valid routes.
+    pub fn validate_provider_routes(
+        providers: &[ProviderEndpointConfig],
+        models: &std::collections::BTreeMap<String, Vec<ModelRouteCandidate>>,
+    ) -> Result<(), ConfigError> {
+        let mut endpoints = std::collections::BTreeMap::new();
+        for provider in providers {
+            let id = provider.id.as_str();
+            if id.is_empty() || id != id.trim() {
                 return Err(ConfigError::InvalidProvider {
-                    detail: "provider id must not be empty".to_owned(),
+                    detail: "provider id must be non-empty without surrounding whitespace"
+                        .to_owned(),
                 });
             }
-            if !seen_ids.insert(id) {
+            if endpoints.insert(id, provider).is_some() {
                 return Err(ConfigError::InvalidProvider {
                     detail: format!("duplicate provider id '{id}'"),
                 });
@@ -127,10 +203,11 @@ impl SolenConfig {
                     detail: "invalid provider api_key_ref".to_owned(),
                 });
             }
-            let base = provider.base_url.trim();
-            if !(base.starts_with("http://") || base.starts_with("https://")) {
+            if !valid_base_url(&provider.base_url) {
                 return Err(ConfigError::InvalidProvider {
-                    detail: format!("provider '{id}' base_url must start with http:// or https://"),
+                    detail: format!(
+                        "provider '{id}' base_url requires HTTP(S), a valid host and optional port"
+                    ),
                 });
             }
             if provider.default_model.trim().is_empty() {
@@ -139,19 +216,24 @@ impl SolenConfig {
                 });
             }
         }
-        for (alias, chain) in &self.models {
+        for (alias, chain) in models {
             if alias.trim().is_empty() || chain.is_empty() {
                 return Err(ConfigError::InvalidProvider {
                     detail: format!("model alias '{alias}' must be non-empty with >= 1 candidate"),
                 });
             }
             for candidate in chain {
-                if !seen_ids.contains(candidate.provider_id.as_str()) {
+                let Some(endpoint) = endpoints.get(candidate.provider_id.as_str()) else {
                     return Err(ConfigError::InvalidProvider {
                         detail: format!(
                             "model alias '{alias}' references unknown provider '{}'",
                             candidate.provider_id
                         ),
+                    });
+                };
+                if candidate.resolve_model(endpoint).is_none() {
+                    return Err(ConfigError::InvalidProvider {
+                        detail: format!("model alias '{alias}' candidate model must not be blank"),
                     });
                 }
             }

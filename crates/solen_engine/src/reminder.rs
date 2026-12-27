@@ -5,6 +5,7 @@
 //! main `ConversationSupervisor` turn pipeline.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use aster_forge_utils::time::TimeSource;
 use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::content::ContentBlock;
 use solen_core::ports::{
-    ChannelOutboundPort, ConversationRepo, OutboundMessage, ReminderStorePort,
+    ChannelOutboundPort, ConversationRepo, OutboundMessage, ReminderStorePort, ScheduledJob,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,8 @@ pub struct ReminderTickReport {
     pub delivered: usize,
     /// Number of claimed jobs whose outbound delivery failed (logged safely without crashing).
     pub failed: usize,
+    /// Claimed jobs left unattempted when shutdown interrupted the batch.
+    pub unsent: usize,
 }
 
 /// Decoupled periodic dispatcher pushing due reminders through [`ChannelOutboundPort`].
@@ -77,17 +80,15 @@ impl ReminderDispatcher {
     pub async fn tick_once(&self) -> ReminderTickReport {
         self.tick_with_cancel(&CancellationToken::new()).await
     }
-    async fn tick_with_cancel(&self, token: &CancellationToken) -> ReminderTickReport {
-        let cancel = crate::supervisor::EngineCancelAdapter {
-            token: token.clone(),
-        };
+
+    async fn claim_due(&self, token: &CancellationToken) -> Vec<ScheduledJob> {
         if token.is_cancelled() {
-            return ReminderTickReport::default();
+            return Vec::new();
         }
         let now_unix = read_now_unix(&*self.time_source);
         // Dropping this future on cancellation rolls back any uncommitted claim transaction.
-        let claimed_jobs = tokio::select! {biased;
-            ()=token.cancelled()=>return ReminderTickReport::default(),
+        tokio::select! {biased;
+            ()=token.cancelled()=>Vec::new(),
             result=self.store.claim_due_jobs(now_unix,self.batch_limit)=>match result {
                 Ok(jobs)=>jobs,
                 Err(err)=>{
@@ -95,21 +96,35 @@ impl ReminderDispatcher {
                         error_kind=err.kind().as_str(),
                         "reminder dispatcher failed to claim due jobs"
                     );
-                    return ReminderTickReport::default();
+                    Vec::new()
                 }
             }
-        };
+        }
+    }
 
+    pub(crate) async fn tick_with_cancel(&self, token: &CancellationToken) -> ReminderTickReport {
+        let cancel = crate::supervisor::EngineCancelAdapter {
+            token: token.clone(),
+        };
+        let claimed_jobs = self.claim_due(token).await;
         let mut report = ReminderTickReport {
             claimed: claimed_jobs.len(),
-            delivered: 0,
-            failed: 0,
+            ..ReminderTickReport::default()
         };
         for job in claimed_jobs {
             if token.is_cancelled() {
                 break;
             }
+            let mut hasher = DefaultHasher::new();
+            job.id.hash(&mut hasher);
+            let job_tag = hasher.finish();
             if job.conversation_key.is_official() {
+                aster_forge_logging::warn!(
+                    job_tag,
+                    channel = ChannelKind::QqOfficial.as_str(),
+                    status = "blocked",
+                    "reminder delivery skipped"
+                );
                 report.failed = report.failed.saturating_add(1);
                 continue;
             }
@@ -119,7 +134,8 @@ impl ReminderDispatcher {
             };
             let Some(outbound) = self.channels.get(&channel_kind) else {
                 aster_forge_logging::warn!(
-                    job_id = %job.id,
+                    job_tag,
+                    status = "no_adapter",
                     channel = channel_kind.as_str(),
                     "reminder delivery skipped: no outbound adapter registered"
                 );
@@ -134,20 +150,32 @@ impl ReminderDispatcher {
                 }],
             };
             let result = tokio::select! {biased;
-            result=outbound.send_with_receipt(&msg,Some(&cancel))=>result,
-            ()=token.cancelled()=>break,
+                result=outbound.send_with_receipt(&msg,Some(&cancel))=>result,
+                ()=token.cancelled()=> {
+                    // The in-flight message may already have reached the channel.
+                    aster_forge_logging::warn!(job_tag, channel = channel_kind.as_str(), status = "interrupted", "reminder delivery unconfirmed");
+                    report.failed = report.failed.saturating_add(1);
+                    break;
+                },
             };
             match result {
-                Ok(receipt) if receipt.status != solen_core::ports::DeliveryStatus::Delivered => {
-                    report.failed = report.failed.saturating_add(1);
-                }
-                Ok(_) => {
+                Ok(receipt) if receipt.is_fully_delivered() => {
                     report.delivered = report.delivered.saturating_add(1);
+                }
+                Ok(receipt) => {
+                    aster_forge_logging::warn!(
+                        job_tag,
+                        channel = channel_kind.as_str(),
+                        status = receipt.status.as_str(),
+                        "reminder delivery unconfirmed"
+                    );
+                    report.failed = report.failed.saturating_add(1);
                 }
                 Err(err) => {
                     // Redacted warning: never logs raw payload_text or raw conversation identifiers.
                     aster_forge_logging::warn!(
-                        job_id = %job.id,
+                        job_tag,
+                        status = "error",
                         channel = channel_kind.as_str(),
                         error_kind = err.kind().as_str(),
                         "reminder outbound delivery failed"
@@ -155,6 +183,17 @@ impl ReminderDispatcher {
                     report.failed = report.failed.saturating_add(1);
                 }
             }
+        }
+        report.unsent = report
+            .claimed
+            .saturating_sub(report.delivered)
+            .saturating_sub(report.failed);
+        if report.unsent > 0 {
+            aster_forge_logging::warn!(
+                unsent = report.unsent,
+                status = "shutdown",
+                "reminder batch interrupted"
+            );
         }
         report
     }
@@ -173,7 +212,7 @@ impl ReminderDispatcher {
                         if root_cancel.is_cancelled() {
                             break;
                         }
-                        let _report = self.tick_with_cancel(&root_cancel).await;
+                        self.tick_with_cancel(&root_cancel).await;
                     }
                 }
             }

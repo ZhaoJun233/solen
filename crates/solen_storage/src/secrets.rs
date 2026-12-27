@@ -126,7 +126,15 @@ impl SecretCipher {
         let lookup = env_lookup.unwrap_or_else(process_env_lookup);
         let master_key = match source {
             MasterKeySource::Explicit(key) => key.clone(),
-            MasterKeySource::EnvOrKeyFile => resolve_or_create_master_key(data_dir, &*lookup)?,
+            MasterKeySource::EnvOrKeyFile => {
+                let dir = crate::store::paths::data_dir(data_dir).map_err(|source| {
+                    SecretEnvelopeError::KeyFileIo {
+                        path: data_dir.to_owned(),
+                        source,
+                    }
+                })?;
+                resolve_or_create_master_key(&dir, &*lookup)?
+            }
         };
         Ok(Self {
             sealer: SecretSealer::new(SECRETS_CONTEXT, master_key),

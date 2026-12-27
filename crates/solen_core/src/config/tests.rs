@@ -274,6 +274,68 @@ fn configured_credentials_require_valid_references_before_start_or_reload() {
 }
 
 #[test]
+fn provider_authorities_and_all_candidates_are_checked_before_start() {
+    let config = |id: &str, url: &str, model: Option<&str>| {
+        serde_json::from_value::<SolenConfig>(serde_json::json!({
+            "providers":[{"id":id,"kind":"openai","base_url":url,"default_model":"fallback"}],
+            "models":{"default":[{"provider_id":id,"model":model},{"provider_id":id,"model":"valid"}]}
+        })).expect("config")
+    };
+    let check = |cfg: SolenConfig| cfg.validate_with_policy(PortPolicy::RequireExplicitPort);
+    let valid = "https://example.com/v1";
+    for url in [
+        valid,
+        "http://localhost:8080",
+        "https://[::1]:443/v1",
+        "http://127.0.0.1",
+    ] {
+        let cfg = config("mock", url, None);
+        let endpoint = cfg.providers.first().expect("endpoint");
+        let chain = cfg.models.get("default").expect("route");
+        assert_eq!(
+            chain.first().expect("implicit").resolve_model(endpoint),
+            Some("fallback")
+        );
+        assert_eq!(
+            chain.last().expect("explicit").resolve_model(endpoint),
+            Some("valid")
+        );
+        check(cfg).expect("valid route");
+    }
+    for url in [
+        "http:///v1",
+        "http://:80",
+        "http://example.com:bad/v1",
+        "http://localhost:65536",
+        "http://localhost:",
+        "http://[broken]",
+        "http://999.0.0.1",
+        "https://a b",
+        "https://a..b",
+        "http://[::1]:+80",
+    ] {
+        assert!(
+            matches!(
+                check(config("mock", url, None)),
+                Err(ConfigError::InvalidProvider { .. })
+            ),
+            "{url}"
+        );
+    }
+    for bad in [
+        config(" mock", valid, None),
+        config("mock ", valid, None),
+        config("mock", valid, Some("")),
+        config("mock", valid, Some(" \t")),
+    ] {
+        assert!(matches!(
+            check(bad),
+            Err(ConfigError::InvalidProvider { .. })
+        ));
+    }
+}
+
+#[test]
 fn padded_provider_database_key_is_not_a_different_reference() {
     let config: SolenConfig = serde_json::from_value(serde_json::json!({"providers":[{
         "id":"mock", "kind":"openai", "base_url":"https://example.com",

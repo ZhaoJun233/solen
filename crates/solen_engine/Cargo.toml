@@ -26,4 +26,5 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+aster_forge_logging = { workspace = true, features = ["test-support"] }
 chrono.workspace = true

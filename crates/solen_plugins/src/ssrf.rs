@@ -356,11 +356,17 @@ impl SsrfStreamingResponse {
 
     pub(crate) async fn chunk(&mut self) -> Result<Option<Vec<u8>>, SsrfError> {
         match &mut self.inner {
-            HopResponse::Real(response) => response
-                .chunk()
-                .await
-                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-                .map_err(|err| SsrfError::Transport(HttpTransportError::from(err))),
+            HopResponse::Real(response) => {
+                let chunk = response
+                    .chunk()
+                    .await
+                    .map_err(|err| SsrfError::Transport(HttpTransportError::from(err)))?;
+                #[cfg(test)]
+                if let Some(bytes) = &chunk {
+                    crate::mcp_http_timeout_tests::observe_body(bytes);
+                }
+                Ok(chunk.map(|bytes| bytes.to_vec()))
+            }
             #[cfg(any(test, feature = "test-support"))]
             HopResponse::Synthetic { body, .. } => Ok(body.take()),
         }
