@@ -71,8 +71,11 @@ impl LlmStreamSink for CollectingSink {
     }
 }
 
+mod targets;
+
 #[derive(Default)]
 struct MockServerState {
+    targets: Mutex<Vec<String>>,
     last_openai_body: Mutex<Option<Value>>,
     last_anthropic_body: Mutex<Option<Value>>,
     last_gemini_body: Mutex<Option<Value>>,
@@ -95,6 +98,13 @@ async fn spawn_mock_llm_server(
         .route("/fail401/chat/completions", post(handle_401))
         .route("/slow/chat/completions", post(handle_slow_sse))
         .route("/oversized/chat/completions", post(handle_oversized_sse))
+        .layer(axum::middleware::from_fn({
+            let state = state.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                state.targets.lock().unwrap().push(req.uri().to_string());
+                next.run(req)
+            }
+        }))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -530,7 +540,9 @@ async fn invalid_registrations_and_unknown_aliases_never_reach_the_upstream() {
         2,
     );
     let mut router = make_test_router(&[], &BTreeMap::new(), "fixture", clock.clone());
+    let fragment = format!("{base}/openai?tenant=private-query#section");
     for (id, url) in [
+        ("mock", fragment.as_str()),
         (" mock ", endpoint.base_url.as_str()),
         ("mock", "http://127.0.0.1:bad"),
         ("mock", "   "),
@@ -548,9 +560,11 @@ async fn invalid_registrations_and_unknown_aliases_never_reach_the_upstream() {
         )
         .expect_err("invalid endpoint");
         assert!(matches!(err, crate::ProviderBuildError::Configuration(_)));
-        router
+        assert!(!err.to_string().contains("private-query"));
+        let failure = router
             .register_endpoint(invalid)
             .expect_err("invalid endpoint");
+        assert!(!failure.to_string().contains("private-query"));
         assert!(router.providers().is_empty());
         assert!(
             router
@@ -591,6 +605,13 @@ async fn invalid_registrations_and_unknown_aliases_never_reach_the_upstream() {
     unknown.model_alias = "unknown".into();
     assert!(router.complete(&unknown).await.is_err());
     assert_eq!(state.fallback_calls.load(Ordering::Acquire), 0);
+    router
+        .register_endpoint(ProviderEndpointConfig {
+            base_url: fragment,
+            ..endpoint.clone()
+        })
+        .expect_err("preserve existing route");
+    assert!(state.targets.lock().unwrap().is_empty());
     assert!(router.has_model_alias("default"));
     router
         .complete(&multimodal_request("default"))

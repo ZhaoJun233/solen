@@ -59,17 +59,24 @@ impl ChannelOutboundPort for Outbound {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Stop {
+    Claimed,
+    Resolving,
+    Sending,
+}
+
 async fn run_case(
     status: Option<DeliveryStatus>,
-    interrupt: Option<CancellationToken>,
+    stop: Option<Stop>,
 ) -> (crate::ReminderTickReport, CapturedLogs) {
-    let token = interrupt.clone().unwrap_or_default();
-    let count = if interrupt.is_some() { 3 } else { 1 };
+    let token = CancellationToken::new();
+    let count = if stop.is_some() { 3 } else { 1 };
     let store = Arc::new(InMemoryReminderStore::default());
     let outbound = Arc::new(Outbound {
         calls: AtomicUsize::new(0),
         status,
-        interrupt,
+        interrupt: matches!(stop, Some(Stop::Sending)).then(|| token.clone()),
     });
     for i in 0..count {
         store
@@ -86,22 +93,49 @@ async fn run_case(
             .await
             .expect("seed");
     }
-    let dispatcher = ReminderDispatcher::new(
-        store,
-        BTreeMap::from([(
-            ChannelKind::Feishu,
-            outbound.clone() as Arc<dyn ChannelOutboundPort>,
-        )]),
-        None,
-        Arc::new(VirtualClock::new(101)),
-        Duration::from_secs(1),
-    );
+    let repo = Arc::new(super::HangingConversationRepo(tokio::sync::Notify::new()));
+    let make_dispatcher = |conversations| {
+        ReminderDispatcher::new(
+            store.clone(),
+            BTreeMap::from([(
+                ChannelKind::Feishu,
+                outbound.clone() as Arc<dyn ChannelOutboundPort>,
+            )]),
+            conversations,
+            Arc::new(VirtualClock::new(101)),
+            Duration::from_secs(1),
+        )
+    };
     let logs = CapturedLogs::new();
+    let dispatcher = make_dispatcher(
+        matches!(stop, Some(Stop::Resolving))
+            .then(|| repo.clone() as Arc<dyn solen_core::ports::ConversationRepo>),
+    );
     let report = logs
-        .capture_future(dispatcher.tick_with_cancel(&token))
+        .capture_future(async {
+            match stop {
+                Some(Stop::Claimed) => {
+                    let jobs = store.claim_due_jobs(101, 3).await.expect("claim");
+                    token.cancel();
+                    dispatcher.dispatch_claimed(&jobs, &token).await
+                }
+                Some(Stop::Resolving) => {
+                    let (report, ()) = tokio::join!(dispatcher.tick_with_cancel(&token), async {
+                        repo.0.notified().await;
+                        token.cancel();
+                    });
+                    report
+                }
+                _ => dispatcher.tick_with_cancel(&token).await,
+            }
+        })
         .await;
-    assert_eq!(dispatcher.tick_once().await.claimed, 0);
-    assert_eq!(outbound.calls.load(Ordering::SeqCst), 1);
+    drop(dispatcher);
+    assert_eq!(make_dispatcher(None).tick_once().await.claimed, 0);
+    assert_eq!(
+        outbound.calls.load(Ordering::SeqCst),
+        usize::from(matches!(stop, None | Some(Stop::Sending)))
+    );
     for secret in [PRIVATE, KEY, "private-job"] {
         assert!(!logs.text().contains(secret));
     }
@@ -131,13 +165,39 @@ async fn one_shot_receipts_are_distinguishable_and_redacted() {
 
 #[tokio::test]
 async fn shutdown_distinguishes_in_flight_from_unattempted_jobs() {
-    let (report, logs) = run_case(None, Some(CancellationToken::new())).await;
-    assert_eq!((report.claimed, report.failed, report.unsent), (3, 1, 2));
-    let events = logs.events();
-    assert_eq!(events.len(), 2);
-    assert_eq!(
-        events.first().expect("in flight").field("status"),
-        Some("interrupted")
-    );
-    assert_eq!(events.last().expect("shutdown").field("unsent"), Some("2"));
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let tags: Vec<_> = (0..3)
+        .map(|i| {
+            let mut hash = DefaultHasher::new();
+            format!("private-job-{i}").hash(&mut hash);
+            hash.finish()
+        })
+        .collect();
+    for stop in [Stop::Claimed, Stop::Resolving, Stop::Sending] {
+        let (report, logs) = run_case(None, Some(stop)).await;
+        let sending = matches!(stop, Stop::Sending);
+        assert_eq!(report.claimed, 3);
+        assert_eq!(report.failed, usize::from(sending));
+        assert_eq!(report.failed + report.unsent, report.claimed);
+        let events = logs.events();
+        assert_eq!(events.len(), 1 + report.failed);
+        if sending {
+            let event = events.first().expect("in flight");
+            assert_eq!(event.field("status"), Some("interrupted"));
+            assert_eq!(
+                event.field("job_tag"),
+                Some(tags.first().unwrap().to_string().as_str())
+            );
+        }
+        let summary = events.last().expect("shutdown");
+        assert_eq!(
+            summary.field("unsent"),
+            Some(report.unsent.to_string().as_str())
+        );
+        let expected = tags.iter().skip(report.failed).collect::<Vec<_>>();
+        assert_eq!(
+            summary.field("unsent_job_tags"),
+            Some(format!("{expected:?}").as_str())
+        );
+    }
 }

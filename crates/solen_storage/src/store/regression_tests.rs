@@ -32,6 +32,89 @@ async fn open(path: &Path) -> Result<SolenStorage, StorageError> {
 }
 
 #[tokio::test]
+async fn shutdown_reports_pinned_wal_and_preserves_history() {
+    for (grace, pinned) in [(10, true), (30, true), (10, false)] {
+        let root = TempDir::new().unwrap();
+        let db = open(root.path()).await.unwrap();
+        let path = db.layout().database_path().to_owned();
+        let mut wal_name = path.as_os_str().to_owned();
+        wal_name.push("-wal");
+        let wal = std::path::PathBuf::from(wal_name);
+        let pool = db.writer().get_sqlite_connection_pool();
+        sqlx::query("CREATE TABLE sample_history(id INTEGER PRIMARY KEY)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sample_history VALUES (1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut reader = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(&path).read_only(true),
+        )
+        .await
+        .unwrap();
+        let history = "SELECT id FROM sample_history ORDER BY id";
+        if pinned {
+            sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(history)
+                    .fetch_all(&mut reader)
+                    .await
+                    .unwrap(),
+                [1]
+            );
+        }
+        sqlx::query("INSERT INTO sample_history VALUES (2)")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(fs::metadata(&wal).unwrap().len() > 0);
+        let logs = aster_forge_logging::test_support::CapturedLogs::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(grace),
+            logs.capture_future(db.checkpoint_and_close()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let events = logs.events();
+        let checkpoints = events
+            .iter()
+            .filter(|event| event.field("busy").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoints.len(), usize::from(pinned));
+        if pinned {
+            let event = checkpoints.first().unwrap();
+            let frames = |field| event.field(field).unwrap().parse::<i64>().unwrap();
+            assert_eq!(frames("busy"), 1);
+            assert!(frames("log") > frames("checkpointed") && frames("checkpointed") >= 0);
+            assert!(fs::metadata(&wal).unwrap().len() > 0);
+        } else {
+            assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
+        }
+        reader.close().await.unwrap();
+        let reopened = open(root.path()).await.unwrap();
+        let pool = reopened.reader().get_sqlite_connection_pool();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(history)
+                .fetch_all(pool)
+                .await
+                .unwrap(),
+            [1, 2]
+        );
+        reopened.checkpoint_and_close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn legacy_local_keys_are_read_only_until_pruned() {
     let root = TempDir::new().unwrap();
     let db = open(root.path()).await.unwrap();

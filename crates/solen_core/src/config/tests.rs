@@ -285,6 +285,9 @@ fn provider_authorities_and_all_candidates_are_checked_before_start() {
     let valid = "https://example.com/v1";
     for url in [
         valid,
+        "https://example.com/v1/",
+        "https://example.com/v1?api-version=demo&value=a%23b%2Fc",
+        "https://example.com/v1/chat/completions?api-version=demo",
         "http://localhost:8080",
         "https://[::1]:443/v1",
         "http://127.0.0.1",
@@ -301,6 +304,16 @@ fn provider_authorities_and_all_candidates_are_checked_before_start() {
             Some("valid")
         );
         check(cfg).expect("valid route");
+    }
+    for suffix in ["#section", "#"] {
+        let cfg = config(
+            "mock",
+            &format!("{valid}?tenant=private-query{suffix}"),
+            None,
+        );
+        assert!(!format!("{:?}", cfg.providers).contains("private-query"));
+        let error = check(cfg).expect_err("fragment").to_string();
+        assert!(error.contains("fragment") && !error.contains("private-query"));
     }
     for url in [
         "http:///v1",

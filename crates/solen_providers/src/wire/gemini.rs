@@ -11,11 +11,28 @@ use super::{
 };
 
 pub(super) fn encode_gemini(
-    base_url: &str,
+    mut base: reqwest::Url,
     model: &str,
     request: &LlmRequest,
-) -> EncodedProviderRequest {
-    let url = format!("{base_url}/models/{model}:streamGenerateContent?alt=sse");
+) -> Result<EncodedProviderRequest, solen_core::error::SolenError> {
+    if !base.path().ends_with(":streamGenerateContent")
+        && !base.path().ends_with(":generateContent")
+    {
+        base.path_segments_mut()
+            .map_err(|()| solen_core::error::SolenError::Permanent {
+                component: "providers",
+                detail: "invalid Gemini base path".to_owned(),
+            })?
+            .pop_if_empty()
+            .push("models")
+            .push(&format!("{model}:streamGenerateContent"));
+    }
+    if base.path().ends_with(":streamGenerateContent")
+        && !base.query_pairs().any(|(key, _)| key == "alt")
+    {
+        base.query_pairs_mut().append_pair("alt", "sse");
+    }
+    let url = base.into();
     let mut system_parts = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     let mut last_was_tool_result = false;
@@ -91,7 +108,7 @@ pub(super) fn encode_gemini(
             json!([{ "functionDeclarations": declarations }]),
         );
     }
-    EncodedProviderRequest { url, body }
+    Ok(EncodedProviderRequest { url, body })
 }
 
 fn encode_gemini_message(msg: &LlmMessage) -> Value {

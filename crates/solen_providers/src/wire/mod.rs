@@ -16,12 +16,34 @@ use crate::sse::SseFrame;
 use crate::wire_usage::{TerminalTracker, UsageTracker};
 
 /// Prepared HTTP target URL, request JSON body, and protocol-specific auth header metadata.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncodedProviderRequest {
-    /// Full endpoint URL (never contains API keys in query parameters).
+    /// Full endpoint URL. Query parameters may be sensitive.
     pub url: String,
     /// Serialized JSON request payload.
     pub body: Value,
+}
+
+impl std::fmt::Debug for EncodedProviderRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedProviderRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn parse_base(raw: &str) -> Result<reqwest::Url, solen_core::config::ConfigError> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.fragment().is_none()
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+        .ok_or_else(|| solen_core::config::ConfigError::InvalidProvider {
+            detail: "invalid HTTP(S) provider base_url or forbidden fragment".to_owned(),
+        })
 }
 
 /// Builds the upstream URL and JSON payload for a streaming completion request.
@@ -34,21 +56,16 @@ pub fn encode_request(
     model: &str,
     request: &LlmRequest,
 ) -> Result<EncodedProviderRequest, SolenError> {
-    let trimmed_base = base_url.trim().trim_end_matches('/');
-    if trimmed_base.is_empty() {
-        return Err(SolenError::Permanent {
-            component: "providers",
-            detail: "provider base_url must not be empty".to_owned(),
-        });
-    }
+    let mut base = parse_base(base_url).map_err(|err| SolenError::Permanent {
+        component: "providers",
+        detail: err.to_string(),
+    })?;
+    let path = base.path().trim_end_matches('/').to_owned();
+    base.set_path(&path);
     match kind {
-        ProviderProtocol::OpenAiCompatible => {
-            Ok(openai::encode_openai(trimmed_base, model, request))
-        }
-        ProviderProtocol::Anthropic => {
-            Ok(anthropic::encode_anthropic(trimmed_base, model, request))
-        }
-        ProviderProtocol::Gemini => Ok(gemini::encode_gemini(trimmed_base, model, request)),
+        ProviderProtocol::OpenAiCompatible => Ok(openai::encode_openai(base, model, request)),
+        ProviderProtocol::Anthropic => Ok(anthropic::encode_anthropic(base, model, request)),
+        ProviderProtocol::Gemini => gemini::encode_gemini(base, model, request),
     }
 }
 

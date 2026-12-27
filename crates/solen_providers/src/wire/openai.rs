@@ -11,15 +11,15 @@ use super::{
 };
 
 pub(super) fn encode_openai(
-    base_url: &str,
+    mut base: reqwest::Url,
     model: &str,
     request: &LlmRequest,
 ) -> EncodedProviderRequest {
-    let url = if base_url.ends_with("/chat/completions") {
-        base_url.to_owned()
-    } else {
-        format!("{base_url}/chat/completions")
-    };
+    let path = base.path().trim_end_matches('/');
+    if !path.ends_with("/chat/completions") {
+        base.set_path(&format!("{path}/chat/completions"));
+    }
+    let url = base.into();
 
     let messages: Vec<Value> = request.messages.iter().map(encode_openai_message).collect();
     let mut body = json!({

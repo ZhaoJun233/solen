@@ -27,10 +27,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aster_forge_db::clock::{Clock, WaitBound};
-use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError, ExecuteSql as _};
+use aster_forge_db::{DatabaseConfig, DatabaseErrorKind, DbError, DbOpenError};
 use aster_forge_db_migration::ForgeMigrationsError;
 use aster_forge_utils::time::TimeSource;
 use aster_forge_utils::url::CredentialedUrl;
+use sea_orm::sqlx;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, DatabaseBackend, DatabaseConnection, SqlxSqliteConnector,
     Statement, Value as SeaValue,
@@ -123,6 +124,9 @@ pub enum StorageError {
     /// Forward migration execution failed.
     #[error("database migration failed: {0}")]
     Migration(#[source] Box<ForgeMigrationsError>),
+    /// `SQLite` could not execute the shutdown checkpoint.
+    #[error("WAL checkpoint execution failed: {0}")]
+    Checkpoint(#[source] sqlx::Error),
     /// Runtime SQL execution or pool operation failed.
     #[error("database operation failed: {0}")]
     Database(#[source] Box<DbError>),
@@ -406,6 +410,23 @@ impl SolenStorage {
         self.ready.store(false, Ordering::Release);
     }
 
+    async fn truncate_wal(&self) -> Result<(i64, i64, i64), sqlx::Error> {
+        let mut writer = self
+            .handles
+            .writer()
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await?;
+        // The gate is closed. Limit only this final lease so SQLite can report busy
+        // before the default shutdown grace expires, even with a pinned snapshot.
+        sqlx::query("PRAGMA busy_timeout = 1000")
+            .execute(&mut *writer)
+            .await?;
+        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *writer)
+            .await
+    }
+
     /// Closes the storage gate, checkpoints `WAL`, and closes both writer and reader pools.
     ///
     /// The gate is engaged before any await so surviving clones reject new reads and writes
@@ -415,14 +436,18 @@ impl SolenStorage {
     /// Returns [`StorageError`] if checkpointing or closing either pool fails.
     pub async fn checkpoint_and_close(self) -> Result<(), StorageError> {
         self.close_gate();
-        // TRUNCATE drains and truncates the WAL so a clean single-instance shutdown leaves no
-        // uncheckpointed sidecar residue behind.
-        let checkpoint_res = self
-            .handles
-            .writer()
-            .execute_sql("PRAGMA wal_checkpoint(TRUNCATE);")
-            .await
-            .map_err(driver_op_error);
+        let checkpoint_res = self.truncate_wal().await.map_err(StorageError::Checkpoint);
+        if let Ok((busy, log, checkpointed)) = &checkpoint_res
+            && (*busy != 0 || *log != 0 || *checkpointed != 0)
+        {
+            // A successful TRUNCATE returns (0, 0, 0), even after copying frames.
+            aster_forge_logging::warn!(
+                busy = *busy,
+                log = *log,
+                checkpointed = *checkpointed,
+                "WAL checkpoint incomplete during storage shutdown"
+            );
+        }
         let close_res = self.handles.close().await;
         match (checkpoint_res, close_res) {
             (Ok(_checkpointed), close) => close,

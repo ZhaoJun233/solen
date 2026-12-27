@@ -11,17 +11,20 @@ use super::{
 };
 
 pub(super) fn encode_anthropic(
-    base_url: &str,
+    mut base: reqwest::Url,
     model: &str,
     request: &LlmRequest,
 ) -> EncodedProviderRequest {
-    let url = if base_url.ends_with("/messages") {
-        base_url.to_owned()
-    } else if base_url.ends_with("/v1") {
-        format!("{base_url}/messages")
-    } else {
-        format!("{base_url}/v1/messages")
-    };
+    let path = base.path().trim_end_matches('/');
+    if !path.ends_with("/messages") {
+        let suffix = if path.ends_with("/v1") {
+            "messages"
+        } else {
+            "v1/messages"
+        };
+        base.set_path(&format!("{path}/{suffix}"));
+    }
+    let url = base.into();
 
     let mut system_parts = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
