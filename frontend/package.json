@@ -33,8 +33,16 @@
     "playwright": "1.66.1",
     "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
-    "vite": "7.3.1",
-    "vitest": "4.1.4",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
     "vue-tsc": "3.4.3"
+  },
+  "overrides": {
+    "js-beautify": {
+      "glob": "14.0.6"
+    },
+    "editorconfig": {
+      "minimatch": "11.0.28"
+    }
   }
 }
