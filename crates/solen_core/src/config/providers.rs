@@ -45,7 +45,7 @@ impl ProviderProtocol {
 }
 
 /// Static declaration of a single upstream LLM provider endpoint in `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderEndpointConfig {
     /// Stable provider identifier (for example `openai-primary`).
@@ -74,6 +74,15 @@ pub struct ProviderEndpointConfig {
     /// Per-request read/connect timeout in milliseconds.
     #[serde(default = "default_provider_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for ProviderEndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEndpointConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 const fn default_provider_priority() -> u16 {
@@ -115,7 +124,9 @@ fn valid_base_url(raw: &str) -> bool {
     if raw.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // RFC 3986: query data may itself contain '/' and '?'. Fragments never reach HTTP.
+    let target = rest.split_once('?').map_or(rest, |(target, _)| target);
+    let authority = target.split('/').next().unwrap_or_default();
     let port = if let Some(ip) = authority.strip_prefix('[') {
         let Some((host, suffix)) = ip.split_once(']') else {
             return false;
@@ -201,6 +212,11 @@ impl SolenConfig {
             {
                 return Err(ConfigError::InvalidProvider {
                     detail: "invalid provider api_key_ref".to_owned(),
+                });
+            }
+            if provider.base_url.contains('#') {
+                return Err(ConfigError::InvalidProvider {
+                    detail: "provider base_url must not contain a fragment".to_owned(),
                 });
             }
             if !valid_base_url(&provider.base_url) {

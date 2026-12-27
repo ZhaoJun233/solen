@@ -103,10 +103,18 @@ impl ReminderDispatcher {
     }
 
     pub(crate) async fn tick_with_cancel(&self, token: &CancellationToken) -> ReminderTickReport {
+        let claimed_jobs = self.claim_due(token).await;
+        self.dispatch_claimed(&claimed_jobs, token).await
+    }
+
+    pub(crate) async fn dispatch_claimed(
+        &self,
+        claimed_jobs: &[ScheduledJob],
+        token: &CancellationToken,
+    ) -> ReminderTickReport {
         let cancel = crate::supervisor::EngineCancelAdapter {
             token: token.clone(),
         };
-        let claimed_jobs = self.claim_due(token).await;
         let mut report = ReminderTickReport {
             claimed: claimed_jobs.len(),
             ..ReminderTickReport::default()
@@ -115,9 +123,7 @@ impl ReminderDispatcher {
             if token.is_cancelled() {
                 break;
             }
-            let mut hasher = DefaultHasher::new();
-            job.id.hash(&mut hasher);
-            let job_tag = hasher.finish();
+            let job_tag = job_tag(job);
             if job.conversation_key.is_official() {
                 aster_forge_logging::warn!(
                     job_tag,
@@ -149,6 +155,9 @@ impl ReminderDispatcher {
                     text: format!("[Reminder] {}", job.payload_text),
                 }],
             };
+            if token.is_cancelled() {
+                break;
+            }
             let result = tokio::select! {biased;
                 result=outbound.send_with_receipt(&msg,Some(&cancel))=>result,
                 ()=token.cancelled()=> {
@@ -189,7 +198,14 @@ impl ReminderDispatcher {
             .saturating_sub(report.delivered)
             .saturating_sub(report.failed);
         if report.unsent > 0 {
+            let unsent_job_tags: Vec<_> = claimed_jobs
+                .iter()
+                .skip(report.claimed.saturating_sub(report.unsent))
+                .take(DEFAULT_REMINDER_BATCH_LIMIT)
+                .map(job_tag)
+                .collect();
             aster_forge_logging::warn!(
+                unsent_job_tags = ?unsent_job_tags,
                 unsent = report.unsent,
                 status = "shutdown",
                 "reminder batch interrupted"
@@ -227,6 +243,12 @@ impl ReminderDispatcher {
         }
         infer_channel_kind(key)
     }
+}
+
+fn job_tag(job: &ScheduledJob) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    job.id.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn infer_channel_kind(key: &ConversationKey) -> ChannelKind {

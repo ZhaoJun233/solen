@@ -243,7 +243,8 @@ impl PreparedServer {
             Ok(result) => result,
             Err(_elapsed) => {
                 aster_forge_logging::warn!(
-                    "storage close incomplete within shutdown grace; close gate engaged, outstanding leases still hold pool closure"
+                    status = "shutdown_timeout",
+                    "storage close incomplete within shutdown grace; close gate engaged, checkpoint or pool closure still pending"
                 );
                 Ok(())
             }

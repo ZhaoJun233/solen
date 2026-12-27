@@ -239,6 +239,9 @@ impl ProviderRouter {
         monotonic: Arc<dyn MonotonicClock>,
     ) -> Result<Self, ProviderBuildError> {
         SolenConfig::validate_provider_routes(providers, models)?;
+        for endpoint in providers {
+            crate::wire::parse_base(&endpoint.base_url)?;
+        }
         let http = HttpClient::builder()
             .user_agent(concat!("solen/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -306,6 +309,7 @@ impl ProviderRouter {
         endpoint: ProviderEndpointConfig,
     ) -> Result<(), ConfigError> {
         SolenConfig::validate_provider_routes(std::slice::from_ref(&endpoint), &BTreeMap::new())?;
+        crate::wire::parse_base(&endpoint.base_url)?;
         self.install_endpoint(endpoint);
         Ok(())
     }
