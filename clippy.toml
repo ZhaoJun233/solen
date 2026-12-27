@@ -12,6 +12,9 @@ disallowed-methods = [
   { path = "sea_orm::DatabaseTransaction::commit", reason = "use aster_forge_db::transaction::commit, which reports an unknown commit outcome" },
   { path = "sea_orm::QuerySelect::lock_exclusive", reason = "use aster_forge_db::lock::LockingSelect, which adapts to SQLite" },
   { path = "sea_orm::DbErr::sql_err", reason = "use aster_forge_db::database_error_kind" },
+  # END aster-automation managed block
+
+  # Keep the existing Solen restrictions while the pinned alpha versions fall below the automation gates.
   { path = "sea_orm_migration::MigratorTrait::up", reason = "use aster_forge_db_migration::run_product_migrations, which migrates under the cross-process lock and verifies the Forge migrations" },
   { path = "sea_orm_migration::MigratorTrait::down", reason = "products migrate only through aster_forge_db_migration::run_product_migrations (cross-process lock, Forge migration check); a deliberate rollback needs #[expect] with a reason" },
   { path = "sea_orm_migration::MigratorTrait::fresh", reason = "products migrate only through aster_forge_db_migration::run_product_migrations (cross-process lock, Forge migration check); a deliberate reset needs #[expect] with a reason" },
@@ -66,7 +69,6 @@ disallowed-methods = [
   { path = "sea_orm_migration::schema::json_binary", reason = "use aster_forge_db_migration::ddl::large_text: JSON is stored as large text; this shorthand calls ColumnDef::json_binary (AsterCommunity/AsterForge#713)" },
   { path = "sea_orm_migration::schema::json_binary_null", reason = "use aster_forge_db_migration::ddl::large_text: JSON is stored as large text; this shorthand calls ColumnDef::json_binary (AsterCommunity/AsterForge#713)" },
   { path = "sea_orm_migration::schema::json_binary_uniq", reason = "use aster_forge_db_migration::ddl::large_text: JSON is stored as large text; this shorthand calls ColumnDef::json_binary (AsterCommunity/AsterForge#713)" },
-  # END aster-automation managed block
 ]
 
 disallowed-types = [

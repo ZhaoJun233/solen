@@ -61,18 +61,16 @@ solen_engine = { path = "crates/solen_engine", default-features = false }
 solen_control = { path = "crates/solen_control" }
 
 # Pinned AsterForge shared service primitives (Edition 2024 / MSRV 1.95.0).
-# Only product-neutral runtime/config/logging/panic/observability/db/crypto/http/utils crates are imported.
-aster_forge_config = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_config", default-features = false }
-aster_forge_crypto = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_crypto", default-features = false, features = ["secret-envelope"] }
-aster_forge_db = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_db", default-features = false, features = ["sqlite"] }
-aster_forge_db_migration = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_db_migration", default-features = false, features = ["sqlite"] }
-aster_forge_http = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_http", default-features = false, features = ["rustls-aws-lc-rs", "json"] }
-aster_forge_logging = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_logging" }
-aster_forge_metrics = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_metrics", default-features = false, features = ["backend-prometheus", "runtime-health"] }
-aster_forge_observability = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_observability", default-features = false, features = ["axum", "prometheus"] }
-aster_forge_panic = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_panic" }
-aster_forge_runtime = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_runtime", default-features = false }
-aster_forge_utils = { git = "https://github.com/AsterCommunity/AsterForge", rev = "147993f91eae56e8957cacf2e171deedb2cef68f", package = "aster_forge_utils" }
+aster_forge_crypto = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_crypto", default-features = false, features = ["secret-envelope"] }
+aster_forge_db = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_db", default-features = false, features = ["sqlite"] }
+aster_forge_db_migration = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_db_migration", default-features = false, features = ["sqlite"] }
+aster_forge_http = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_http", default-features = false, features = ["rustls-aws-lc-rs", "json"] }
+aster_forge_logging = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_logging" }
+aster_forge_metrics = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_metrics", default-features = false, features = ["backend-prometheus"] }
+aster_forge_observability = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_observability", default-features = false, features = ["axum", "prometheus"] }
+aster_forge_panic = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_panic" }
+aster_forge_runtime = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_runtime", default-features = false }
+aster_forge_utils = { git = "https://github.com/AsterCommunity/AsterForge", rev = "12d31f244c6d88963075e0901920b0f7b86325c1", package = "aster_forge_utils" }
 
 # Core async, persistence & HTTP stack
 aster-fs = "=0.1.0"

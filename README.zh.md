@@ -23,7 +23,7 @@
 
 **Solen（枢联）** 是独立个人开源 Rust 项目（`ZhaoJun233/solen`），面向 `1 vCPU / ~1 GiB RAM` 自托管环境打造高内聚、低耦合的纯净 Bot 助手；默认分发形态为纯无头守护进程 `solend` 与运维 CLI `solen` 双二进制：
 
-- **轻量双二进制（`solend` + `solen`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8`、SeaORM `2`（SQLite WAL），并锁定引入全部 11 个 `AsterForge` 通用服务 crate：`aster_forge_config`、`aster_forge_crypto`、`aster_forge_db`、`aster_forge_db_migration`、`aster_forge_http`、`aster_forge_logging`、`aster_forge_metrics`、`aster_forge_observability`、`aster_forge_panic`、`aster_forge_runtime`、`aster_forge_utils`；目标常驻 RSS `< 35–50 MiB`。
+- **轻量双二进制（`solend` + `solen`）**：基于 Rust Edition 2024（MSRV `1.95.0`）、Axum `0.8`、SeaORM `2`（SQLite WAL），并直接依赖 10 个锁定版本的 `AsterForge` 通用服务 crate：`aster_forge_crypto`、`aster_forge_db`、`aster_forge_db_migration`、`aster_forge_http`、`aster_forge_logging`、`aster_forge_metrics`、`aster_forge_observability`、`aster_forge_panic`、`aster_forge_runtime`、`aster_forge_utils`；目标常驻 RSS `< 35–50 MiB`。
 - **默认 Fail-Closed 与编译期护栏**：默认仅绑定回环地址，`official:` 信任域严格隔离，全仓零 `unsafe`、生产代码零 `unwrap`/`expect`/`panic`，聊天消息面采用三级权限（`Owner` / `Admin` / `Member` + 显式 `Blocked`）读写分离；`scripts/check-crate-layers.py` 自动守卫 9-Crate 单向无环分层。
 - **默认完全无头**：默认与 `minimal` 构建不编译前端、不嵌入静态资产、不引入 Node/Vite 构建依赖；控制面提供 `/healthz`、`/readyz`、`/metrics`、平台 webhook / 反向 WebSocket 挂载，以及 `18 操作 / 13 路径` 的 JSON 路由清单（含 `/api/v1/*` 与 OpenAPI 3.1），并保留 `/web/assets/*` 缺失即 `404 no-store` 护栏。另提供显式 opt-in 的 `web-ui` 特性变体（`web` / `web-minimal`），以 `/ui/` 挂载轻量同源控制台，详见 [docs/web-ui.md](docs/web-ui.md)。
 - **四通道均已落地且互相隔离**：`Local`、`OneBot v11`、`Feishu` 与 `QQ Official`；`QQ Official` 默认关闭（`enabled = false`），并维持强防护的 `official:` 信任域隔离。

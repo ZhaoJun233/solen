@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aster_forge_metrics::{MetricDescriptor, MetricsProvider, ProductCounter};
+use aster_forge_metrics::{BoundCounter, MetricDescriptor, MetricsProvider, ProductCounter};
 use aster_forge_utils::time::TimeSource;
 use solen_core::config::SolenConfig;
 use solen_core::ports::{
@@ -38,6 +38,9 @@ pub(crate) fn build_metrics() -> Result<(MetricsProvider, ServerBudgetMetrics), 
 #[derive(Clone)]
 pub(crate) struct ServerBudgetMetrics {
     counter: ProductCounter,
+    exhausted: BoundCounter,
+    unbounded_input: BoundCounter,
+    rejected: BoundCounter,
 }
 
 impl ServerBudgetMetrics {
@@ -61,20 +64,28 @@ impl ServerBudgetMetrics {
         })?;
         let counter = ProductCounter::from_handle(handle)
             .map_err(|err| ServerError::Metrics(err.to_string()))?;
-        for reason in [
-            BUDGET_EXHAUSTED_CODE,
-            BUDGET_UNBOUNDED_INPUT_CODE,
-            BUDGET_REJECTED_CODE,
-        ] {
-            counter.inc(&[reason], 0);
-        }
-        Ok(Self { counter })
+        let initialize = |reason| {
+            let bound = counter.bind(&[reason]);
+            bound.inc(0);
+            bound
+        };
+        Ok(Self {
+            exhausted: initialize(BUDGET_EXHAUSTED_CODE),
+            unbounded_input: initialize(BUDGET_UNBOUNDED_INPUT_CODE),
+            rejected: initialize(BUDGET_REJECTED_CODE),
+            counter,
+        })
     }
 }
 
 impl BudgetMetricsPort for ServerBudgetMetrics {
     fn record_budget_rejection(&self, reason: &'static str) {
-        self.counter.inc(&[reason], 1);
+        match reason {
+            BUDGET_EXHAUSTED_CODE => self.exhausted.inc(1),
+            BUDGET_UNBOUNDED_INPUT_CODE => self.unbounded_input.inc(1),
+            BUDGET_REJECTED_CODE => self.rejected.inc(1),
+            _ => self.counter.bind(&[reason]).inc(1),
+        }
     }
 }
 

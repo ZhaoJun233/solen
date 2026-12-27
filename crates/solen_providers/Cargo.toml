@@ -27,4 +27,4 @@ tokio-util.workspace = true
 [dev-dependencies]
 axum.workspace = true
 chrono.workspace = true
-futures-util = "0.3"
+futures-util.workspace = true
