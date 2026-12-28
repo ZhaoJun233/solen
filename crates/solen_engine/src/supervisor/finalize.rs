@@ -51,7 +51,7 @@ pub(super) async fn finalize_turn(
     {
         return Ok(TurnOutcome::Suppressed(outcome));
     }
-    match llm_result {
+    match llm_result.and_then(final_reply) {
         Ok(response) => {
             let receipt = deliver_outbound(shared, inbound, &response.text, cancel).await?;
             shared
@@ -126,6 +126,16 @@ pub(super) async fn finalize_turn(
             }
         }
     }
+}
+
+fn final_reply(response: LlmResponse) -> Result<LlmResponse, SolenError> {
+    if response.text.trim().is_empty() || !response.tool_calls.is_empty() {
+        return Err(SolenError::Permanent {
+            component: "generation",
+            detail: "no final assistant reply".to_owned(),
+        });
+    }
+    Ok(response)
 }
 
 async fn deliver_outbound(

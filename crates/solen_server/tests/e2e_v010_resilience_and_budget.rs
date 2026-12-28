@@ -80,7 +80,7 @@ async fn sustained_stream_past_phase_timeout_succeeds_and_stalled_stream_returns
                     }
                     drop(
                         tx.send(Ok(
-                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n"
                                 .to_owned(),
                         ))
                         .await,

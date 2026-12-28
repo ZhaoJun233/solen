@@ -239,7 +239,7 @@ impl StreamAccumulator {
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str)
                 {
-                    self.finish_reason = Some(reason.to_owned());
+                    self.terminal.mark_finish_reason(reason);
                 }
                 if let Some(usage) = payload.get("usage").filter(|usage| !usage.is_null()) {
                     self.usage.observe_anthropic(usage);

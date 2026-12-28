@@ -4,8 +4,7 @@ use crate::runtime::{EngineSink, RuntimeClocks, require_credential};
 use aster_forge_logging::warn;
 use solen_channels::feishu::ws::FeishuWs;
 use solen_channels::{
-    ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, feishu::SyntheticApi,
-    media::GlobalMediaBudget,
+    ChannelRouter, FeishuChannel, FeishuDeps, ImageFetcher, media::GlobalMediaBudget,
 };
 use solen_core::{
     config::{FeishuConfig, FeishuConnectionMode},
@@ -62,7 +61,9 @@ pub(super) async fn assemble(
     sink: Arc<EngineSink>,
     router: &mut ChannelRouter,
     budget: GlobalMediaBudget,
-    synthetic: Option<Arc<dyn SyntheticApi>>,
+    #[cfg(any(test, feature = "test-support"))] synthetic: Option<
+        Arc<dyn solen_channels::feishu::SyntheticApi>,
+    >,
 ) -> Result<Option<Arc<Binding<FeishuChannel>>>, ServerError> {
     if !config.enabled {
         return Ok(None);
@@ -89,7 +90,7 @@ pub(super) async fn assemble(
             "global_wildcard_access_rule_present_review_recommended"
         );
     }
-    let mut channel = FeishuChannel::new_with_monotonic_clock(
+    let channel = FeishuChannel::new_with_monotonic_clock(
         config.clone(),
         FeishuDeps {
             secrets: storage.clone(),
@@ -100,6 +101,9 @@ pub(super) async fn assemble(
         },
         clocks.monotonic.clone(),
     )?;
+    #[cfg(any(test, feature = "test-support"))]
+    let mut channel = channel;
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(api) = synthetic {
         channel.use_synthetic_api(api);
     }

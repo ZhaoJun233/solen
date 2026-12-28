@@ -1,3 +1,5 @@
+mod discovery;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -247,6 +249,12 @@ async fn stdio_mcp_isolates_env_rejects_oversized_frame_and_kills_grandchild_pro
         )
         .await
         .expect_err("hanging tool must time out");
+    assert!(matches!(
+        timed_err,
+        solen_core::error::SolenError::Timeout {
+            component: "mcp_stdio"
+        }
+    ));
     assert_eq!(timed_err.kind(), ErrorKind::Timeout);
     hang_provider.shutdown().await;
 

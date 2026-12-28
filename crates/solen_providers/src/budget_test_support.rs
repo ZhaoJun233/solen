@@ -25,9 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ProviderRouter;
 
-pub(crate) const SSE_OK_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n";
-pub(crate) const SSE_NO_USAGE: &str =
-    "data: {\"choices\":[{\"delta\":{\"content\":\"no-usage\"}}]}\n\ndata: [DONE]\n\n";
+pub(crate) const SSE_OK_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n";
+pub(crate) const SSE_NO_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"no-usage\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
 #[derive(Debug)]
 pub(crate) struct VirtualClock {

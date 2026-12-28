@@ -14,17 +14,17 @@
     )
 )]
 
+pub mod config_error;
 pub mod legacy_migrate;
 pub mod lock;
 pub mod migration;
 pub mod secrets;
 pub mod store;
 
-use std::path::{Path, PathBuf};
-
 use solen_core::config::{ConfigError, EnvOverrides, PortPolicy, SolenConfig, StorageConfig};
 use solen_core::migration::{LegacyMigrationSpec, MigrationSpecError};
 use solen_core::ports::{ReadinessProbe, StoragePort};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use legacy_migrate::{LegacyMigrationError, migrate_from_botagent};
@@ -100,7 +100,7 @@ pub enum ConfigLoadError {
     },
     /// Invalid TOML syntax or unknown field (Fail-Closed).
     #[error("failed to parse TOML configuration: {0}")]
-    ParseToml(#[from] toml::de::Error),
+    ParseToml(config_error::TomlLocation),
     /// Pure domain validation or `SOLEN_*` override error.
     #[error(transparent)]
     Validate(#[from] ConfigError),

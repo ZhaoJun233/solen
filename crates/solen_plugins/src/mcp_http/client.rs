@@ -5,15 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::mcp_discovery::{ResponseBudget, discover};
 use http::Method;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use solen_core::config::{McpServerConfig, McpTransportConfig, parse_env_var_ref};
 use solen_core::error::SolenError;
-use solen_core::policy::ToolMutability;
 use solen_core::ports::{
     BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, SecretValue, ToolCallContext,
-    ToolName, ToolOutput, ToolProvider, ToolSpec,
+    ToolOutput, ToolProvider, ToolSpec,
 };
 
 use crate::ssrf::{SsrfError, SsrfRequest, SsrfSafeHttpClient, SsrfStreamingResponse};
@@ -115,23 +115,25 @@ impl McpHttpProvider {
         };
 
         let handshake = shutdown
-            .run_until_cancelled(provider.initialize())
+            .run_until_cancelled(provider.initialize(&read_only_tools))
             .await
             .unwrap_or(Err(SolenError::Cancelled {
                 component: "mcp_http",
             }));
-        let list_result = match handshake {
+        provider.specs = match handshake {
             Ok(result) => result,
             Err(err) => {
                 provider.shutdown().await;
                 return Err(err);
             }
         };
-        provider.specs = provider.exposed_tools(&list_result, &read_only_tools);
         Ok(provider)
     }
 
-    async fn initialize(&self) -> Result<Value, SolenError> {
+    async fn initialize(
+        &self,
+        read_only_tools: &BTreeSet<String>,
+    ) -> Result<Vec<ToolSpec>, SolenError> {
         // 1. JSON-RPC 2.0 `initialize`
         let init_params = json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -149,61 +151,23 @@ impl McpHttpProvider {
             .await;
 
         // 3. `tools/list` filtered strictly by `allowed_tools` (Fail-Closed when empty).
-        self.rpc_call("tools/list", json!({})).await
-    }
-
-    fn exposed_tools(
-        &self,
-        list_result: &Value,
-        read_only_tools: &BTreeSet<String>,
-    ) -> Vec<ToolSpec> {
-        let raw_tools = list_result
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut exposed = Vec::new();
-        for item in raw_tools {
-            let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if !self.allowed_tools.contains(raw_name) {
-                continue;
-            }
-            let Ok(name) = ToolName::parse(raw_name) else {
-                continue;
-            };
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("External MCP tool")
-                .chars()
-                .take(crate::MAX_TOOL_DESCRIPTION_CHARS.saturating_add(1))
-                .collect::<String>();
-            let input_schema = item
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            let mutability = if read_only_tools.contains(raw_name) {
-                ToolMutability::ReadOnly
-            } else {
-                ToolMutability::Mutating
-            };
-            exposed.push(ToolSpec {
-                name,
-                description,
-                input_schema,
-                mutability,
-                timeout_ms: u64::try_from(self.timeout.as_millis())
-                    .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS),
-            });
-        }
-        exposed
+        discover(
+            "mcp_http",
+            self.timeout,
+            &self.allowed_tools,
+            read_only_tools,
+            |params, mut budget| async move {
+                let page = self
+                    .rpc_call_with_cancel("tools/list", params, None, Some(&mut budget))
+                    .await?;
+                Ok((page, budget))
+            },
+        )
+        .await
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
-        self.rpc_call_with_cancel(method, params, None).await
+        self.rpc_call_with_cancel(method, params, None, None).await
     }
 
     async fn rpc_call_with_cancel(
@@ -211,6 +175,7 @@ impl McpHttpProvider {
         method: &str,
         params: Value,
         cancel: Option<&dyn CancelTokenPort>,
+        budget: Option<&mut ResponseBudget>,
     ) -> Result<Value, SolenError> {
         let req_id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let payload = json!({
@@ -274,15 +239,19 @@ impl McpHttpProvider {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_owned();
+        let limit = budget.as_ref().map_or(MAX_MCP_HTTP_RESPONSE_BYTES, |b| {
+            b.cap(MAX_MCP_HTTP_RESPONSE_BYTES)
+        });
         let frame = if content_type
             .to_ascii_lowercase()
             .contains("text/event-stream")
         {
-            read_sse_jsonrpc_streaming(response, req_id, MAX_MCP_HTTP_RESPONSE_BYTES, cancel)
-                .await?
+            read_sse_jsonrpc_streaming(response, req_id, limit, cancel, budget).await?
         } else {
-            let raw_body =
-                read_bounded_http_body(response, MAX_MCP_HTTP_RESPONSE_BYTES, cancel).await?;
+            let raw_body = read_bounded_http_body(response, limit, cancel).await?;
+            if let Some(budget) = budget {
+                budget.charge(raw_body.len())?;
+            }
             decode_mcp_http_payload(&content_type, &raw_body, req_id)?
         };
         extract_jsonrpc_result(&frame, &self.provider_id)
@@ -379,6 +348,7 @@ impl ToolProvider for McpHttpProvider {
                         "arguments": arguments,
                     }),
                     cancel,
+                    None,
                 )
                 .await?;
             Ok(parse_mcp_tool_output(&result, ctx.max_output_bytes))
@@ -388,7 +358,7 @@ impl ToolProvider for McpHttpProvider {
     fn probe_health(&self) -> BoxFuture<'_, Result<(), SolenError>> {
         Box::pin(async move {
             // MCP `ping` is a read-only liveness exchange with no tool or session mutation.
-            let _result = self.rpc_call_with_cancel("ping", json!({}), None).await?;
+            let _result = self.rpc_call("ping", json!({})).await?;
             Ok(())
         })
     }
@@ -545,6 +515,7 @@ async fn read_sse_jsonrpc_streaming(
     expected_id: u64,
     max_bytes: usize,
     cancel: Option<&dyn CancelTokenPort>,
+    mut budget: Option<&mut ResponseBudget>,
 ) -> Result<Value, SolenError> {
     let mut total_bytes: usize = 0;
     let mut pending = Vec::<u8>::new();
@@ -568,6 +539,9 @@ async fn read_sse_jsonrpc_streaming(
             break;
         };
 
+        if let Some(budget) = &mut budget {
+            budget.charge(chunk.len())?;
+        }
         total_bytes = total_bytes.saturating_add(chunk.len());
         if total_bytes > max_bytes {
             return Err(SolenError::Permanent {

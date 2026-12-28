@@ -205,7 +205,6 @@ impl StreamAccumulator {
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.terminal.mark_finish_reason(reason);
-                self.finish_reason = Some(reason.to_owned());
             }
         }
         Ok(events)

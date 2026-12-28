@@ -12,12 +12,10 @@ use super::{
 
 pub(super) fn encode_gemini(
     mut base: reqwest::Url,
-    model: &str,
+    prefix_model: Option<&str>,
     request: &LlmRequest,
 ) -> Result<EncodedProviderRequest, solen_core::error::SolenError> {
-    if !base.path().ends_with(":streamGenerateContent")
-        && !base.path().ends_with(":generateContent")
-    {
+    if let Some(model) = prefix_model {
         base.path_segments_mut()
             .map_err(|()| solen_core::error::SolenError::Permanent {
                 component: "providers",
@@ -27,8 +25,9 @@ pub(super) fn encode_gemini(
             .push("models")
             .push(&format!("{model}:streamGenerateContent"));
     }
-    if base.path().ends_with(":streamGenerateContent")
-        && !base.query_pairs().any(|(key, _)| key == "alt")
+    if !base
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("alt"))
     {
         base.query_pairs_mut().append_pair("alt", "sse");
     }
@@ -169,6 +168,13 @@ impl StreamAccumulator {
             return Err(classify_sse_error_object(err_obj));
         }
         let mut events = Vec::new();
+        if payload
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.is_empty() && reason != "BLOCK_REASON_UNSPECIFIED")
+        {
+            self.terminal.mark_finish_reason("SAFETY");
+        }
         if let Some(candidate) = payload
             .get("candidates")
             .and_then(Value::as_array)
@@ -186,9 +192,13 @@ impl StreamAccumulator {
                         self.text.push_str(text);
                         events.push(LlmStreamEvent::TextDelta(text.to_owned()));
                     }
-                    if let Some(call) = part.get("functionCall")
-                        && let Some(name) = call.get("name").and_then(Value::as_str)
-                    {
+                    if let Some(call) = part.get("functionCall") {
+                        let Some(name) = call.get("name").and_then(Value::as_str).filter(|name| {
+                            !name.trim().is_empty() && call.get("args").is_none_or(Value::is_object)
+                        }) else {
+                            self.malformed_call = true;
+                            continue;
+                        };
                         let idx = self.next_gemini_tool_idx;
                         self.next_gemini_tool_idx = self.next_gemini_tool_idx.saturating_add(1);
                         let call_id = format!("gemini_call_{idx}");
@@ -207,7 +217,6 @@ impl StreamAccumulator {
             }
             if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
                 self.terminal.mark_finish_reason(reason);
-                self.finish_reason = Some(reason.to_owned());
             }
         }
         if let Some(usage) = payload.get("usageMetadata") {

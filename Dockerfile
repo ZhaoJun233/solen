@@ -21,7 +21,9 @@ RUN case "$TARGETARCH" in \
     esac && \
     printf '%s\n' "$target" > /build/rust-target && \
     for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs" "$crate/src/main.rs"; done && \
-    cargo fetch --locked --target "$target" && rm -r crates/*/src
+    mkdir crates/solen_server/tests && \
+    touch crates/solen_server/tests/e2e_phase3b_feishu.rs crates/solen_server/tests/e2e_phase3b_qq_official.rs && \
+    cargo fetch --locked --target "$target" && rm -r crates/*/src crates/solen_server/tests
 COPY crates/ crates/
 ARG SOLEN_CARGO_FLAGS=""
 RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac && \

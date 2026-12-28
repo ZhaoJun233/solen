@@ -156,7 +156,7 @@ async fn tool_round_handler(
         });
     if has_tool_result {
         return sse_response(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
              data: [DONE]\n\n",
         );
     }
@@ -168,7 +168,7 @@ async fn tool_round_handler(
             "function": {"name": "unknown_test", "arguments": "{}"}
         }]
     });
-    let frame = serde_json::json!({"choices": [{"delta": delta}]});
+    let frame = serde_json::json!({"choices": [{"delta": delta, "finish_reason": "tool_calls"}]});
     sse_response(format!("data: {frame}\n\ndata: [DONE]\n\n"))
 }
 
@@ -276,7 +276,7 @@ async fn b2_quote_ref_reservation_covers_serialized_wire_bytes() {
                     .and_then(serde_json::Value::as_str)
                     .map_or(0, str::len);
                 content_record.store(len, Ordering::Release);
-                sse_response("data: [DONE]\n\n")
+                sse_response("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
             }
         }),
     );
@@ -362,13 +362,13 @@ async fn b2_quote_ref_reservation_covers_serialized_wire_bytes() {
 
 const SSE_PARTIAL_TRUNCATED: &str =
     "data: {\"choices\":[{\"delta\":{\"content\":\"partial \"}}]}\n\n";
-const SSE_PROMPT_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_PROMPT_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9}}\n\n\
 data: [DONE]\n\n";
-const SSE_COMPLETION_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_COMPLETION_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\n\
 data: [DONE]\n\n";
-const SSE_COMPLETE_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_COMPLETE_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n\
 data: [DONE]\n\n";
 

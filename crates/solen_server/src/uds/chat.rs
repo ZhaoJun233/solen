@@ -334,17 +334,14 @@ fn map_turn_outcome(outcome: TurnOutcome, trace_id: String) -> LocalIpcResponse 
             None,
         ),
         TurnOutcome::RepliedSafeError {
-            safe_message,
             trace_id: engine_trace,
-        } => {
-            let mut response = LocalIpcChatResponse::new(
-                LocalIpcChatCode::InternalError,
-                pick_trace(engine_trace, trace_id),
-            );
-            response.reply = Some(safe_message);
-            response.error_code = Some("safe_error_delivered".to_owned());
-            LocalIpcResponse::Chat(response)
-        }
+            ..
+        } => chat_response(
+            LocalIpcChatCode::InternalError,
+            pick_trace(engine_trace, trace_id),
+            Some("safe_error_delivered"),
+            None,
+        ),
         TurnOutcome::SafeErrorDeliveryFailed {
             trace_id: engine_trace,
         } => chat_response(

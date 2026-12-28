@@ -10,7 +10,9 @@ use serde_json::Value;
 use solen_core::config::ProviderProtocol;
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
-use solen_core::ports::{LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall};
+use solen_core::ports::{
+    GenerationFinish, LlmGeneration, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall,
+};
 
 use crate::sse::SseFrame;
 use crate::wire_usage::{TerminalTracker, UsageTracker};
@@ -32,6 +34,7 @@ impl std::fmt::Debug for EncodedProviderRequest {
 }
 
 pub(crate) fn parse_base(raw: &str) -> Result<reqwest::Url, solen_core::config::ConfigError> {
+    solen_core::config::validate_provider_base_url(raw)?;
     reqwest::Url::parse(raw)
         .ok()
         .filter(|url| {
@@ -65,7 +68,21 @@ pub fn encode_request(
     match kind {
         ProviderProtocol::OpenAiCompatible => Ok(openai::encode_openai(base, model, request)),
         ProviderProtocol::Anthropic => Ok(anthropic::encode_anthropic(base, model, request)),
-        ProviderProtocol::Gemini => gemini::encode_gemini(base, model, request),
+        ProviderProtocol::Gemini => {
+            let locked = solen_core::config::gemini_endpoint_model(base_url).map_err(|err| {
+                SolenError::Permanent {
+                    component: "providers",
+                    detail: err.to_string(),
+                }
+            })?;
+            if locked.is_some_and(|name| name != model) {
+                return Err(SolenError::Permanent {
+                    component: "providers",
+                    detail: "Gemini model conflicts with operation path".to_owned(),
+                });
+            }
+            gemini::encode_gemini(base, locked.is_none().then_some(model), request)
+        }
     }
 }
 
@@ -129,7 +146,7 @@ pub struct StreamAccumulator {
     tool_calls: BTreeMap<usize, PendingToolCall>,
     usage: UsageTracker,
     terminal: TerminalTracker,
-    finish_reason: Option<String>,
+    malformed_call: bool,
     done_emitted: bool,
     next_gemini_tool_idx: usize,
 }
@@ -146,7 +163,7 @@ impl StreamAccumulator {
             tool_calls: BTreeMap::new(),
             usage: UsageTracker::new(),
             terminal: TerminalTracker::new(),
-            finish_reason: None,
+            malformed_call: false,
             done_emitted: false,
             next_gemini_tool_idx: 0,
         }
@@ -202,6 +219,44 @@ impl StreamAccumulator {
         self.usage.complete_total(self.kind)
     }
 
+    pub(crate) fn into_generation(self) -> LlmGeneration {
+        use ProviderProtocol::{Anthropic, Gemini, OpenAiCompatible};
+        let finish = match (self.kind, self.terminal.finish_reason()) {
+            (_, None) => GenerationFinish::Incomplete,
+            (Gemini, Some("STOP")) if self.malformed_call => GenerationFinish::Incomplete,
+            (Gemini, Some("STOP")) if !self.tool_calls.is_empty() => GenerationFinish::ToolCalls,
+            (OpenAiCompatible, Some("stop"))
+            | (Anthropic, Some("end_turn" | "stop_sequence"))
+            | (Gemini, Some("STOP")) => GenerationFinish::Stop,
+            (OpenAiCompatible, Some("tool_calls")) | (Anthropic, Some("tool_use")) => {
+                GenerationFinish::ToolCalls
+            }
+            (OpenAiCompatible, Some("length"))
+            | (Anthropic, Some("max_tokens"))
+            | (Gemini, Some("MAX_TOKENS")) => GenerationFinish::MaxTokens,
+            (OpenAiCompatible, Some("content_filter"))
+            | (Anthropic, Some("refusal"))
+            | (
+                Gemini,
+                Some(
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION",
+                ),
+            ) => GenerationFinish::ContentFilter,
+            _ => GenerationFinish::Unknown,
+        };
+        LlmGeneration {
+            response: self.into_response(),
+            finish,
+        }
+    }
+
     /// Consumes the accumulator and returns the assembled [`LlmResponse`].
     #[must_use]
     pub fn into_response(self) -> LlmResponse {
@@ -238,7 +293,7 @@ impl StreamAccumulator {
         vec![LlmStreamEvent::Done {
             provider_id: self.provider_id.clone(),
             model: self.model.clone(),
-            finish_reason: self.finish_reason.clone(),
+            finish_reason: self.terminal.finish_reason().map(str::to_owned),
         }]
     }
 

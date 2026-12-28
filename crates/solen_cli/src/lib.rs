@@ -34,7 +34,7 @@ pub use status::{OutputFormat, StatusArgs, StatusProbeMode};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aster_forge_db::clock::WaitBound;
@@ -49,9 +49,8 @@ use solen_core::migration::{
 };
 use solen_core::policy::RuleValidationError;
 use solen_core::ports::{
-    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort,
-    LlmStreamEvent, LlmStreamSink, MemoryRepo, MonotonicClock, SecretStore, SecretValue,
-    SystemMonotonicClock, TokenBudgetPort,
+    AccessRuleRepo, ChannelOutboundPort, ConversationRepo, DedupRepo, LlmProviderPort, MemoryRepo,
+    MonotonicClock, SecretStore, SecretValue, SystemMonotonicClock, TokenBudgetPort,
 };
 use solen_engine::{
     DeterministicInterjectionDecider, EnginePorts, EngineRuntime, IngressGuard, IngressGuardConfig,
@@ -305,35 +304,6 @@ pub enum CliError {
     Io(#[from] io::Error),
 }
 
-struct StreamingTextCapture {
-    chunks: Mutex<Vec<String>>,
-}
-
-impl StreamingTextCapture {
-    const fn new() -> Self {
-        Self {
-            chunks: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn take_text(&self) -> String {
-        self.chunks.lock().map_or_else(
-            |_| String::new(),
-            |mut guard| std::mem::take(&mut *guard).concat(),
-        )
-    }
-}
-
-impl LlmStreamSink for StreamingTextCapture {
-    fn on_event(&self, event: LlmStreamEvent) {
-        if let LlmStreamEvent::TextDelta(delta) = event
-            && let Ok(mut guard) = self.chunks.lock()
-        {
-            guard.push(delta);
-        }
-    }
-}
-
 /// Synchronous wrapper for non-async tests and legacy callers (`config check`, `status`,
 /// `migrate-from-botagent`); spawns a current-thread Tokio runtime when async commands are invoked.
 ///
@@ -353,6 +323,16 @@ pub fn execute(cli: Cli, env: &EnvOverrides, out: &mut impl Write) -> Result<(),
     ))
 }
 
+fn load_checked_config(
+    path: Option<&Path>,
+    env: &EnvOverrides,
+) -> Result<SolenConfig, ConfigLoadError> {
+    let config = load_config_file(path, env, PortPolicy::RequireExplicitPort)?;
+    solen_providers::validate_provider_urls(&config.providers)
+        .map_err(ConfigLoadError::Validate)?;
+    Ok(config)
+}
+
 /// Executes any [`Cli`] subcommand asynchronously with explicit IO streams and storage options.
 ///
 /// # Errors
@@ -369,8 +349,7 @@ pub async fn execute_async(
             action: ConfigCommand::Check { config },
         } => {
             let resolved = config_path::resolve_config_path(config);
-            let loaded =
-                load_config_file(resolved.as_deref(), env, PortPolicy::RequireExplicitPort)?;
+            let loaded = load_checked_config(resolved.as_deref(), env)?;
             let bind_addr = loaded.server.socket_addr()?;
             let layout = StorageLayout::from_config(&loaded.storage);
             writeln!(
@@ -701,13 +680,9 @@ async fn execute_single_chat_turn(
     let inbound = local
         .build_inbound(session, "cli-owner", "CLI", trimmed, model_alias)
         .map_err(|err| CliError::InvalidInput(err.to_string()))?;
-    let sink = Arc::new(StreamingTextCapture::new());
+    // Only the finalized receipt can authorize output, never a stream delta.
     let outcome = engine
-        .handle_message(
-            inbound,
-            Some(Arc::clone(&sink) as Arc<dyn LlmStreamSink>),
-            None,
-        )
+        .handle_message(inbound, None, None)
         .await
         .map_err(|err| {
             let reason = err
@@ -719,15 +694,7 @@ async fn execute_single_chat_turn(
         TurnOutcome::Replied { status, .. } if !status.is_complete() => Err(CliError::ChatTurn(
             format!("delivery_incomplete ({})", status.as_str()),
         )),
-        TurnOutcome::Replied { reply_text, .. } => {
-            let streamed = sink.take_text();
-            let rendered = if streamed.is_empty() {
-                reply_text
-            } else {
-                streamed
-            };
-            Ok(rendered)
-        }
+        TurnOutcome::Replied { reply_text, .. } => Ok(reply_text),
         TurnOutcome::RepliedSafeError { .. } => {
             Err(CliError::ChatTurn("safe_error_delivered".into()))
         }

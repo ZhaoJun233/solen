@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::mcp_discovery::{ResponseBudget, discover};
 use serde_json::{Value, json};
 use solen_core::config::{McpServerConfig, McpTransportConfig};
 use solen_core::error::SolenError;
-use solen_core::policy::ToolMutability;
 use solen_core::ports::{
-    BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, ToolCallContext, ToolName,
-    ToolOutput, ToolProvider, ToolSpec,
+    BoxFuture, CancelTokenPort, DEFAULT_TOOL_TIMEOUT_MS, SecretStore, ToolCallContext, ToolOutput,
+    ToolProvider, ToolSpec,
 };
 use tokio::sync::Mutex;
 
@@ -148,20 +148,21 @@ impl McpStdioProvider {
             return Err(err);
         }
 
-        let list_result = match provider.rpc_call("tools/list", json!({})).await {
-            Ok(val) => val,
+        provider.specs = match discover(
+            "mcp_stdio_discovery",
+            timeout,
+            &provider.allowed_tools,
+            &read_only_tools,
+            |params, budget| provider.list_page(params, budget),
+        )
+        .await
+        {
+            Ok(specs) => specs,
             Err(err) => {
                 provider.kill_session().await;
                 return Err(err);
             }
         };
-
-        provider.specs = filter_stdio_tools(
-            &list_result,
-            &provider.allowed_tools,
-            &read_only_tools,
-            timeout,
-        );
         Ok(provider)
     }
 
@@ -195,8 +196,30 @@ impl McpStdioProvider {
         }
     }
 
-    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, SolenError> {
-        self.rpc_call_with_cancel(method, params, None).await
+    // The candidate is not published yet. Keep its session in the slot so connect
+    // can await process-tree termination even after the shared deadline expires.
+    async fn list_page(
+        &self,
+        params: Value,
+        mut budget: ResponseBudget,
+    ) -> Result<(Value, ResponseBudget), SolenError> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().ok_or_else(|| SolenError::Transient {
+            component: "mcp_stdio_discovery",
+            detail: "stdio session closed during discovery".to_owned(),
+        })?;
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let request = encode_jsonrpc_request(id, "tools/list", &params)?;
+        let page = perform_stdio_exchange(
+            session,
+            request.as_bytes(),
+            id,
+            self.max_frame_bytes,
+            &self.provider_id,
+            Some(&mut budget),
+        )
+        .await?;
+        Ok((page, budget))
     }
 
     async fn rpc_call_with_cancel(
@@ -268,8 +291,9 @@ impl McpStdioProvider {
                 req_id,
                 self.max_frame_bytes,
                 &self.provider_id,
+                None,
             );
-            race_stdio_timeout_and_cancel(self.timeout, cancel, exchange).await
+            race_stdio_timeout_and_cancel("mcp_stdio", self.timeout, cancel, exchange).await
         };
         session_guard.disarm();
 
@@ -404,54 +428,4 @@ impl ToolProvider for McpStdioProvider {
             self.kill_session().await;
         })
     }
-}
-
-fn filter_stdio_tools(
-    list_result: &Value,
-    allowed_tools: &BTreeSet<String>,
-    read_only_tools: &BTreeSet<String>,
-    timeout: Duration,
-) -> Vec<ToolSpec> {
-    let raw_tools = list_result
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_TOOL_TIMEOUT_MS);
-    let mut exposed = Vec::new();
-    for item in raw_tools {
-        let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if !allowed_tools.contains(raw_name) {
-            continue;
-        }
-        let Ok(name) = ToolName::parse(raw_name) else {
-            continue;
-        };
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("External stdio MCP tool")
-            .chars()
-            .take(crate::MAX_TOOL_DESCRIPTION_CHARS.saturating_add(1))
-            .collect::<String>();
-        let input_schema = item
-            .get("inputSchema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object"}));
-        let mutability = if read_only_tools.contains(raw_name) {
-            ToolMutability::ReadOnly
-        } else {
-            ToolMutability::Mutating
-        };
-        exposed.push(ToolSpec {
-            name,
-            description,
-            input_schema,
-            mutability,
-            timeout_ms,
-        });
-    }
-    exposed
 }

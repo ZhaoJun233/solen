@@ -408,8 +408,9 @@ pub async fn maybe_compact_summary(
     if request_tokens(&request) > context_token_budget {
         return;
     }
-    match llm.complete_stream(&request, None, cancel).await {
-        Ok(resp) if !resp.text.trim().is_empty() => {
+    let generation = llm.complete_generation(&request, None, cancel).await;
+    match generation.and_then(solen_core::ports::LlmGeneration::into_complete) {
+        Ok(resp) if resp.tool_calls.is_empty() && !resp.text.trim().is_empty() => {
             // Serialize only the final validation and write with clear; never hold across generation.
             let _commit = commit_gate.lock().await;
             if cancel.is_some_and(CancelTokenPort::is_cancelled) {

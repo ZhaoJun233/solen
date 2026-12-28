@@ -640,6 +640,7 @@ impl QqOfficialChannel {
         if slot.is_some_and(|slot| slot.revoked_token().is_cancelled()) {
             return Err(Failure::Revoked);
         }
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(api) = &self.synthetic {
             if let Some(check) = gate {
                 check().map_err(Failure::Denied)?;
@@ -656,8 +657,7 @@ impl QqOfficialChannel {
             .build_pinned_client(url)
             .await
             .map_err(|_error| Failure::Connect)?;
-        // DNS resolution can outlive the caller's preflight check; re-verify slot authorization
-        // at the last boundary before any request bytes are written.
+        // DNS may outlive preflight; recheck slot authorization before writing any bytes.
         if let Some(check) = gate {
             check().map_err(Failure::Denied)?;
         }

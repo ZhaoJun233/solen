@@ -349,6 +349,65 @@ fn provider_authorities_and_all_candidates_are_checked_before_start() {
 }
 
 #[test]
+fn special_url_numeric_tails_require_canonical_ipv4() {
+    for host in [
+        "api.123",
+        "api.0129.",
+        "api.0xff",
+        "api.0X",
+        "user@example.com",
+        "example.com:0",
+    ] {
+        let url = format!("https://{host}/v1?tenant=private-query");
+        let error = super::validate_provider_base_url(&url).expect_err("invalid authority");
+        assert!(!format!("{error:?}").contains("private-query"));
+    }
+    for host in ["example.com", "api.123abc", "127.0.0.1:8080", "[::1]:443"] {
+        super::validate_provider_base_url(&format!("https://{host}/v1?value=a%23b"))
+            .expect("valid authority");
+    }
+}
+
+#[test]
+fn gemini_operations_lock_defaults_and_all_candidates_without_query_disclosure() {
+    let check = |path: &str, default: &str, model: &str| {
+        let config: SolenConfig = serde_json::from_value(serde_json::json!({
+            "providers":[{"id":"mock","kind":"gemini","base_url":format!("https://example.com/gateway/{path}"),"default_model":default}],
+            "models":{"default":[{"provider_id":"mock"},{"provider_id":"mock","model":model}]}
+        })).expect("config");
+        SolenConfig::validate_provider_routes(&config.providers, &config.models)
+    };
+    let fixed = "v1beta/models/test:streamGenerateContent/?tenant=private-query&alt=sse";
+    check(fixed, "test", "test").expect("matching fixed model");
+    check(
+        "v1beta?next=/models/a:generateContent&%61lt=%73se",
+        "test",
+        "second",
+    )
+    .expect("base prefix permits overrides");
+    for result in [
+        check(fixed, "test", "second"),
+        check(fixed, "second", "test"),
+    ] {
+        let error = result.expect_err("lock conflict").to_string();
+        assert!(error.contains("locked") && !error.contains("private-query"));
+    }
+    for path in [
+        "models/test:generateContent/",
+        "models/test%3AgenerateContent",
+        "models/:streamGenerateContent",
+        "models/test:streamGenerateContent?alt=json",
+        "v1beta?alt=sse&%61lt=json",
+        "v1beta?alt=",
+        "models/test:generateContent/%2e",
+    ] {
+        let error = check(&format!("{path}?tenant=private-query"), "test", "test")
+            .expect_err("invalid endpoint");
+        assert!(!format!("{error:?}").contains("private-query"));
+    }
+}
+
+#[test]
 fn padded_provider_database_key_is_not_a_different_reference() {
     let config: SolenConfig = serde_json::from_value(serde_json::json!({"providers":[{
         "id":"mock", "kind":"openai", "base_url":"https://example.com",

@@ -131,8 +131,13 @@ mod embedded {
     }
 
     async fn assert_conflict(cfg: SolenConfig) {
-        let result =
-            prepare_server_with_config_path(&cfg, Arc::new(SystemClock), options(), None).await;
+        let result = Box::pin(prepare_server_with_config_path(
+            &cfg,
+            Arc::new(SystemClock),
+            options(),
+            None,
+        ))
+        .await;
         assert!(
             matches!(
                 result,

@@ -31,16 +31,16 @@ const SSE_PARTIAL_TRUNCATED: &str =
 const SSE_EMPTY_TRUNCATED: &str = "data: {\"choices\":[{\"delta\":{}}]}\n\n";
 const SSE_FINISH_REASON_ONLY: &str =
     "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n";
-const SSE_USAGE_PROMPT_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_USAGE_PROMPT_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9}}\n\n\
 data: [DONE]\n\n";
-const SSE_USAGE_COMPLETION_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_USAGE_COMPLETION_ONLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\n\
 data: [DONE]\n\n";
-const SSE_USAGE_COMPLETE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_USAGE_COMPLETE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n\
 data: [DONE]\n\n";
-const SSE_USAGE_ZERO: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n\
+const SSE_USAGE_ZERO: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n\
 data: [DONE]\n\n";
 
