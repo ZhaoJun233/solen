@@ -183,6 +183,7 @@ async fn safe_error_delivery_requires_confirmed_delivery_status() {
             TurnOutcome::RepliedSafeError {
                 trace_id,
                 safe_message,
+                ..
             } => {
                 assert_eq!(status, DeliveryStatus::Delivered);
                 assert!(trace_id.starts_with("tr-"));

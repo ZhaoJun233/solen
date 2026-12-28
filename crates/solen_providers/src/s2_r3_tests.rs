@@ -826,13 +826,11 @@ async fn r2_6_anthropic_foreign_done_never_emits_done_and_never_fails_over() {
         .complete_stream(&text_request(None), Some(&sink), None)
         .await
         .expect_err("foreign [DONE] without message_stop must be rejected as truncation");
-    assert!(matches!(
+    assert_eq!(
         err,
-        SolenError::Transient {
-            component: "llm_provider",
-            ..
-        }
-    ));
+        SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
+    );
+    assert!(err.is_retryable());
     assert_eq!(sink.done_count(), 0);
     assert_eq!(sink.text_deltas(), vec!["partial ".to_owned()]);
     assert_eq!(fallback_calls.load(Ordering::Acquire), 0);
@@ -898,13 +896,11 @@ async fn r2_6_gemini_foreign_done_never_emits_done_and_never_fails_over() {
         .complete_stream(&text_request(None), Some(&sink), None)
         .await
         .expect_err("foreign [DONE] without finishReason must be rejected as truncation");
-    assert!(matches!(
+    assert_eq!(
         err,
-        SolenError::Transient {
-            component: "llm_provider",
-            ..
-        }
-    ));
+        SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
+    );
+    assert!(err.is_retryable());
     assert_eq!(sink.done_count(), 0);
     assert_eq!(sink.text_deltas(), vec!["partial ".to_owned()]);
     assert_eq!(fallback_calls.load(Ordering::Acquire), 0);

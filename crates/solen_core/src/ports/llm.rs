@@ -149,6 +149,8 @@ pub enum GenerationFinish {
     /// No terminal generation reason was received.
     #[default]
     Incomplete,
+    /// A malformed argument fragment or a non-object tool input.
+    InvalidToolArguments,
     /// An unrecognized terminal reason must not authorize delivery.
     Unknown,
 }
@@ -168,23 +170,31 @@ impl LlmGeneration {
     /// # Errors
     /// Returns a non-retryable, payload-free error on incomplete or inconsistent output.
     pub fn into_complete(self) -> Result<LlmResponse, SolenError> {
-        let detail = match self.finish {
+        use crate::error::ChatFailure;
+        let reason = match self.finish {
             GenerationFinish::Stop if self.response.tool_calls.is_empty() => {
                 return Ok(self.response);
             }
             GenerationFinish::ToolCalls if !self.response.tool_calls.is_empty() => {
+                if self
+                    .response
+                    .tool_calls
+                    .iter()
+                    .any(|call| !call.arguments.is_object() || call.tool_name.trim().is_empty())
+                {
+                    return Err(SolenError::Chat(ChatFailure::InvalidToolArguments));
+                }
                 return Ok(self.response);
             }
-            GenerationFinish::Stop | GenerationFinish::ToolCalls => "inconsistent tool completion",
-            GenerationFinish::MaxTokens => "generation reached output limit",
-            GenerationFinish::ContentFilter => "generation blocked by content filter",
-            GenerationFinish::Incomplete => "incomplete generation",
-            GenerationFinish::Unknown => "unknown generation finish reason",
+            GenerationFinish::InvalidToolArguments => ChatFailure::InvalidToolArguments,
+            GenerationFinish::Stop | GenerationFinish::ToolCalls | GenerationFinish::Incomplete => {
+                ChatFailure::Incomplete
+            }
+            GenerationFinish::MaxTokens => ChatFailure::MaxTokens,
+            GenerationFinish::ContentFilter => ChatFailure::ContentFilter,
+            GenerationFinish::Unknown => ChatFailure::UnknownFinish,
         };
-        Err(SolenError::Permanent {
-            component: "generation",
-            detail: detail.to_owned(),
-        })
+        Err(SolenError::Chat(reason))
     }
 }
 
@@ -409,13 +419,7 @@ mod tests {
                 .clone()
                 .into_complete()
                 .expect_err("not a complete answer");
-            assert!(matches!(
-                error,
-                super::SolenError::Permanent {
-                    component: "generation",
-                    ..
-                }
-            ));
+            assert!(matches!(error, super::SolenError::Chat(_)));
             assert!(!error.to_string().contains("private-fragment"));
         }
         generation.response.tool_calls.push(super::LlmToolCall {
@@ -428,6 +432,16 @@ mod tests {
             .clone()
             .into_complete()
             .expect("complete tool round");
+        let mut mixed = generation.clone();
+        mixed.response.tool_calls.push(super::LlmToolCall {
+            call_id: "second".to_owned(),
+            tool_name: "test".to_owned(),
+            arguments: serde_json::json!([1]),
+        });
+        assert_eq!(
+            mixed.into_complete().unwrap_err().chat_failure(),
+            Some(crate::error::ChatFailure::InvalidToolArguments)
+        );
         for finish in [Stop, MaxTokens, ContentFilter, Unknown, Incomplete] {
             generation.finish = finish;
             assert!(generation.clone().into_complete().is_err());

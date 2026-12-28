@@ -1973,14 +1973,11 @@ mod r7_policy_and_cancel_guards {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             self.inner.set_muted(key, state)
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            key: &'a ConversationKey,
-            channel: ChannelKind,
-            title: String,
-            now: i64,
+            turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
-            self.inner.touch(key, channel, title, now)
+            self.inner.commit_turn(turn)
         }
         fn has_platform_message<'a>(
             &'a self,
@@ -2372,14 +2369,11 @@ mod r8_sync_policy_gate {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             self.repos.set_muted(key, state)
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            key: &'a ConversationKey,
-            channel: ChannelKind,
-            title: String,
-            now: i64,
+            turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
-            self.repos.touch(key, channel, title, now)
+            self.repos.commit_turn(turn)
         }
         fn has_platform_message<'a>(
             &'a self,
@@ -2807,14 +2801,11 @@ mod r10_sync_token_tool_gate {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             self.repos.set_muted(key, state)
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            key: &'a ConversationKey,
-            channel: ChannelKind,
-            title: String,
-            now: i64,
+            turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
-            self.repos.touch(key, channel, title, now)
+            self.repos.commit_turn(turn)
         }
         fn has_platform_message<'a>(
             &'a self,
@@ -3525,14 +3516,11 @@ mod r11_enrichment_fallback_policy {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             self.repos.set_muted(key, state)
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            key: &'a ConversationKey,
-            channel: ChannelKind,
-            title: String,
-            now: i64,
+            turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
-            self.repos.touch(key, channel, title, now)
+            self.repos.commit_turn(turn)
         }
         fn has_platform_message<'a>(
             &'a self,

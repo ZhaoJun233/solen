@@ -236,6 +236,7 @@ async fn remote_rejections_use_only_safe_reason_and_trace() {
         let TurnOutcome::RepliedSafeError {
             safe_message,
             trace_id,
+            ..
         } = supervisor
             .handle_message(msg, None, None)
             .await

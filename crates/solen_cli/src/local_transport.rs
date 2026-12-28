@@ -124,6 +124,7 @@ fn chat_reply(response: LocalIpcResponse) -> Result<String, CliError> {
         }
         LocalIpcResponse::Error(err) => Err(CliError::ChatTurn(match err.code.as_str() {
             "unknown_model_alias" | "context_budget_exceeded" => err.code,
+            code if solen_core::error::ChatFailure::from_code(code).is_some() => err.code,
             _ => "invalid_request".into(),
         })),
         LocalIpcResponse::Backup(_) | LocalIpcResponse::Doctor(_) => Err(CliError::LocalIpc(

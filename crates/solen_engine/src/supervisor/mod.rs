@@ -119,6 +119,8 @@ pub enum TurnOutcome {
     /// Provider or tool error occurred; a safe redacted fallback message with anonymous `trace_id`
     /// was delivered outbound.
     RepliedSafeError {
+        /// The original failure, independent of fallback delivery.
+        reason: Option<solen_core::error::ChatFailure>,
         /// Safe user-facing message without internals or secrets.
         safe_message: String,
         /// Anonymous diagnostic trace identifier.

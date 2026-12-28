@@ -73,7 +73,7 @@ pub(super) async fn handle_chat(
             Ok(slots) => slots,
             Err(response) => return response,
         };
-    let inbound = match build_inbound(state, &key, &request) {
+    let inbound = match build_inbound(state, &key, &request, &trace_id) {
         Ok(inbound) => inbound,
         Err(err) => return protocol_error(err.code(), "invalid local event id", trace_id),
     };
@@ -215,6 +215,9 @@ async fn run_engine_turn(
             Some(reason),
         ),
         Ok(Err(err)) => {
+            if let solen_core::error::SolenError::Chat(reason) = err {
+                return protocol_error(reason.as_str(), "chat failed", trace_id);
+            }
             if let Some(reason) = err.chat_rejection() {
                 return protocol_error(reason.as_str(), reason.safe_user_message(), trace_id);
             }
@@ -264,6 +267,7 @@ fn build_inbound(
     state: &LocalIpcState,
     key: &ConversationKey,
     request: &LocalIpcChatRequest,
+    trace_id: &str,
 ) -> Result<InboundMessage, solen_core::ports::LocalIpcValidationError> {
     let seq = state.event_seq.fetch_add(1, Ordering::AcqRel);
     let delivery_id = format!("local-uds-{}-{seq}", state.instance_id);
@@ -277,7 +281,10 @@ fn build_inbound(
         conversation_key: key.clone(),
         event_id,
         // History outlives the dedup window. A reusable request ID cannot identify a message.
-        platform_msg_id: Some(format!("local-uds-in-{delivery_id}")),
+        platform_msg_id: Some(solen_channels::local_ipc::reply_target(
+            &delivery_id,
+            trace_id,
+        )),
         sender_id: LOCAL_IPC_PRINCIPAL_ID.to_owned(),
         sender_name: LOCAL_IPC_SENDER_NAME.to_owned(),
         visibility: ChatVisibility::Direct,
@@ -333,6 +340,10 @@ fn map_turn_outcome(outcome: TurnOutcome, trace_id: String) -> LocalIpcResponse 
             Some("mailbox_full"),
             None,
         ),
+        TurnOutcome::RepliedSafeError {
+            reason: Some(reason),
+            ..
+        } => protocol_error(reason.as_str(), "chat failed", trace_id),
         TurnOutcome::RepliedSafeError {
             trace_id: engine_trace,
             ..

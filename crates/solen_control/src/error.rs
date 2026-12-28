@@ -46,6 +46,9 @@ impl From<Port> for ApiError {
                 SolenError::PolicyDenied { reason, .. } => {
                     Self::new(Status::FORBIDDEN, reason, Kind::PolicyDenied)
                 }
+                SolenError::Chat(reason) => {
+                    Self::new(Status::BAD_GATEWAY, reason.as_str(), err.kind())
+                }
                 SolenError::Transient { .. } => Self::new(
                     Status::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",

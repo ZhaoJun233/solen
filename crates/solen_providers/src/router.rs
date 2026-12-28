@@ -914,7 +914,8 @@ impl ReadinessProbe for ProviderRouter {
 fn budget_rejection_reason(err: &SolenError) -> &'static str {
     match err {
         SolenError::PolicyDenied { reason, .. } => reason,
-        SolenError::Transient { .. }
+        SolenError::Chat(_)
+        | SolenError::Transient { .. }
         | SolenError::Permanent { .. }
         | SolenError::Timeout { .. }
         | SolenError::Cancelled { .. }

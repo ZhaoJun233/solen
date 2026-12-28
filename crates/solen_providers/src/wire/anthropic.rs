@@ -190,12 +190,18 @@ impl StreamAccumulator {
                         .unwrap_or(0);
                     let call_id = block.get("id").and_then(Value::as_str).map(str::to_owned);
                     let tool_name = block.get("name").and_then(Value::as_str).map(str::to_owned);
-                    self.record_tool_delta(index, call_id.as_deref(), tool_name.as_deref(), "");
+                    let initial = self.initial_input(block);
+                    self.record_tool_delta(
+                        index,
+                        call_id.as_deref(),
+                        tool_name.as_deref(),
+                        &initial,
+                    );
                     events.push(LlmStreamEvent::ToolCallDelta {
                         index,
                         call_id,
                         tool_name,
-                        arguments_delta: String::new(),
+                        arguments_delta: initial,
                     });
                 }
             }
@@ -216,11 +222,12 @@ impl StreamAccumulator {
                                 .and_then(Value::as_u64)
                                 .and_then(|v| usize::try_from(v).ok())
                                 .unwrap_or(0);
-                            let arguments_delta = delta
-                                .get("partial_json")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
+                            let Some(fragment) = delta.get("partial_json").and_then(Value::as_str)
+                            else {
+                                self.malformed_call = true;
+                                return Ok(events);
+                            };
+                            let arguments_delta = fragment.to_owned();
                             self.record_tool_delta(index, None, None, &arguments_delta);
                             events.push(LlmStreamEvent::ToolCallDelta {
                                 index,
@@ -252,5 +259,18 @@ impl StreamAccumulator {
             _ => {}
         }
         Ok(events)
+    }
+
+    fn initial_input(&mut self, block: &Value) -> String {
+        // An empty start object is a placeholder for subsequent JSON deltas.
+        match block.get("input") {
+            None => String::new(),
+            Some(Value::Object(map)) if map.is_empty() => String::new(),
+            Some(value @ Value::Object(_)) => value.to_string(),
+            Some(_) => {
+                self.malformed_call = true;
+                String::new()
+            }
+        }
     }
 }

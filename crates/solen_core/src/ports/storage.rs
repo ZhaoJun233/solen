@@ -63,6 +63,20 @@ pub struct StoredMessage {
     pub created_unix: i64,
 }
 
+/// Activity and confirmed timeline rows sharing one commit boundary.
+pub struct TurnWrite<'a> {
+    /// Scope shared by every row.
+    pub key: &'a ConversationKey,
+    /// Trust domain for the scope.
+    pub channel: ChannelKind,
+    /// Masked title used only on creation.
+    pub title: String,
+    /// Activity timestamp in Unix seconds.
+    pub now: i64,
+    /// Timeline order, including only confirmed assistant content.
+    pub messages: Vec<StoredMessage>,
+}
+
 /// Persistence port for conversations and sliding-window message history.
 pub trait ConversationRepo: Send + Sync {
     /// Page metadata in descending activity and ascending key order.
@@ -130,7 +144,18 @@ pub trait ConversationRepo: Send + Sync {
         channel: ChannelKind,
         title: String,
         now: i64,
-    ) -> BoxFuture<'a, Result<(), SolenError>>;
+    ) -> BoxFuture<'a, Result<(), SolenError>> {
+        self.commit_turn(TurnWrite {
+            key,
+            channel,
+            title,
+            now,
+            messages: Vec::new(),
+        })
+    }
+
+    /// Commit the touch and all rows atomically. Never retry external delivery here.
+    fn commit_turn<'a>(&'a self, turn: TurnWrite<'a>) -> BoxFuture<'a, Result<(), SolenError>>;
 
     /// Checks the full timeline, including assistant rows, for a platform ID in this scope.
     /// Unlike event keys, committed platform IDs remain unique after the ingress TTL expires.
