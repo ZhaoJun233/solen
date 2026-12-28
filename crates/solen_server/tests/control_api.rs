@@ -850,7 +850,7 @@ for line in sys.stdin:
     if req['method'] == 'initialize':
         with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10) as signal:
             signal.recv(1)
-    result = {'tools': [{'name': 'synthetic_tool'}]} if req['method'] == 'tools/list' else {}
+    result = {'tools': [{'name': 'synthetic_tool', 'inputSchema': {'type': 'object'}}]} if req['method'] == 'tools/list' else {}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 ",
     )

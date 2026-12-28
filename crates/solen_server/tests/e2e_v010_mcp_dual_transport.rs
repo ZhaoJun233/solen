@@ -68,6 +68,8 @@ while True:
     method = req.get("method", "")
     if rid is None:
         continue
+    if variant == method:
+        time.sleep(60)
     if method == "initialize":
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26"}}
     elif method == "tools/list":
@@ -99,6 +101,9 @@ while True:
         resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
+    if method == "tools/list" and pid_env:
+        with open(pid_env + '.ready', 'w', encoding='utf-8') as fh:
+            fh.write(str(os.getpid()))
 "#;
 
 fn python_executable() -> String {
@@ -547,11 +552,11 @@ async fn stdio_mcp_timeout_maps_to_solen_timeout_and_kills_process_tree() {
         &python,
         &script,
         "hang",
-        1_200,
+        10_000,
         &["stdio.hang", "stdio.echo"],
         &lifecycle_pids,
     );
-    let tools = tools_config(vec![hang], 1_200, 1_500);
+    let tools = tools_config(vec![hang], 2_000, 2_000);
     let registry = build_tool_registry(
         &tools,
         BuiltinToolDeps {
@@ -570,20 +575,34 @@ async fn stdio_mcp_timeout_maps_to_solen_timeout_and_kills_process_tree() {
 
     let (version, mutability) = snapshot_for(&registry, "stdio.hang");
     assert_eq!(mutability, ToolMutability::ReadOnly);
-    let err = registry
-        .invoke(
-            &tool_ctx(version, mutability),
-            "stdio.hang",
-            json!({"pid_file": hang_pids.to_string_lossy()}),
-        )
+    let ready = lifecycle_pids.with_extension("txt.ready");
+    assert_eq!(wait_for_pids_in_file(&ready, 1).await, [initial_pid]);
+    let ctx = tool_ctx(version, mutability);
+    let call = registry.invoke(
+        &ctx,
+        "stdio.hang",
+        json!({"pid_file": hang_pids.to_string_lossy()}),
+    );
+    tokio::pin!(call);
+    let (child_pid, gc_pid) = tokio::select! {
+        pair = wait_for_pid_pair(&hang_pids) => pair,
+        result = &mut call => panic!("finished before hang entry: {result:?}"),
+    };
+    assert_eq!(child_pid, initial_pid);
+    let err = tokio::time::timeout(Duration::from_secs(4), call)
         .await
+        .expect("registry call deadline")
         .expect_err("hanging stdio tool must time out");
     assert_eq!(err.kind(), ErrorKind::Timeout);
     assert!(
-        matches!(err, SolenError::Timeout { .. }),
+        matches!(
+            err,
+            SolenError::Timeout {
+                component: "tool_registry"
+            }
+        ),
         "expected SolenError::Timeout, got {err:?}"
     );
-    let (child_pid, gc_pid) = wait_for_pid_pair(&hang_pids).await;
     assert_pid_dead(child_pid, "timed-out stdio child").await;
     assert_pid_dead(gc_pid, "timed-out stdio grandchild").await;
     assert_pid_dead(initial_pid, "initial stdio child").await;
@@ -607,6 +626,9 @@ async fn stdio_mcp_timeout_maps_to_solen_timeout_and_kills_process_tree() {
     registry.shutdown().await;
     assert_pid_dead(respawned_pid, "respawned stdio child after shutdown").await;
 }
+
+#[path = "e2e_v010_mcp_dual_transport/stages.rs"]
+mod stages;
 
 mod http_dual_transport {
     use std::path::{Path, PathBuf};

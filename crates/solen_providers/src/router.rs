@@ -15,9 +15,9 @@ use solen_core::config::{
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::ports::{
-    BUDGET_REJECTED_CODE, BoxFuture, BudgetMetricsPort, CancelTokenPort, LlmProviderPort,
-    LlmRequest, LlmResponse, LlmStreamSink, MonotonicClock, NoopBudgetMetrics, ReadinessProbe,
-    SecretStore, StreamDeltaState, SystemMonotonicClock, TokenBudgetPort,
+    BUDGET_REJECTED_CODE, BoxFuture, BudgetMetricsPort, CancelTokenPort, LlmGeneration,
+    LlmProviderPort, LlmRequest, LlmResponse, LlmStreamSink, MonotonicClock, NoopBudgetMetrics,
+    ReadinessProbe, SecretStore, StreamDeltaState, SystemMonotonicClock, TokenBudgetPort,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -94,7 +94,7 @@ enum AttemptFailure {
 
 /// Next router step after one candidate attempt completes.
 enum AttemptAction {
-    Succeeded(LlmResponse),
+    Succeeded(LlmGeneration),
     Failover(SolenError),
     Stop(SolenError),
 }
@@ -239,9 +239,7 @@ impl ProviderRouter {
         monotonic: Arc<dyn MonotonicClock>,
     ) -> Result<Self, ProviderBuildError> {
         SolenConfig::validate_provider_routes(providers, models)?;
-        for endpoint in providers {
-            crate::wire::parse_base(&endpoint.base_url)?;
-        }
+        crate::validate_provider_urls(providers)?;
         let http = HttpClient::builder()
             .user_agent(concat!("solen/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -308,8 +306,11 @@ impl ProviderRouter {
         &mut self,
         endpoint: ProviderEndpointConfig,
     ) -> Result<(), ConfigError> {
-        SolenConfig::validate_provider_routes(std::slice::from_ref(&endpoint), &BTreeMap::new())?;
-        crate::wire::parse_base(&endpoint.base_url)?;
+        let mut table = self.endpoints.clone();
+        table.insert(endpoint.id.clone(), endpoint.clone());
+        let endpoints = table.into_values().collect::<Vec<_>>();
+        SolenConfig::validate_provider_routes(&endpoints, &self.routes)?;
+        crate::validate_provider_urls(&endpoints)?;
         self.install_endpoint(endpoint);
         Ok(())
     }
@@ -346,10 +347,11 @@ impl ProviderRouter {
         alias: impl Into<String>,
         candidates: Vec<ModelRouteCandidate>,
     ) -> Result<(), ConfigError> {
-        let update = BTreeMap::from([(alias.into(), candidates)]);
+        let mut update = self.routes.clone();
+        update.insert(alias.into(), candidates);
         let endpoints = self.endpoints.values().cloned().collect::<Vec<_>>();
         SolenConfig::validate_provider_routes(&endpoints, &update)?;
-        self.routes.extend(update);
+        self.routes = update;
         Ok(())
     }
 
@@ -525,7 +527,7 @@ impl ProviderRouter {
         request: &LlmRequest,
         targets: StreamTargets<'_>,
         turn: Option<&TurnBudgetState>,
-    ) -> Result<LlmResponse, AttemptFailure> {
+    ) -> Result<LlmGeneration, AttemptFailure> {
         if targets.cancel.is_some_and(CancelTokenPort::is_cancelled) {
             return Err(AttemptFailure::Provider(SolenError::Cancelled {
                 component: "providers",
@@ -596,7 +598,7 @@ impl ProviderRouter {
                         provider_fault: None,
                     });
                 }
-                Ok(outcome.response)
+                Ok(outcome.generation)
             }
             Err(err) => {
                 if let Some(settlement) = pending
@@ -647,7 +649,7 @@ impl ProviderRouter {
         &self,
         endpoint_id: &str,
         attempt_idx: usize,
-        outcome: Result<LlmResponse, AttemptFailure>,
+        outcome: Result<LlmGeneration, AttemptFailure>,
         delta_state: &StreamDeltaState,
         probe_guard: BreakerPermitGuard,
     ) -> AttemptAction {
@@ -775,6 +777,19 @@ impl LlmProviderPort for ProviderRouter {
         sink: Option<&'a dyn LlmStreamSink>,
         cancel: Option<&'a dyn CancelTokenPort>,
     ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
+        Box::pin(async move {
+            self.complete_generation(request, sink, cancel)
+                .await?
+                .into_complete()
+        })
+    }
+
+    fn complete_generation<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        sink: Option<&'a dyn LlmStreamSink>,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<LlmGeneration, SolenError>> {
         Box::pin(async move {
             let candidates = self.resolve_candidates(request);
             if candidates.is_empty() && request_contains_images(request) {

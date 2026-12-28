@@ -142,7 +142,7 @@ fn sum_present(values: &[Option<u64>]) -> Option<u64> {
 #[derive(Debug, Default)]
 pub(crate) struct TerminalTracker {
     done_marker: bool,
-    finish_reason: bool,
+    finish_reason: Option<String>,
     message_stop: bool,
 }
 
@@ -150,7 +150,7 @@ impl TerminalTracker {
     pub(crate) const fn new() -> Self {
         Self {
             done_marker: false,
-            finish_reason: false,
+            finish_reason: None,
             message_stop: false,
         }
     }
@@ -161,8 +161,12 @@ impl TerminalTracker {
 
     pub(crate) fn mark_finish_reason(&mut self, reason: &str) {
         if !reason.trim().is_empty() {
-            self.finish_reason = true;
+            self.finish_reason.get_or_insert_with(|| reason.to_owned());
         }
+    }
+
+    pub(crate) fn finish_reason(&self) -> Option<&str> {
+        self.finish_reason.as_deref()
     }
 
     pub(crate) fn mark_message_stop(&mut self) {
@@ -171,9 +175,9 @@ impl TerminalTracker {
 
     pub(crate) fn is_terminated(&self, kind: ProviderProtocol) -> bool {
         match kind {
-            ProviderProtocol::OpenAiCompatible => self.done_marker || self.finish_reason,
+            ProviderProtocol::OpenAiCompatible => self.done_marker || self.finish_reason.is_some(),
             ProviderProtocol::Anthropic => self.message_stop,
-            ProviderProtocol::Gemini => self.finish_reason,
+            ProviderProtocol::Gemini => self.finish_reason.is_some(),
         }
     }
 }

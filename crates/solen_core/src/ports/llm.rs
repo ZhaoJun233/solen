@@ -134,6 +134,60 @@ pub struct LlmResponse {
     pub usage: TokenUsage,
 }
 
+/// Model outcome, independent of transport termination and downstream delivery.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationFinish {
+    /// Normal stop, including end of turn.
+    Stop,
+    /// A complete tool request, not a final assistant answer.
+    ToolCalls,
+    /// Output length limit reached.
+    MaxTokens,
+    /// Upstream safety or content filter interrupted generation.
+    ContentFilter,
+    /// No terminal generation reason was received.
+    #[default]
+    Incomplete,
+    /// An unrecognized terminal reason must not authorize delivery.
+    Unknown,
+}
+
+/// Retains usage even when the generated output is not fit for delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmGeneration {
+    /// Generated payload and accounting, not a delivery receipt.
+    pub response: LlmResponse,
+    /// Normalized upstream generation status.
+    pub finish: GenerationFinish,
+}
+
+impl LlmGeneration {
+    /// Gates both tool execution and final output after accounting for this attempt.
+    ///
+    /// # Errors
+    /// Returns a non-retryable, payload-free error on incomplete or inconsistent output.
+    pub fn into_complete(self) -> Result<LlmResponse, SolenError> {
+        let detail = match self.finish {
+            GenerationFinish::Stop if self.response.tool_calls.is_empty() => {
+                return Ok(self.response);
+            }
+            GenerationFinish::ToolCalls if !self.response.tool_calls.is_empty() => {
+                return Ok(self.response);
+            }
+            GenerationFinish::Stop | GenerationFinish::ToolCalls => "inconsistent tool completion",
+            GenerationFinish::MaxTokens => "generation reached output limit",
+            GenerationFinish::ContentFilter => "generation blocked by content filter",
+            GenerationFinish::Incomplete => "incomplete generation",
+            GenerationFinish::Unknown => "unknown generation finish reason",
+        };
+        Err(SolenError::Permanent {
+            component: "generation",
+            detail: detail.to_owned(),
+        })
+    }
+}
+
 /// Incremental event emitted while streaming an LLM response across providers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LlmStreamEvent {
@@ -261,6 +315,25 @@ pub trait LlmProviderPort: Send + Sync {
         request: &'a LlmRequest,
     ) -> BoxFuture<'a, Result<LlmResponse, SolenError>>;
 
+    /// Legacy ports promise complete responses on success. Wire providers must override
+    /// this method to preserve actual finish reasons, even when there is no event sink.
+    fn complete_generation<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+        sink: Option<&'a dyn LlmStreamSink>,
+        cancel: Option<&'a dyn CancelTokenPort>,
+    ) -> BoxFuture<'a, Result<LlmGeneration, SolenError>> {
+        Box::pin(async move {
+            let response = self.complete_stream(request, sink, cancel).await?;
+            let finish = if response.tool_calls.is_empty() {
+                GenerationFinish::Stop
+            } else {
+                GenerationFinish::ToolCalls
+            };
+            Ok(LlmGeneration { response, finish })
+        })
+    }
+
     /// Executes a streaming completion request, emitting [`LlmStreamEvent`]s and honoring cancellation.
     fn complete_stream<'a>(
         &'a self,
@@ -285,7 +358,11 @@ pub trait LlmProviderPort: Send + Sync {
                 target.on_event(LlmStreamEvent::Done {
                     provider_id: response.provider_id.clone(),
                     model: response.model.clone(),
-                    finish_reason: Some("stop".to_owned()),
+                    finish_reason: Some(if response.tool_calls.is_empty() {
+                        "stop".to_owned()
+                    } else {
+                        "tool_calls".to_owned()
+                    }),
                 });
             }
             Ok(response)
@@ -298,6 +375,64 @@ mod tests {
     use super::{
         LlmRequest, LlmStreamEvent, LlmStreamSink, StreamDeltaState, TokenUsage, TurnBudgetTracker,
     };
+
+    #[test]
+    fn generation_outcomes_gate_answers_and_tools_independently_of_transport() {
+        use super::GenerationFinish::{
+            ContentFilter, Incomplete, MaxTokens, Stop, ToolCalls, Unknown,
+        };
+        let mut generation = super::LlmGeneration {
+            response: super::LlmResponse {
+                provider_id: "mock".to_owned(),
+                model: "test".to_owned(),
+                text: "private-fragment".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 2,
+                    output_tokens: 3,
+                },
+            },
+            finish: Stop,
+        };
+        assert_eq!(
+            generation
+                .clone()
+                .into_complete()
+                .expect("answer")
+                .usage
+                .output_tokens,
+            3
+        );
+        for finish in [Incomplete, Unknown, MaxTokens, ContentFilter, ToolCalls] {
+            generation.finish = finish;
+            let error = generation
+                .clone()
+                .into_complete()
+                .expect_err("not a complete answer");
+            assert!(matches!(
+                error,
+                super::SolenError::Permanent {
+                    component: "generation",
+                    ..
+                }
+            ));
+            assert!(!error.to_string().contains("private-fragment"));
+        }
+        generation.response.tool_calls.push(super::LlmToolCall {
+            call_id: "test".to_owned(),
+            tool_name: "test".to_owned(),
+            arguments: serde_json::json!({}),
+        });
+        generation.finish = ToolCalls;
+        generation
+            .clone()
+            .into_complete()
+            .expect("complete tool round");
+        for finish in [Stop, MaxTokens, ContentFilter, Unknown, Incomplete] {
+            generation.finish = finish;
+            assert!(generation.clone().into_complete().is_err());
+        }
+    }
 
     #[test]
     fn providers_without_routes_reject_explicit_aliases() {

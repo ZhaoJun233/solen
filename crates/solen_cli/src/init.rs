@@ -245,6 +245,7 @@ fn build_plan(
     validate_owner(&owner)?;
     let toml_text = render_config(&inputs);
     let loaded = load_config_from_str(Some(&toml_text), env, PortPolicy::RequireExplicitPort)?;
+    solen_providers::validate_provider_urls(&loaded.providers)?;
     let config_path = args.config.clone().unwrap_or_else(default_config_path);
     // Reject reserved storage targets before reading, staging, or creating any directory.
     ensure_config_path_not_reserved(&config_path, &inputs.data_dir)?;

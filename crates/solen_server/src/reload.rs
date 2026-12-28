@@ -151,7 +151,7 @@ async fn reload(
         } else {
             Error::Domain(SolenError::Transient {
                 component: "reload",
-                detail: "MCP connection failed".into(),
+                detail: "MCP connection or catalog discovery failed".into(),
             })
         }
     })?;

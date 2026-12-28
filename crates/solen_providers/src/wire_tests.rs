@@ -115,6 +115,63 @@ fn parallel_tool_results_coalesce_into_single_user_turn_for_anthropic_and_gemini
     assert_eq!(g_res_parts.len(), 2);
 }
 
+#[test]
+fn protocol_generation_finishes_survive_usage_and_transport_markers() {
+    use ProviderProtocol::{Anthropic, Gemini};
+    use solen_core::ports::GenerationFinish::{
+        ContentFilter, Incomplete, MaxTokens, Stop, ToolCalls, Unknown,
+    };
+    for (reason, expected) in [
+        ("max_tokens", MaxTokens),
+        ("end_turn", Stop),
+        ("tool_use", ToolCalls),
+        ("refusal", ContentFilter),
+        ("other", Unknown),
+    ] {
+        let mut acc = StreamAccumulator::new(Anthropic, "mock".into(), "test".into());
+        for value in [
+            json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+            json!({"type":"message_delta","usage":{"output_tokens":3}}),
+            json!({"type":"message_stop"}),
+        ] {
+            acc.consume_frame(&frame(&value)).unwrap();
+        }
+        assert!(acc.is_terminated());
+        assert_eq!(acc.into_generation().finish, expected);
+    }
+    for (payload, expected) in [
+        (
+            json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
+            MaxTokens,
+        ),
+        (
+            json!({"candidates":[{"finishReason":"SAFETY"}]}),
+            ContentFilter,
+        ),
+        (
+            json!({"promptFeedback":{"blockReason":"SAFETY"}}),
+            ContentFilter,
+        ),
+        (json!({"candidates":[{"finishReason":"STOP"}]}), Stop),
+        (
+            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"demo","args":{}}}]}}]}),
+            ToolCalls,
+        ),
+        (
+            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"demo","args":[]}}]}}]}),
+            Incomplete,
+        ),
+        (json!({"candidates":[{"finishReason":"NEW"}]}), Unknown),
+    ] {
+        let mut acc = StreamAccumulator::new(Gemini, "mock".into(), "test".into());
+        acc.consume_frame(&frame(&payload)).unwrap();
+        acc.consume_frame(&frame(&json!({"usageMetadata":{"totalTokenCount":3}})))
+            .unwrap();
+        assert!(acc.is_terminated());
+        assert_eq!(acc.into_generation().finish, expected);
+    }
+}
+
 fn frame(data: &serde_json::Value) -> SseFrame {
     SseFrame {
         event: None,

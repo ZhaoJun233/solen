@@ -212,8 +212,9 @@ pub(super) async fn run_llm_and_tool_loop(
             let response = shared
                 .ports
                 .llm
-                .complete_stream(request, sink, Some(&cancel_adapter))
-                .await?;
+                .complete_generation(request, sink, Some(&cancel_adapter))
+                .await?
+                .into_complete()?;
             if response.tool_calls.is_empty() {
                 return Ok(response);
             }
@@ -259,8 +260,9 @@ pub(super) async fn run_llm_and_tool_loop(
         let mut final_response = shared
             .ports
             .llm
-            .complete_stream(&context.request, sink, Some(&cancel_adapter))
-            .await?;
+            .complete_generation(&context.request, sink, Some(&cancel_adapter))
+            .await?
+            .into_complete()?;
         final_response.tool_calls.clear();
         if final_response.text.trim().is_empty() {
             "Reached the maximum tool execution rounds for this turn."

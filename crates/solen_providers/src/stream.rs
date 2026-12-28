@@ -6,7 +6,7 @@ use aster_forge_http::HttpClient;
 use solen_core::config::{ProviderEndpointConfig, ProviderProtocol};
 use solen_core::error::SolenError;
 use solen_core::ports::{
-    CancelTokenPort, LlmRequest, LlmResponse, LlmStreamEvent, LlmStreamSink, SecretValue,
+    CancelTokenPort, LlmGeneration, LlmRequest, LlmStreamEvent, LlmStreamSink, SecretValue,
     StreamDeltaState,
 };
 
@@ -35,7 +35,7 @@ pub(crate) struct PreparedWire {
 
 /// Completed upstream stream: normalized response plus usage total only when fully reported.
 pub(crate) struct DispatchedStream {
-    pub(crate) response: LlmResponse,
+    pub(crate) generation: LlmGeneration,
     pub(crate) usage_tokens: Option<u64>,
 }
 
@@ -129,6 +129,18 @@ pub(crate) async fn dispatch_and_stream(
         return Err(classify_http_status(&endpoint.id, status));
     }
 
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| {
+            mime.trim().eq_ignore_ascii_case("application/json")
+                || mime.trim().to_ascii_lowercase().ends_with("+json")
+        })
+    {
+        return Err(unexpected_json());
+    }
     read_sse_stream(
         response,
         endpoint.kind,
@@ -138,6 +150,13 @@ pub(crate) async fn dispatch_and_stream(
         phase_timeout,
     )
     .await
+}
+
+fn unexpected_json() -> SolenError {
+    SolenError::Permanent {
+        component: "providers",
+        detail: "expected SSE, received JSON".to_owned(),
+    }
 }
 
 fn phase_timeout(timeout_ms: u64) -> Duration {
@@ -159,10 +178,19 @@ async fn read_sse_stream(
     let mut parser = SseParser::new();
     let mut acc = StreamAccumulator::new(kind, provider_id.clone(), model);
 
+    let mut pending_prefix = true;
     while let Some(chunk) = await_phase(response.chunk(), read_idle_timeout, targets.cancel)
         .await?
         .map_err(|err| classify_transport_error(&provider_id, &err))?
     {
+        // Some gateways omit or mislabel Content-Type on a single JSON response.
+        if pending_prefix && let Some(first) = chunk.iter().find(|byte| !byte.is_ascii_whitespace())
+        {
+            pending_prefix = false;
+            if matches!(first, b'{' | b'[') {
+                return Err(unexpected_json());
+            }
+        }
         let frames = parser
             .push_bytes(&chunk)
             .map_err(|err| SolenError::Transient {
@@ -195,7 +223,7 @@ async fn read_sse_stream(
     let final_events = acc.finish_events();
     forward_events(final_events, &targets);
     Ok(DispatchedStream {
-        response: acc.into_response(),
+        generation: acc.into_generation(),
         usage_tokens,
     })
 }

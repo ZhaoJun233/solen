@@ -31,6 +31,22 @@ pub use breaker::{CircuitBreaker, CircuitState};
 pub use router::{ProviderDescriptor, ProviderKind, ProviderRouter, TokioCancelAdapter};
 pub use stream::DEFAULT_STREAM_PHASE_TIMEOUT_MS;
 
+/// Validates URL policy and HTTP URL parsing without DNS or client construction.
+///
+/// # Errors
+/// Rejects invalid URLs without echoing query parameters.
+pub fn validate_provider_urls(
+    providers: &[solen_core::config::ProviderEndpointConfig],
+) -> Result<(), solen_core::config::ConfigError> {
+    for provider in providers {
+        if provider.kind == solen_core::config::ProviderProtocol::Gemini {
+            solen_core::config::gemini_endpoint_model(&provider.base_url)?;
+        }
+        wire::parse_base(&provider.base_url)?;
+    }
+    Ok(())
+}
+
 /// Errors raised while constructing [`ProviderRouter`].
 #[derive(Debug, Error)]
 pub enum ProviderBuildError {

@@ -21,6 +21,7 @@
 
 pub mod builtin;
 pub mod html;
+mod mcp_discovery;
 pub mod mcp_http;
 #[cfg(test)]
 mod mcp_http_timeout_tests;

@@ -161,6 +161,44 @@ default = [{chain}]
 }
 
 #[test]
+fn offline_provider_checks_do_not_echo_toml_or_unparseable_hosts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = tmp.path().join("config.toml");
+    let data = tmp.path().join("data");
+    let marker = "synthetic-query-10001";
+    let url = format!("https://example.com/?tenant={marker}");
+    let invalid = format!("https://xn--.example/?tenant={marker}");
+    let init = init_provider(solen(tmp.path()), &cfg, &data, "mock", &invalid, "test");
+    assert!(!init.status.success() && !cfg.exists() && !data.exists());
+    assert!(!format!("{}{}", stdout_text(&init), stderr_text(&init)).contains(marker));
+    for (field, reason) in [
+        (format!("base_url='{url}"), "TOML"),
+        (format!("base_url='{url}'\nbase_url='{url}'"), "TOML"),
+        (format!("base_uri='{url}'"), "TOML"),
+        (format!("base_url=['{url}']"), "TOML"),
+        (format!("base_url='{invalid}'"), "base_url"),
+        (format!("base_url='{url}#'"), "fragment"),
+        (format!("base_url='{url}#section'"), "fragment"),
+    ] {
+        let text = format!(
+            "[[providers]]\nid='mock'\nkind='openai_compatible'\ndefault_model='test'\n{field}\n"
+        );
+        std::fs::write(&cfg, text).expect("config");
+        for args in [["config", "check"], ["doctor", "--offline"]] {
+            let out = solen(tmp.path())
+                .args(args)
+                .arg("--config")
+                .arg(&cfg)
+                .output()
+                .expect("run");
+            let rendered = format!("{}{}", stdout_text(&out), stderr_text(&out));
+            assert!(!out.status.success() && !rendered.contains(marker));
+            assert!(rendered.contains(reason), "{rendered}");
+        }
+    }
+}
+
+#[test]
 fn config_check_uses_solen_config_env_and_rejects_bad_toml() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = tmp.path().join("env-config.toml");

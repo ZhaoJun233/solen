@@ -117,7 +117,9 @@ impl RuntimeClocks {
 
 #[derive(Default)]
 pub(crate) struct Synthetic {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) feishu: Option<Arc<dyn solen_channels::feishu::SyntheticApi>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) qq: Option<Arc<dyn solen_channels::qq_official::SyntheticApi>>,
 }
 
@@ -420,6 +422,8 @@ async fn assemble_channels(
     synthetic: Synthetic,
 ) -> Result<Adapters, ServerError> {
     let local_channel = LocalChannel::new();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let Synthetic {} = synthetic;
     let (mut channel_router, onebot_channel) =
         build_channel_router(config, &local_channel, storage_arc, clocks)?;
     let sink = Arc::new(EngineSink(std::sync::OnceLock::new()));
@@ -431,6 +435,7 @@ async fn assemble_channels(
         sink.clone(),
         &mut channel_router,
         budget.clone(),
+        #[cfg(any(test, feature = "test-support"))]
         synthetic.feishu,
     )
     .await?;
@@ -442,7 +447,7 @@ async fn assemble_channels(
             "qq_official",
         )
         .await?;
-        let mut channel = QqOfficialChannel::new_with_monotonic_clock(
+        let channel = QqOfficialChannel::new_with_monotonic_clock(
             q.clone(),
             QqOfficialDeps {
                 secrets: storage_arc.clone(),
@@ -454,6 +459,9 @@ async fn assemble_channels(
             },
             clocks.monotonic.clone(),
         )?;
+        #[cfg(any(test, feature = "test-support"))]
+        let mut channel = channel;
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(api) = synthetic.qq {
             channel.use_synthetic_api(api);
         }

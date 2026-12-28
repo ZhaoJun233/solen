@@ -22,7 +22,16 @@ reminders = [
     "solen_plugins/reminders",
     "solen_engine/reminders",
 ]
+test-support = ["solen_channels/test-support"]
 web-ui = ["solen_control/web-ui"]
+
+[[test]]
+name = "e2e_phase3b_feishu"
+required-features = ["test-support"]
+
+[[test]]
+name = "e2e_phase3b_qq_official"
+required-features = ["test-support"]
 
 [dependencies]
 aster_forge_logging.workspace = true

@@ -136,8 +136,10 @@ pub(super) async fn handshake_session(
         init_req_id,
         max_frame_bytes,
         provider_id,
+        None,
     );
-    let _init_result = race_stdio_timeout_and_cancel(timeout, cancel, init_fut).await?;
+    let _init_result =
+        race_stdio_timeout_and_cancel("mcp_stdio_initialize", timeout, cancel, init_fut).await?;
 
     let notify_line = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
@@ -169,7 +171,9 @@ pub(super) async fn handshake_session(
         })?;
         Ok(Value::Null)
     };
-    let _notified = race_stdio_timeout_and_cancel(timeout, cancel, write_notify).await?;
+    let _notified =
+        race_stdio_timeout_and_cancel("mcp_stdio_initialize", timeout, cancel, write_notify)
+            .await?;
     Ok(())
 }
 
@@ -179,6 +183,7 @@ pub(super) async fn perform_stdio_exchange(
     req_id: u64,
     max_bytes: usize,
     provider_id: &str,
+    mut budget: Option<&mut crate::mcp_discovery::ResponseBudget>,
 ) -> Result<Value, SolenError> {
     let Some(stdin) = sess.stdin.as_mut() else {
         return Err(SolenError::Transient {
@@ -200,7 +205,11 @@ pub(super) async fn perform_stdio_exchange(
 
     // Read newline-delimited frames, skipping asynchronous server notifications until matching id arrives.
     for _ in 0..64 {
-        let raw_line = read_bounded_line(&mut sess.stdout, max_bytes).await?;
+        let limit = budget.as_ref().map_or(max_bytes, |b| b.cap(max_bytes));
+        let raw_line = read_bounded_line(&mut sess.stdout, limit).await?;
+        if let Some(budget) = &mut budget {
+            budget.charge(raw_line.len())?;
+        }
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
@@ -221,6 +230,7 @@ pub(super) async fn perform_stdio_exchange(
 }
 
 pub(super) async fn race_stdio_timeout_and_cancel<F>(
+    component: &'static str,
     timeout: Duration,
     cancel: Option<&dyn CancelTokenPort>,
     fut: F,
@@ -237,17 +247,13 @@ where
             }),
             res = timed => match res {
                 Ok(inner) => inner,
-                Err(_elapsed) => Err(SolenError::Timeout {
-                    component: "mcp_stdio",
-                }),
+                Err(_elapsed) => Err(SolenError::Timeout { component }),
             },
         }
     } else {
         match timed.await {
             Ok(inner) => inner,
-            Err(_elapsed) => Err(SolenError::Timeout {
-                component: "mcp_stdio",
-            }),
+            Err(_elapsed) => Err(SolenError::Timeout { component }),
         }
     }
 }

@@ -95,20 +95,37 @@ fn chat_reply(response: LocalIpcResponse) -> Result<String, CliError> {
         }
         LocalIpcResponse::Chat(chat) => {
             let mut reason = chat.code.as_str().to_owned();
-            if let Some(code) = chat.error_code {
+            if let Some(
+                code @ ("delivery_incomplete"
+                | "safe_error_delivered"
+                | "mailbox_full"
+                | "session_queue_full"
+                | "queue_full"
+                | "turn_timeout"
+                | "policy_denied"
+                | "internal_error"
+                | "permanent"
+                | "transient"
+                | "internal"),
+            ) = chat.error_code.as_deref()
+            {
                 reason.push_str(" (");
-                reason.push_str(&code);
+                reason.push_str(code);
                 reason.push(')');
                 if code == "delivery_incomplete"
-                    && let Some(status) = chat.detail
+                    && let Some(status @ ("uncertain" | "partial_delivered")) =
+                        chat.detail.as_deref()
                 {
                     reason.push(' ');
-                    reason.push_str(&status);
+                    reason.push_str(status);
                 }
             }
             Err(CliError::ChatTurn(reason))
         }
-        LocalIpcResponse::Error(err) => Err(CliError::ChatTurn(err.code)),
+        LocalIpcResponse::Error(err) => Err(CliError::ChatTurn(match err.code.as_str() {
+            "unknown_model_alias" | "context_budget_exceeded" => err.code,
+            _ => "invalid_request".into(),
+        })),
         LocalIpcResponse::Backup(_) | LocalIpcResponse::Doctor(_) => Err(CliError::LocalIpc(
             "unexpected response command for chat request".to_owned(),
         )),

@@ -56,6 +56,18 @@ async fn solend_rejects_invalid_provider_routes_before_storage_or_network_io() {
         ("mock", "http://127.0.0.1:bad", valid, "base_url"),
         (
             "mock",
+            "https://xn--.example/?tenant=synthetic-provider-value-10001",
+            valid,
+            "base_url",
+        ),
+        (
+            "mock",
+            "https://example.com/?tenant=synthetic-provider-value-10001\"\nbase_url=\"duplicate",
+            valid,
+            "TOML",
+        ),
+        (
+            "mock",
             &url,
             mixed.as_str(),
             "candidate model must not be blank",

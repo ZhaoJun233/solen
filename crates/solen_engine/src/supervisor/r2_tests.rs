@@ -29,6 +29,7 @@ use crate::tests::{
 };
 
 mod context_limits;
+mod generation;
 
 fn build_supervisor_with_tools(
     settings: EngineSettings,

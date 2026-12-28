@@ -79,7 +79,7 @@ pub fn sse_response(body: impl Into<Body>) -> Response {
 
 pub fn sse_usage(prompt_tokens: u32, completion_tokens: u32) -> String {
     format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n\
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
          data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens}}}}}\n\n\
          data: [DONE]\n\n"
     )

@@ -28,6 +28,7 @@ use std::{sync::Arc, time::Duration};
 
 /// In-process integration transport. Cannot change the production endpoint policy.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub trait SyntheticApi: ImageFetchPort {
     fn respond<'a>(
         &'a self,
@@ -59,6 +60,7 @@ pub struct QqOfficialChannel {
     reference: String,
     auth: Endpoint,
     api: Endpoint,
+    #[cfg(any(test, feature = "test-support"))]
     synthetic: Option<Arc<dyn SyntheticApi>>,
     network: ImageFetcher,
     tokens: SingleflightTokenCache,
@@ -135,6 +137,7 @@ impl QqOfficialChannel {
             reference,
             auth,
             api,
+            #[cfg(any(test, feature = "test-support"))]
             synthetic: None,
             network: ImageFetcher::new(),
             tokens,
@@ -143,6 +146,7 @@ impl QqOfficialChannel {
         })
     }
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn use_synthetic_api(&mut self, api: Arc<dyn SyntheticApi>) {
         self.deps.images = api.clone();
         self.synthetic = Some(api);

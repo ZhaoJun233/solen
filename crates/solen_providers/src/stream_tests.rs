@@ -157,7 +157,7 @@ async fn long_stream_exceeding_single_phase_timeout_succeeds_while_frames_keep_a
                     ))
                     .await,
                 );
-                drop(tx.send(Ok("data: [DONE]\n\n".to_owned())).await);
+                drop(tx.send(Ok("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned())).await);
             });
             Response::builder()
                 .status(StatusCode::OK)
@@ -346,7 +346,7 @@ async fn spawn_failure_routes() -> (
                 async move {
                     counter.fetch_add(1, Ordering::AcqRel);
                     sse_response(
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"fallback-ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"fallback-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
                     )
                 }
             }),
@@ -524,7 +524,7 @@ async fn probe_handler(State(state): State<Arc<ProbeState>>) -> Response {
     state.started.notify_one();
     state.release.notified().await;
     sse_response(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"probe-ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"probe-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
     )
 }
 

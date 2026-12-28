@@ -40,6 +40,7 @@ use url::Url;
 
 /// In-process transport for synthetic integration fixtures. No endpoint override is exposed.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub trait SyntheticApi: ImageFetchPort {
     #[cfg(any(test, feature = "test-support"))]
     fn discovery_port(&self) -> Option<u16> {
@@ -85,6 +86,7 @@ pub struct FeishuChannel {
     deps: FeishuDeps,
     endpoint: Endpoint,
     network: ImageFetcher,
+    #[cfg(any(test, feature = "test-support"))]
     synthetic: Option<Arc<dyn SyntheticApi>>,
     tokens: SingleflightTokenCache,
     nonces: NonceReplayCache,
@@ -239,6 +241,7 @@ impl FeishuChannel {
             deps,
             endpoint,
             network: ImageFetcher::new(),
+            #[cfg(any(test, feature = "test-support"))]
             synthetic: None,
             tokens,
             nonces: NonceReplayCache::default(),
@@ -250,6 +253,7 @@ impl FeishuChannel {
     }
     /// Substitute in-memory services only after all production configuration checks.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn use_synthetic_api(&mut self, api: Arc<dyn SyntheticApi>) {
         self.deps.images = api.clone();
         self.synthetic = Some(api);
@@ -473,6 +477,7 @@ impl FeishuChannel {
         body: Option<&Value>,
         token: Option<&SecretValue>,
     ) -> Result<(http::StatusCode, Value), SolenError> {
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(api) = &self.synthetic {
             return api.respond(path, body, token).await;
         }

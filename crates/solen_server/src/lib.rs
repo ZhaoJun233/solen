@@ -326,6 +326,7 @@ pub async fn prepare_server_with_config_path(
 
 /// Exercise the daemon with an in-process Feishu service and the normal security policy.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_server_with_synthetic_feishu(
     config: &SolenConfig,
     time_source: Arc<dyn TimeSource>,
@@ -347,6 +348,7 @@ pub async fn prepare_server_with_synthetic_feishu(
 
 /// Exercise the real webhook and actor pipeline with an in-process QQ service.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_server_with_synthetic_qq(
     config: &SolenConfig,
     time_source: Arc<dyn TimeSource>,
@@ -383,6 +385,7 @@ pub async fn run_process(config_path: Option<&Path>) -> Result<(), ServerError> 
         &env,
         solen_core::config::PortPolicy::RequireExplicitPort,
     )?;
+    solen_providers::validate_provider_urls(&config.providers)?;
     let reload_source = config_path.map(|path| reload::ReloadSource::new(path, env));
     let forge_logging = to_forge_logging_config(&config.logging);
     forge_logging

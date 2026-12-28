@@ -112,7 +112,26 @@ pub struct ModelRouteCandidate {
     pub model: Option<String>,
 }
 
-// Accept HTTP(S) authorities with a DNS name, IPv4 or bracketed IPv6 and an optional port.
+mod gemini;
+pub use gemini::gemini_endpoint_model;
+
+/// Checks shared provider URL policy without DNS or transport access.
+///
+/// # Errors
+/// Rejects invalid authorities and fragments without exposing the request target.
+pub fn validate_provider_base_url(raw: &str) -> Result<(), ConfigError> {
+    let detail = if raw.contains('#') {
+        "provider base_url must not contain a fragment"
+    } else if !valid_base_url(raw) {
+        "provider base_url requires HTTP(S), a valid host and optional port"
+    } else {
+        return Ok(());
+    };
+    Err(ConfigError::InvalidProvider {
+        detail: detail.to_owned(),
+    })
+}
+
 // Keep parsing in L0 without pulling in a transport or resolving hosts.
 fn valid_base_url(raw: &str) -> bool {
     let Some(rest) = raw
@@ -158,9 +177,15 @@ fn valid_base_url(raw: &str) -> bool {
         {
             return false;
         }
-        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && name.parse::<std::net::Ipv4Addr>().is_err()
-        {
+        // Special URLs ending in a number enter the WHATWG IPv4 parser, even for
+        // mixed DNS labels. Only canonical dotted decimal is allowed by policy.
+        let last = name.rsplit('.').next().unwrap_or_default();
+        let numeric = last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .or_else(|| last.strip_prefix("0X"))
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if numeric && name.parse::<std::net::Ipv4Addr>().is_err() {
             return false;
         }
         let Some(port) = port else { return true };
@@ -200,7 +225,7 @@ impl SolenConfig {
                         .to_owned(),
                 });
             }
-            if endpoints.insert(id, provider).is_some() {
+            if endpoints.contains_key(id) {
                 return Err(ConfigError::InvalidProvider {
                     detail: format!("duplicate provider id '{id}'"),
                 });
@@ -214,18 +239,16 @@ impl SolenConfig {
                     detail: "invalid provider api_key_ref".to_owned(),
                 });
             }
-            if provider.base_url.contains('#') {
-                return Err(ConfigError::InvalidProvider {
-                    detail: "provider base_url must not contain a fragment".to_owned(),
-                });
+            let locked = if provider.kind == ProviderProtocol::Gemini {
+                gemini_endpoint_model(&provider.base_url)?
+            } else {
+                validate_provider_base_url(&provider.base_url)?;
+                None
+            };
+            if locked.is_some_and(|model| model != provider.default_model) {
+                return Err(gemini::model_mismatch());
             }
-            if !valid_base_url(&provider.base_url) {
-                return Err(ConfigError::InvalidProvider {
-                    detail: format!(
-                        "provider '{id}' base_url requires HTTP(S), a valid host and optional port"
-                    ),
-                });
-            }
+            endpoints.insert(id, (provider, locked));
             if provider.default_model.trim().is_empty() {
                 return Err(ConfigError::InvalidProvider {
                     detail: format!("provider '{id}' default_model must not be empty"),
@@ -239,7 +262,8 @@ impl SolenConfig {
                 });
             }
             for candidate in chain {
-                let Some(endpoint) = endpoints.get(candidate.provider_id.as_str()) else {
+                let Some(&(endpoint, locked)) = endpoints.get(candidate.provider_id.as_str())
+                else {
                     return Err(ConfigError::InvalidProvider {
                         detail: format!(
                             "model alias '{alias}' references unknown provider '{}'",
@@ -247,10 +271,13 @@ impl SolenConfig {
                         ),
                     });
                 };
-                if candidate.resolve_model(endpoint).is_none() {
+                let Some(model) = candidate.resolve_model(endpoint) else {
                     return Err(ConfigError::InvalidProvider {
                         detail: format!("model alias '{alias}' candidate model must not be blank"),
                     });
+                };
+                if locked.is_some_and(|lock| lock != model) {
+                    return Err(gemini::model_mismatch());
                 }
             }
         }

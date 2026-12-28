@@ -127,7 +127,7 @@ async fn handle_openai(
     }
     let sse = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Solen!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"websearch\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Solen!\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"websearch\",\"arguments\":\"{\\\"q\\\":\\\"rust\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n",
         "data: [DONE]\n\n"
     );

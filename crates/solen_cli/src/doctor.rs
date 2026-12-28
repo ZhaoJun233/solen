@@ -10,11 +10,11 @@ use std::io::Write;
 use std::path::Path;
 
 use clap::Args;
-use solen_core::config::{EnvOverrides, McpTransportConfig, PortPolicy, SolenConfig};
+use solen_core::config::{EnvOverrides, McpTransportConfig, SolenConfig};
 use solen_core::ports::StorageInspectionStatus;
 use solen_storage::{
-    ConfigLoadError, ENV_MASTER_KEY, MASTER_KEY_FILENAME, MasterKeySource, SecretCipher,
-    SolenStorage, StorageOpenOptions, load_config_file,
+    ENV_MASTER_KEY, MASTER_KEY_FILENAME, MasterKeySource, SecretCipher, SolenStorage,
+    StorageOpenOptions,
 };
 
 use crate::CliError;
@@ -133,27 +133,26 @@ pub(crate) async fn run_doctor(
     };
     let config_path = resolve_config_path(args.config);
     let mut checks = Vec::new();
-    let loaded =
-        match load_config_file(config_path.as_deref(), env, PortPolicy::RequireExplicitPort) {
-            Ok(config) => config,
-            Err(error) => {
+    let loaded = match crate::load_checked_config(config_path.as_deref(), env) {
+        Ok(config) => config,
+        Err(error) => {
+            checks.push(Check::new(
+                "config",
+                CheckStatus::Fail,
+                "config_invalid",
+                error.to_string(),
+            ));
+            if mode == DoctorMode::Online {
                 checks.push(Check::new(
-                    "config",
-                    CheckStatus::Fail,
-                    "config_invalid",
-                    describe_config_error(&error),
+                    "online",
+                    CheckStatus::Skipped,
+                    "online_config_invalid",
+                    "online checks skipped because configuration could not be loaded",
                 ));
-                if mode == DoctorMode::Online {
-                    checks.push(Check::new(
-                        "online",
-                        CheckStatus::Skipped,
-                        "online_config_invalid",
-                        "online checks skipped because configuration could not be loaded",
-                    ));
-                }
-                return finish_report(out, args.format, config_path.as_deref(), &checks, mode);
             }
-        };
+            return finish_report(out, args.format, config_path.as_deref(), &checks, mode);
+        }
+    };
     checks.push(Check::new(
         "config",
         CheckStatus::Pass,
@@ -198,24 +197,6 @@ fn config_source_label(path: Option<&Path>) -> String {
         || "(built-in defaults)".to_owned(),
         |p| p.display().to_string(),
     )
-}
-
-fn describe_config_error(error: &ConfigLoadError) -> String {
-    match error {
-        ConfigLoadError::ReadFile { source, .. } => {
-            format!("cannot read config file ({})", source.kind())
-        }
-        ConfigLoadError::ParseToml(parse) => parse.span().map_or_else(
-            || "invalid TOML syntax or unknown field".to_owned(),
-            |span| {
-                format!(
-                    "invalid TOML syntax or unknown field at byte offset {}",
-                    span.start
-                )
-            },
-        ),
-        ConfigLoadError::Validate(err) => format!("configuration validation failed: {err}"),
-    }
 }
 
 fn lookup_env(
