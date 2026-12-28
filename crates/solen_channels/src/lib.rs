@@ -227,6 +227,7 @@ impl ChannelOutboundPort for LocalChannel {
                     reason: "official_domain_forbidden",
                 });
             }
+            local_ipc::preflight_reply(message)?;
             let id = self.seq.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut guard) = self.delivered.lock() {
                 // Bound retained history so a long-lived daemon serving UDS turns cannot grow

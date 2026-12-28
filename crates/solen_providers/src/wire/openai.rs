@@ -183,6 +183,12 @@ impl StreamAccumulator {
                             .and_then(|f| f.get("name"))
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        if function
+                            .and_then(|f| f.get("arguments"))
+                            .is_some_and(|value| !value.is_string())
+                        {
+                            self.malformed_call = true;
+                        }
                         let arguments_delta = function
                             .and_then(|f| f.get("arguments"))
                             .and_then(Value::as_str)

@@ -119,7 +119,7 @@ fn parallel_tool_results_coalesce_into_single_user_turn_for_anthropic_and_gemini
 fn protocol_generation_finishes_survive_usage_and_transport_markers() {
     use ProviderProtocol::{Anthropic, Gemini};
     use solen_core::ports::GenerationFinish::{
-        ContentFilter, Incomplete, MaxTokens, Stop, ToolCalls, Unknown,
+        ContentFilter, InvalidToolArguments, MaxTokens, Stop, ToolCalls, Unknown,
     };
     for (reason, expected) in [
         ("max_tokens", MaxTokens),
@@ -159,7 +159,7 @@ fn protocol_generation_finishes_survive_usage_and_transport_markers() {
         ),
         (
             json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"demo","args":[]}}]}}]}),
-            Incomplete,
+            InvalidToolArguments,
         ),
         (json!({"candidates":[{"finishReason":"NEW"}]}), Unknown),
     ] {

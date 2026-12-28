@@ -59,9 +59,63 @@ impl ErrorKind {
     }
 }
 
+/// Payload-free reasons safe to expose across the local protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFailure {
+    /// Upstream output budget exhausted.
+    MaxTokens,
+    /// Upstream moderation stopped generation.
+    ContentFilter,
+    /// No usable final answer or finish marker.
+    Incomplete,
+    /// Unrecognized provider finish marker.
+    UnknownFinish,
+    /// Stream lost before transport termination.
+    TransportInterrupted,
+    /// One or more calls failed structural validation.
+    InvalidToolArguments,
+    /// Encoded local response exceeds the frame limit.
+    ResponseTooLarge,
+}
+
+impl ChatFailure {
+    const ALL: [Self; 7] = [
+        Self::MaxTokens,
+        Self::ContentFilter,
+        Self::Incomplete,
+        Self::UnknownFinish,
+        Self::TransportInterrupted,
+        Self::InvalidToolArguments,
+        Self::ResponseTooLarge,
+    ];
+
+    /// Stable protocol code, never a provider string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxTokens => "max_tokens",
+            Self::ContentFilter => "content_filter",
+            Self::Incomplete => "incomplete_generation",
+            Self::UnknownFinish => "unknown_finish_reason",
+            Self::TransportInterrupted => "transport_interrupted",
+            Self::InvalidToolArguments => "invalid_tool_arguments",
+            Self::ResponseTooLarge => "response_too_large",
+        }
+    }
+
+    /// Accept only known protocol codes from a daemon.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == code)
+    }
+}
+
 /// Unified typed domain error carrying explicit [`ErrorKind`] classification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SolenError {
+    /// Chat failure independent of fallback delivery.
+    #[error("chat failed: {}", .0.as_str())]
+    Chat(ChatFailure),
     /// Retryable upstream or transport error.
     #[error("transient failure in {component}: {detail}")]
     Transient {
@@ -149,6 +203,15 @@ impl From<ChatRejection> for SolenError {
 }
 
 impl SolenError {
+    /// Original typed cause, not the delivery status of any fallback.
+    #[must_use]
+    pub const fn chat_failure(&self) -> Option<ChatFailure> {
+        if let Self::Chat(reason) = self {
+            Some(*reason)
+        } else {
+            None
+        }
+    }
     /// Only expose known request codes, never arbitrary provider or storage details.
     #[must_use]
     pub fn chat_rejection(&self) -> Option<ChatRejection> {
@@ -171,8 +234,10 @@ impl SolenError {
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::Transient { .. } => ErrorKind::Transient,
-            Self::Permanent { .. } => ErrorKind::Permanent,
+            Self::Chat(ChatFailure::TransportInterrupted) | Self::Transient { .. } => {
+                ErrorKind::Transient
+            }
+            Self::Chat(_) | Self::Permanent { .. } => ErrorKind::Permanent,
             Self::PolicyDenied { .. } => ErrorKind::PolicyDenied,
             Self::Timeout { .. } => ErrorKind::Timeout,
             Self::Cancelled { .. } => ErrorKind::Cancelled,

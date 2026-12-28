@@ -695,9 +695,14 @@ async fn execute_single_chat_turn(
             format!("delivery_incomplete ({})", status.as_str()),
         )),
         TurnOutcome::Replied { reply_text, .. } => Ok(reply_text),
-        TurnOutcome::RepliedSafeError { .. } => {
-            Err(CliError::ChatTurn("safe_error_delivered".into()))
-        }
+        TurnOutcome::RepliedSafeError { reason, .. } => Err(CliError::ChatTurn(
+            reason
+                .map_or(
+                    "safe_error_delivered",
+                    solen_core::error::ChatFailure::as_str,
+                )
+                .into(),
+        )),
         TurnOutcome::SafeErrorDeliveryFailed { .. } => {
             Err(CliError::ChatTurn("safe_error_delivery_failed".into()))
         }

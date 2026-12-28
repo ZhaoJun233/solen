@@ -218,14 +218,11 @@ impl ConversationRepo for SqliteConversations {
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         self.db.set_muted(key, state)
     }
-    fn touch<'a>(
+    fn commit_turn<'a>(
         &'a self,
-        key: &'a ConversationKey,
-        channel: ChannelKind,
-        title: String,
-        now: i64,
+        turn: solen_core::ports::TurnWrite<'a>,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
-        self.db.touch(key, channel, title, now)
+        self.db.commit_turn(turn)
     }
     fn has_platform_message<'a>(
         &'a self,

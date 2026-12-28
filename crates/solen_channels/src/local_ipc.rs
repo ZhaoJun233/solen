@@ -110,16 +110,77 @@ impl fmt::Display for LocalIpcClientError {
 
 impl std::error::Error for LocalIpcClientError {}
 
-fn encode_frame<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, LocalIpcWireError> {
-    let body =
-        serde_json::to_vec(value).map_err(|err| LocalIpcWireError::Encode(err.to_string()))?;
-    if body.len() > limit {
-        return Err(LocalIpcWireError::TooLarge { limit });
+struct BoundedFrame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for BoundedFrame {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    let mut frame = Vec::with_capacity(body.len().saturating_add(1));
-    frame.extend_from_slice(&body);
-    frame.push(b'\n');
-    Ok(frame)
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_frame<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, LocalIpcWireError> {
+    let mut frame = BoundedFrame {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut frame, value).map_err(|err| {
+        if err.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            LocalIpcWireError::TooLarge { limit }
+        } else {
+            LocalIpcWireError::Encode(err.to_string())
+        }
+    })?;
+    frame.bytes.push(b'\n');
+    Ok(frame.bytes)
+}
+
+/// Bind the server-generated trace to the reply, independent of client request IDs.
+#[must_use]
+pub fn reply_target(delivery_id: &str, trace_id: &str) -> String {
+    format!("local-uds-in-{delivery_id}:{trace_id}")
+}
+
+pub(crate) fn preflight_reply(
+    message: &solen_core::ports::OutboundMessage,
+) -> Result<(), solen_core::error::SolenError> {
+    use solen_core::error::{ChatFailure, SolenError};
+    use solen_core::ports::LocalIpcChatResponse;
+    let Some(target) = message
+        .reply_to_message_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("local-uds-in-"))
+    else {
+        return Ok(());
+    };
+    let invalid = || SolenError::Internal {
+        component: "local_ipc",
+        detail: "invalid reply envelope".into(),
+    };
+    let (_, trace) = target.split_once(':').ok_or_else(invalid)?;
+    let [solen_core::content::ContentBlock::Text { text }] = message.blocks.as_slice() else {
+        return Err(invalid());
+    };
+    if text.len() > LOCAL_IPC_MAX_RESPONSE_BYTES {
+        return Err(SolenError::Chat(ChatFailure::ResponseTooLarge));
+    }
+    let response = LocalIpcResponse::Chat(LocalIpcChatResponse::replied(text, trace));
+    encode_response_frame(&response)
+        .map(|_| ())
+        .map_err(|error| match error {
+            LocalIpcWireError::TooLarge { .. } => SolenError::Chat(ChatFailure::ResponseTooLarge),
+            LocalIpcWireError::Encode(_) | LocalIpcWireError::InvalidJson => invalid(),
+        })
 }
 
 /// Encodes one [`LocalIpcRequest`] as a bounded newline-terminated frame.
@@ -269,6 +330,33 @@ mod tests {
         LocalIpcRequest, LocalIpcResponse,
     };
     use tokio::io::AsyncWriteExt as _;
+
+    #[test]
+    fn reply_preflight_includes_escaping_and_trace_but_not_delimiter() {
+        use solen_core::content::ContentBlock;
+        use solen_core::ports::{LOCAL_IPC_MAX_RESPONSE_BYTES, OutboundMessage};
+        let trace = "uds-10001-1";
+        let empty = LocalIpcResponse::Chat(LocalIpcChatResponse::replied("", trace));
+        let body = serde_json::to_vec(&empty).unwrap();
+        let room = LOCAL_IPC_MAX_RESPONSE_BYTES.saturating_sub(body.len());
+        let mut reply = OutboundMessage {
+            conversation_key: solen_core::channel::ConversationKey::parse("local:cli").unwrap(),
+            reply_to_message_id: Some(super::reply_target("fixture", trace)),
+            blocks: vec![ContentBlock::Text {
+                text: "a".repeat(room),
+            }],
+        };
+        super::preflight_reply(&reply).unwrap();
+        reply.blocks = vec![ContentBlock::Text {
+            text: format!("{}\"", "a".repeat(room.saturating_sub(1))),
+        }];
+        assert_eq!(
+            super::preflight_reply(&reply).unwrap_err().chat_failure(),
+            Some(solen_core::error::ChatFailure::ResponseTooLarge)
+        );
+        reply.reply_to_message_id = None;
+        super::preflight_reply(&reply).unwrap();
+    }
 
     fn chat_request(text: impl Into<String>) -> LocalIpcRequest {
         LocalIpcRequest::Chat(LocalIpcChatRequest {

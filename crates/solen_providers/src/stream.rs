@@ -109,7 +109,7 @@ pub(crate) fn build_http_request(
 ///
 /// # Errors
 /// Returns [`SolenError::Timeout`] when first-byte or read-idle waits exceed the endpoint phase
-/// timeout, a `Transient` error with component `llm_provider` when the stream ends before its
+/// timeout, a retryable `TransportInterrupted` failure when the stream ends before its
 /// protocol terminal marker, [`SolenError::Cancelled`] on cancellation, and classified
 /// transport/HTTP/stream errors.
 pub(crate) async fn dispatch_and_stream(
@@ -181,7 +181,9 @@ async fn read_sse_stream(
     let mut pending_prefix = true;
     while let Some(chunk) = await_phase(response.chunk(), read_idle_timeout, targets.cancel)
         .await?
-        .map_err(|err| classify_transport_error(&provider_id, &err))?
+        .map_err(|_read_error| {
+            SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
+        })?
     {
         // Some gateways omit or mislabel Content-Type on a single JSON response.
         if pending_prefix && let Some(first) = chunk.iter().find(|byte| !byte.is_ascii_whitespace())
@@ -212,12 +214,9 @@ async fn read_sse_stream(
         forward_events(events, &targets);
     }
     if !acc.is_terminated() {
-        return Err(SolenError::Transient {
-            component: TIMEOUT_COMPONENT,
-            detail: format!(
-                "provider '{provider_id}' SSE stream ended before protocol terminal marker"
-            ),
-        });
+        return Err(SolenError::Chat(
+            solen_core::error::ChatFailure::TransportInterrupted,
+        ));
     }
     let usage_tokens = acc.complete_usage_total();
     let final_events = acc.finish_events();

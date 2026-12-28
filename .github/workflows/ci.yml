@@ -110,6 +110,19 @@ jobs:
           fi
           cargo clippy --workspace --all-targets --locked --offline "${cargo_flags[@]}" -- -D warnings
           cargo test --workspace --locked --offline "${cargo_flags[@]}"
+      - name: Verify synthetic APIs are absent from ordinary builds
+        env:
+          MATRIX_FLAGS: ${{ matrix.flags }}
+        run: |
+          set -euo pipefail
+          read -r -a cargo_flags <<< "$MATRIX_FLAGS"
+          python3 -B scripts/check-channel-features.py "${cargo_flags[@]}"
+      - name: Exercise isolated channel integration suites
+        if: matrix.variant == 'default'
+        run: |
+          set -euo pipefail
+          cargo test -p solen_server --features test-support --test e2e_phase3b_feishu --test e2e_phase3b_qq_official --locked --offline 2>&1 | tee channel-tests.log
+          python3 -B scripts/check-channel-features.py --results channel-tests.log
 
   rust-windows:
     name: Windows Rust Clippy, Tests & Script Guards (default)

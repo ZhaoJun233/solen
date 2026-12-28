@@ -151,7 +151,7 @@ fn multi_round_tool_wire_encoding_gemini() {
 }
 
 #[test]
-fn stream_accumulator_normalizes_non_object_json_tool_arguments_to_empty_object() {
+fn stream_accumulator_rejects_non_object_json_tool_arguments() {
     use super::StreamAccumulator;
     use crate::sse::SseFrame;
 
@@ -182,13 +182,13 @@ fn stream_accumulator_normalizes_non_object_json_tool_arguments_to_empty_object(
             .to_string(),
         };
         acc.consume_frame(&frame).expect("consume frame");
-        let resp = acc.into_response();
-        assert_eq!(resp.tool_calls.len(), 1);
-        let tc = resp.tool_calls.first().expect("tool call");
-        assert!(
-            tc.arguments.is_object(),
-            "expected empty object for raw_args={raw_args}, got {:?}",
-            tc.arguments
+        let generation = acc.into_generation();
+        assert_eq!(generation.response.tool_calls.len(), 1);
+        assert_eq!(
+            generation.into_complete(),
+            Err(solen_core::error::SolenError::Chat(
+                solen_core::error::ChatFailure::InvalidToolArguments
+            ))
         );
     }
 }

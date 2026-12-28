@@ -351,11 +351,9 @@ async fn b3_truncated_sse_after_visible_delta_errors_and_never_fails_over() {
         .expect_err("EOF before protocol terminal marker must be an explicit error");
     assert!(matches!(
         err,
-        SolenError::Transient {
-            component: "llm_provider",
-            ..
-        }
+        SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
     ));
+    assert!(err.is_retryable());
     assert_eq!(sink.text_deltas(), vec!["partial ".to_owned()]);
     assert_eq!(sink.done_count(), 0);
     assert_eq!(fallback_calls.load(Ordering::Acquire), 0);

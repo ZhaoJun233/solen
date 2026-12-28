@@ -459,13 +459,11 @@ async fn b3_truncated_sse_errors_without_fake_done_and_partial_usage_stays_unres
     let err = truncated
         .result
         .expect_err("EOF without terminal marker must be an explicit error");
-    assert!(matches!(
+    assert_eq!(
         err,
-        SolenError::Transient {
-            component: "llm_provider",
-            ..
-        }
-    ));
+        SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
+    );
+    assert!(err.is_retryable());
     assert_eq!(truncated.deltas, vec!["partial ".to_owned()]);
     assert_eq!(truncated.done_count, 0, "truncation must never fake Done");
     assert_eq!(truncated.snapshot.unsettled_attempts, 1);

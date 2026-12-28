@@ -32,19 +32,15 @@ pub(super) async fn finalize_turn(
     {
         return Ok(TurnOutcome::Cancelled);
     }
-    let muted = match load_conversation_cancellable(shared, &inbound.conversation_key, cancel).await
-    {
-        Ok(record) => record.is_some_and(|item| item.muted),
-        Err(err) if err.kind() == ErrorKind::Cancelled => {
-            return Ok(TurnOutcome::Cancelled);
-        }
-        Err(err) => return Err(err),
-    };
-    let observation = if muted {
-        MuteObservation::Muted
-    } else {
-        MuteObservation::Active
-    };
+    let observation =
+        match load_conversation_cancellable(shared, &inbound.conversation_key, cancel).await {
+            Ok(Some(record)) if record.muted => MuteObservation::Muted,
+            Ok(_) => MuteObservation::Active,
+            Err(err) if err.kind() == ErrorKind::Cancelled => {
+                return Ok(TurnOutcome::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
     if let Some(outcome) = MuteCheckpoint::PreDelivery
         .observe(observation)
         .suppressed_pacing()
@@ -97,6 +93,7 @@ pub(super) async fn finalize_turn(
             let safe_message = format!("{message} [trace: {trace_id}]");
             match deliver_outbound(shared, inbound, &safe_message, cancel).await {
                 Ok(receipt) if receipt.is_fully_delivered() => Ok(TurnOutcome::RepliedSafeError {
+                    reason: err.chat_failure(),
                     safe_message,
                     trace_id,
                 }),
@@ -130,10 +127,7 @@ pub(super) async fn finalize_turn(
 
 fn final_reply(response: LlmResponse) -> Result<LlmResponse, SolenError> {
     if response.text.trim().is_empty() || !response.tool_calls.is_empty() {
-        return Err(SolenError::Permanent {
-            component: "generation",
-            detail: "no final assistant reply".to_owned(),
-        });
+        return Err(SolenError::Chat(solen_core::error::ChatFailure::Incomplete));
     }
     Ok(response)
 }
@@ -180,16 +174,7 @@ async fn persist_completed_turn(
     outbound_msg_id: Option<String>,
 ) -> Result<(), SolenError> {
     let commit_unix = read_now_unix(&*shared.ports.time_source);
-    shared
-        .ports
-        .conversations
-        .touch(
-            &inbound.conversation_key,
-            inbound.channel,
-            redact_text_shape(inbound.conversation_key.as_str()),
-            commit_unix,
-        )
-        .await?;
+    let mut messages = Vec::with_capacity(batch.len().saturating_add(1));
 
     for item in batch {
         let user_content = extract_query_text(&item.inbound.blocks);
@@ -204,29 +189,33 @@ async fn persist_completed_turn(
             is_self: false,
             created_unix: commit_unix,
         };
-        let _user_row_id = shared.ports.conversations.append_message(&user_msg).await?;
+        messages.push(user_msg);
     }
 
-    if reply_text.is_empty() {
-        return Ok(());
+    if !reply_text.is_empty() {
+        messages.push(StoredMessage {
+            id: 0,
+            conversation_key: inbound.conversation_key.clone(),
+            platform_msg_id: outbound_msg_id,
+            sender_id: "solen".to_owned(),
+            sender_name: "Solen".to_owned(),
+            role: "assistant".to_owned(),
+            content: reply_text.to_owned(),
+            is_self: true,
+            created_unix: commit_unix,
+        });
     }
-    let assistant_msg = StoredMessage {
-        id: 0,
-        conversation_key: inbound.conversation_key.clone(),
-        platform_msg_id: outbound_msg_id,
-        sender_id: "solen".to_owned(),
-        sender_name: "Solen".to_owned(),
-        role: "assistant".to_owned(),
-        content: reply_text.to_owned(),
-        is_self: true,
-        created_unix: commit_unix,
-    };
-    let _bot_row_id = shared
+    shared
         .ports
         .conversations
-        .append_message(&assistant_msg)
-        .await?;
-    Ok(())
+        .commit_turn(solen_core::ports::TurnWrite {
+            key: &inbound.conversation_key,
+            channel: inbound.channel,
+            title: redact_text_shape(inbound.conversation_key.as_str()),
+            now: commit_unix,
+            messages,
+        })
+        .await
 }
 
 struct InflightSummaryGuard {

@@ -4,7 +4,7 @@ use aster_forge_db::transaction::{
 };
 use aster_forge_db::{DatabaseErrorKind, DbError};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-use solen_core::channel::{ChannelKind, ConversationKey};
+use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
 use solen_core::ports::{
     BoxFuture, ConversationListQuery, ConversationPage, ConversationPatch, ConversationRecord,
@@ -17,6 +17,67 @@ use super::revisions::{
     PolicyRevisionTarget,
 };
 use super::{SolenStorage, driver_db_err, map_db_err, map_sea_err, opt_str_value};
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_assistant_insert_rolls_back_activity_and_input() {
+    use solen_core::channel::ChannelKind;
+    use solen_core::ports::TurnWrite;
+    let root = tempfile::tempdir().unwrap();
+    let storage = SolenStorage::open_with_options(
+        &solen_core::config::StorageConfig {
+            data_dir: root.path().to_path_buf(),
+        },
+        std::sync::Arc::new(aster_forge_utils::time::SystemClock),
+        crate::StorageOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    let fail_reply = "CREATE TRIGGER fail_reply BEFORE INSERT ON messages \
+                      WHEN NEW.role = 'assistant' BEGIN SELECT RAISE(ABORT, 'fixture'); END";
+    storage
+        .handles
+        .writer()
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            fail_reply.to_owned(),
+        ))
+        .await
+        .unwrap();
+    let key = ConversationKey::parse("local:cli").unwrap();
+    let row = |role: &str| StoredMessage {
+        id: 0,
+        conversation_key: key.clone(),
+        platform_msg_id: None,
+        sender_id: "fixture".into(),
+        sender_name: "fixture".into(),
+        role: role.into(),
+        content: "fixture".into(),
+        is_self: role == "assistant",
+        created_unix: 1,
+    };
+    let turn = || TurnWrite {
+        key: &key,
+        channel: ChannelKind::Local,
+        title: "fixture".into(),
+        now: 1,
+        messages: vec![row("user"), row("assistant")],
+    };
+    assert!(storage.commit_turn(turn()).await.is_err());
+    assert!(storage.get(&key).await.unwrap().is_none());
+    assert!(storage.recent_messages(&key, 2).await.unwrap().is_empty());
+    storage
+        .handles
+        .writer()
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "DROP TRIGGER fail_reply".to_owned(),
+        ))
+        .await
+        .unwrap();
+    storage.commit_turn(turn()).await.unwrap();
+    assert_eq!(storage.recent_messages(&key, 2).await.unwrap().len(), 2);
+}
 
 impl ConversationRepo for SolenStorage {
     fn list_conversations<'a>(
@@ -171,16 +232,22 @@ impl ConversationRepo for SolenStorage {
         })
     }
 
-    fn touch<'a>(
+    fn commit_turn<'a>(
         &'a self,
-        key: &'a ConversationKey,
-        channel: ChannelKind,
-        title: String,
-        now: i64,
+        turn: solen_core::ports::TurnWrite<'a>,
     ) -> BoxFuture<'a, Result<(), SolenError>> {
         Box::pin(async move {
             self.ensure_open()?;
-            if !key.matches_channel_trust_domain(channel) {
+            let solen_core::ports::TurnWrite {
+                key,
+                channel,
+                title,
+                now,
+                messages,
+            } = turn;
+            if !key.matches_channel_trust_domain(channel)
+                || messages.iter().any(|row| &row.conversation_key != key)
+            {
                 return Err(SolenError::PolicyDenied {
                     component: "storage",
                     reason: "conversation_key_trust_domain_mismatch",
@@ -202,6 +269,7 @@ impl ConversationRepo for SolenStorage {
                 move |Attempt { txn, effects, .. }| {
                     let query_key = query_key.clone();
                     let query_title = query_title.clone();
+                    let messages = messages.clone();
                     Box::pin(async move {
                         txn.execute_raw(Statement::from_sql_and_values(
                             DatabaseBackend::Sqlite,
@@ -216,6 +284,9 @@ impl ConversationRepo for SolenStorage {
                         ))
                         .await
                         .map_err(driver_db_err)?;
+                        for message in messages {
+                            insert_message(txn, message).await?;
+                        }
                         effects.complete_attempt(PolicyCommitChange::Changed);
                         Ok::<(), PolicyMutationError>(())
                     })
@@ -259,37 +330,7 @@ impl ConversationRepo for SolenStorage {
                 &RetryConfig::deadlock(),
                 |Attempt { txn, .. }| {
                     let message = message.clone();
-                    Box::pin(async move {
-                        let is_self_int: i64 = i64::from(message.is_self);
-                        let row = txn
-                            .query_one_raw(Statement::from_sql_and_values(
-                                DatabaseBackend::Sqlite,
-                                "INSERT INTO messages \
-                                 (conversation_key, platform_msg_id, sender_id, sender_name, role, content, is_self, created_unix) \
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-                                 RETURNING id",
-                                vec![
-                                    message.conversation_key.as_str().into(),
-                                    opt_str_value(message.platform_msg_id),
-                                    message.sender_id.into(),
-                                    message.sender_name.into(),
-                                    message.role.into(),
-                                    message.content.into(),
-                                    is_self_int.into(),
-                                    message.created_unix.into(),
-                                ],
-                            ))
-                            .await
-                            .map_err(driver_db_err)?;
-                        let Some(row) = row else {
-                            return Err(DbError::Inferred {
-                                kind: DatabaseErrorKind::IntegrityConstraint,
-                                what: "insert message returned no id",
-                            });
-                        };
-                        let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
-                        Ok::<i64, DbError>(id)
-                    })
+                    Box::pin(async move { insert_message(txn, message).await })
                 },
                 DbError::is_retryable,
             )
@@ -417,4 +458,38 @@ fn decode_message_row(row: &sea_orm::QueryResult) -> Result<StoredMessage, Solen
         is_self: is_self_int != 0,
         created_unix,
     })
+}
+
+async fn insert_message(
+    txn: &sea_orm::DatabaseTransaction,
+    message: StoredMessage,
+) -> Result<i64, DbError> {
+    let is_self_int: i64 = i64::from(message.is_self);
+    let row = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO messages \
+             (conversation_key, platform_msg_id, sender_id, sender_name, role, content, is_self, created_unix) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            vec![
+                message.conversation_key.as_str().into(),
+                opt_str_value(message.platform_msg_id),
+                message.sender_id.into(),
+                message.sender_name.into(),
+                message.role.into(),
+                message.content.into(),
+                is_self_int.into(),
+                message.created_unix.into(),
+            ],
+        ))
+        .await
+        .map_err(driver_db_err)?;
+    let Some(row) = row else {
+        return Err(DbError::Inferred {
+            kind: DatabaseErrorKind::IntegrityConstraint,
+            what: "insert message returned no id",
+        });
+    };
+    let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
+    Ok::<i64, DbError>(id)
 }

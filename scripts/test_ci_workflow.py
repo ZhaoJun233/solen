@@ -454,6 +454,18 @@ class WorkflowContracts(unittest.TestCase):
             self.assertEqual(cache['with']['save-if'], condition)
             self.assertNotIn('key', cache['with'])
 
+    def test_channel_suites_are_separate_from_ordinary_graphs(self):
+        job = self.ci['rust']
+        for entry in job['strategy']['matrix']['include']:
+            self.assertNotIn('test-support', entry['flags'])
+        probe, = [s for s in job['steps'] if 'check-channel-features.py "${cargo_flags[@]}"' in s.get('run', '')]
+        self.assertNotIn('if', probe)
+        self.assertEqual(probe['env']['MATRIX_FLAGS'], '${{ matrix.flags }}')
+        suite, = [s for s in job['steps'] if 'test-support' in s.get('run', '')]
+        self.assertEqual(suite['if'], "matrix.variant == 'default'")
+        self.assertIn('cargo test -p solen_server --features test-support --test e2e_phase3b_feishu --test e2e_phase3b_qq_official --locked', suite['run'])
+        self.assertIn('check-channel-features.py --results channel-tests.log', suite['run'])
+
     def test_windows_default_and_symlink_preflight(self):
         job = self.ci['rust-windows']
         self.assertEqual(job['name'], 'Windows Rust Clippy, Tests & Script Guards (default)')

@@ -86,15 +86,6 @@ pub fn encode_request(
     }
 }
 
-fn normalize_tool_arguments_object(val: Value) -> Value {
-    match val {
-        Value::Object(map) => Value::Object(map),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
-            Value::Object(serde_json::Map::new())
-        }
-    }
-}
-
 fn tool_arguments_as_object(val: &Value) -> Value {
     match val {
         Value::Object(_) => val.clone(),
@@ -223,7 +214,13 @@ impl StreamAccumulator {
         use ProviderProtocol::{Anthropic, Gemini, OpenAiCompatible};
         let finish = match (self.kind, self.terminal.finish_reason()) {
             (_, None) => GenerationFinish::Incomplete,
-            (Gemini, Some("STOP")) if self.malformed_call => GenerationFinish::Incomplete,
+            (Gemini, Some("STOP"))
+            | (OpenAiCompatible, Some("tool_calls"))
+            | (Anthropic, Some("tool_use"))
+                if self.malformed_call =>
+            {
+                GenerationFinish::InvalidToolArguments
+            }
             (Gemini, Some("STOP")) if !self.tool_calls.is_empty() => GenerationFinish::ToolCalls,
             (OpenAiCompatible, Some("stop"))
             | (Anthropic, Some("end_turn" | "stop_sequence"))
@@ -251,15 +248,23 @@ impl StreamAccumulator {
             ) => GenerationFinish::ContentFilter,
             _ => GenerationFinish::Unknown,
         };
-        LlmGeneration {
-            response: self.into_response(),
-            finish,
-        }
+        let (response, malformed) = self.assemble();
+        let finish = if malformed && finish == GenerationFinish::ToolCalls {
+            GenerationFinish::InvalidToolArguments
+        } else {
+            finish
+        };
+        LlmGeneration { response, finish }
     }
 
     /// Consumes the accumulator and returns the assembled [`LlmResponse`].
     #[must_use]
     pub fn into_response(self) -> LlmResponse {
+        self.assemble().0
+    }
+
+    fn assemble(self) -> (LlmResponse, bool) {
+        let mut malformed = self.malformed_call;
         let mut calls = Vec::with_capacity(self.tool_calls.len());
         for (idx, pending) in self.tool_calls {
             let call_id = if pending.call_id.is_empty() {
@@ -267,22 +272,30 @@ impl StreamAccumulator {
             } else {
                 pending.call_id
             };
-            let parsed = serde_json::from_str::<Value>(&pending.arguments_raw)
-                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-            let arguments = normalize_tool_arguments_object(parsed);
+            let arguments = if pending.arguments_raw.is_empty() {
+                Value::Object(serde_json::Map::new())
+            } else if let Ok(value) = serde_json::from_str::<Value>(&pending.arguments_raw) {
+                value
+            } else {
+                malformed = true;
+                Value::Null
+            };
             calls.push(LlmToolCall {
                 call_id,
                 tool_name: pending.tool_name,
                 arguments,
             });
         }
-        LlmResponse {
-            provider_id: self.provider_id,
-            model: self.model,
-            text: self.text,
-            tool_calls: calls,
-            usage: self.usage.snapshot(),
-        }
+        (
+            LlmResponse {
+                provider_id: self.provider_id,
+                model: self.model,
+                text: self.text,
+                tool_calls: calls,
+                usage: self.usage.snapshot(),
+            },
+            malformed,
+        )
     }
 
     fn emit_done_once(&mut self) -> Vec<LlmStreamEvent> {

@@ -293,6 +293,7 @@ async fn turn_timeout_returns_timeout_safe_fallback_not_cancellation() {
         TurnOutcome::RepliedSafeError {
             safe_message,
             trace_id,
+            ..
         } => {
             assert!(trace_id.starts_with("tr-"));
             assert!(safe_message.to_ascii_lowercase().contains("too long"));

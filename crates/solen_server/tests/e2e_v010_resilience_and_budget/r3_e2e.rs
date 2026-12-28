@@ -773,16 +773,12 @@ async fn assert_foreign_done_rejected(kind: ProviderProtocol) {
         .complete_stream(&text_request(), Some(&sink), None)
         .await
         .expect_err("foreign [DONE] must be rejected as truncation");
-    assert!(
-        matches!(
-            &err,
-            SolenError::Transient {
-                component: "llm_provider",
-                ..
-            }
-        ),
-        "{kind:?}: unexpected error: {err:?}"
+    assert_eq!(
+        err,
+        SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted),
+        "{kind:?}"
     );
+    assert!(err.is_retryable());
     assert_eq!(err.kind(), ErrorKind::Transient);
     assert_eq!(
         sink.done_count(),

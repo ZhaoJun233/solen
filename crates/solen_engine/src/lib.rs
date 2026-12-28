@@ -485,29 +485,30 @@ mod tests {
                 Ok(())
             })
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            key: &'a ConversationKey,
-            channel: ChannelKind,
-            title: String,
-            now: i64,
+            turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             Box::pin(async move {
+                let key = turn.key;
+                for message in turn.messages {
+                    self.append_message(&message).await?;
+                }
                 self.convs
                     .lock()
                     .expect("lock")
                     .entry(key.as_str().to_owned())
                     .or_insert_with(|| ConversationRecord {
                         conversation_key: key.clone(),
-                        channel_kind: channel,
-                        title_masked: title,
+                        channel_kind: turn.channel,
+                        title_masked: turn.title,
                         persona_id: None,
                         model_override: None,
                         pacing_json: None,
                         muted: false,
-                        last_active_unix: now,
+                        last_active_unix: turn.now,
                     })
-                    .last_active_unix = now;
+                    .last_active_unix = turn.now;
                 self.bump_policy_epoch(key.as_str());
                 Ok(())
             })
@@ -1276,6 +1277,7 @@ mod tests {
             TurnOutcome::RepliedSafeError {
                 safe_message,
                 trace_id,
+                ..
             } => {
                 assert!(trace_id.starts_with("tr-"));
                 assert!(safe_message.contains(&trace_id));
@@ -2387,12 +2389,9 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             Box::pin(async { Ok(()) })
         }
-        fn touch<'a>(
+        fn commit_turn<'a>(
             &'a self,
-            _key: &'a ConversationKey,
-            _channel: ChannelKind,
-            _title: String,
-            _now: i64,
+            _turn: solen_core::ports::TurnWrite<'a>,
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             Box::pin(async { Ok(()) })
         }
