@@ -15,6 +15,8 @@ IMPORTS = {
 
 
 def check_results(log):
+    # Cargo can force ANSI styling even when CI pipes output through tee.
+    log = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', log)
     sections = re.split(r'(?m)^\s*Running tests[/\\](\w+)\.rs\s', log)
     for target, minimum in [('e2e_phase3b_feishu', 9), ('e2e_phase3b_qq_official', 7)]:
         reports = [body for name, body in zip(sections[1::2], sections[2::2]) if name == target]
