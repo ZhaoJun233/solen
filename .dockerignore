@@ -11,6 +11,10 @@
 !crates/solen_control/tests/
 !crates/solen_control/tests/build_support/
 !crates/solen_control/tests/build_support/web_manifest.rs
+# Cargo resolves explicit test targets even for --bin builds.
+!crates/solen_server/tests/
+!crates/solen_server/tests/e2e_phase3b_feishu.rs
+!crates/solen_server/tests/e2e_phase3b_qq_official.rs
 !assets/
 !assets/brand/
 !assets/brand/*.svg
