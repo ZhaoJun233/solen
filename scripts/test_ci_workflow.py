@@ -518,7 +518,7 @@ class DependabotContract(unittest.TestCase):
         self.assertEqual(update['groups'], {'github-actions': {'patterns': ['*']}})
         self.assertEqual(update['open-pull-requests-limit'], '1')
         self.assertEqual(update['cooldown']['default-days'], '7')
-        self.assertEqual(update['schedule'], {'interval': 'weekly', 'day': 'monday',
+        self.assertEqual(update['schedule'], {'interval': 'monthly',
                                               'time': '09:00', 'timezone': 'Asia/Shanghai'})
         self.assertEqual(update['commit-message']['prefix'], 'chore(ci)')
 
