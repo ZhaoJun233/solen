@@ -7,6 +7,101 @@ use solen_core::ports::{GenerationFinish, LlmMessage, LlmRequest, LlmStreamEvent
 use super::{StreamAccumulator, encode_request};
 use crate::sse::SseFrame;
 
+#[test]
+fn business_end_rejects_late_content_before_merging_or_forwarding() {
+    use ProviderProtocol::{Anthropic, Gemini, OpenAiCompatible};
+    let frame = |data: &str| SseFrame {
+        event: None,
+        data: data.into(),
+    };
+    for (kind, ends, invalid) in [
+        (
+            OpenAiCompatible,
+            vec![r#"{"choices":[{"finish_reason":"stop"}]}"#, "[DONE]"],
+            vec![
+                json!({"choices":[{"delta":{"content":"late"}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}),
+                json!({"choices":[{"finish_reason":"length"}]}),
+            ],
+        ),
+        (
+            Anthropic,
+            vec![
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+            vec![
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}),
+                json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{}}),
+            ],
+        ),
+        (
+            Gemini,
+            vec![r#"{"candidates":[{"finishReason":"STOP"}]}"#],
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"late"}]}}]}),
+                json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"late"}}]}}]}),
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
+            ],
+        ),
+    ] {
+        for end in ends {
+            let mut acc = StreamAccumulator::new(kind, "mock".into(), "test".into());
+            acc.consume_frame(&frame(end)).unwrap();
+            for late in &invalid {
+                assert_eq!(
+                    acc.consume_frame(&frame(&late.to_string())),
+                    Err(SolenError::Chat(ChatFailure::Incomplete))
+                );
+            }
+            let response = acc.into_response();
+            assert!(response.text.is_empty() && response.tool_calls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn usage_trailers_do_not_reopen_business_content() {
+    use ProviderProtocol::{Anthropic, Gemini, OpenAiCompatible};
+    for (kind, frames) in [
+        (
+            OpenAiCompatible,
+            vec![
+                r#"{"choices":[{"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3}}"#,
+                "[DONE]",
+            ],
+        ),
+        (
+            Anthropic,
+            vec![
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                r#"{"type":"message_delta","usage":{"input_tokens":4,"output_tokens":3}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        ),
+        (
+            Gemini,
+            vec![
+                r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+                r#"{"usageMetadata":{"totalTokenCount":7}}"#,
+            ],
+        ),
+    ] {
+        let mut acc = StreamAccumulator::new(kind, "mock".into(), "test".into());
+        for data in frames {
+            acc.consume_frame(&SseFrame {
+                event: None,
+                data: data.into(),
+            })
+            .unwrap();
+        }
+        assert!(acc.is_terminated());
+        assert_eq!(acc.complete_usage_total(), Some(7));
+    }
+}
+
 fn gemini_parts(parts: &Value) -> SseFrame {
     SseFrame {
         event: None,
