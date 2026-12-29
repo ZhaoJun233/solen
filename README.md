@@ -19,7 +19,7 @@
 
 ---
 
-## Overview
+## Solen v0.1.0 overview
 
 **Solen** (枢联) is an independent personal Rust multi-channel Bot assistant engineered for low-memory (`~1 GiB RAM`) Linux hosts and personal self-hosting. The default distribution is a pure headless daemon (`solend`) plus its operator CLI (`solen`):
 
@@ -32,6 +32,8 @@
 
 ## Configuration
 
+- **Provider URLs**: Solen appends missing protocol paths to the path component of `base_url`, preserves query parameters and rejects `#fragment`. Gemini supports SSE only: use a path prefix to switch models. A full `/models/{model}:streamGenerateContent` endpoint fixes the model; the provider default and every route candidate using that endpoint must match. `:generateContent` and conflicting `alt` values are rejected.
+- **Time limits**: `engine.turn_budget_secs` (default `60`) limits each chat turn. Each background summary gets a separate deadline of the same duration once it acquires a concurrency slot. All segments, recompression and route attempts share that deadline; heartbeats do not extend it.
 - **Hard token limits** are off by default. Under `[budget]`, set `daily_token_budget` (UTC day) and `per_call_max_output_tokens` together. Add `per_turn_max_tokens` to cap cumulative usage across attempts in one turn.
 - **Feishu** accepts signed callbacks with `mode = "webhook"` (default). For an outbound WebSocket with no public callback route, set `mode = "long_connection"` under `[channels.feishu]`. The `ws_*` settings control timeouts, message sizes, heartbeats and reconnection.
 - **Inbound rate limits** apply separately to each sender in each conversation. Under `[engine]`, `rate_limit_burst = 10` allows a burst of ten messages and `rate_limit_refill_per_sec = 1` restores one slot per second.
@@ -55,7 +57,7 @@
 | **L2** | `solen_engine` | Pure Bot runtime (7-stage pipeline, per-conversation Actor/Mailbox, pacing, bounded memory) |
 | **L2** | `solen_control` | Axum `0.8` headless HTTP control plane (`/healthz`, `/readyz`, `/metrics`, platform webhooks, 18 operations / 13 paths, OpenAPI 3.1) plus opt-in `web-ui` static mount |
 | **L3** | `solen_server` | Daemon entrypoint binary (`solend`) wired to `AsterRuntime` |
-| **L3** | `solen_cli` | Operator CLI binary (`solen`: `config check`, `chat`, `secrets`, `backup`, `status`, read-only `migrate-from-botagent`) |
+| **L3** | `solen_cli` | Operator CLI binary (`solen`: `init`, `doctor`, `status`, `rbac`, `config check`, `chat`, `secrets`, `backup`, read-only `migrate-from-botagent`) |
 
 ## Quick Start (5 minutes, no compiler)
 
@@ -66,7 +68,7 @@ Both paths are **zero-build**: no Rust toolchain, Node, or local compilation. Ch
 | **A — Prebuilt static `musl` package** | Linux `x86_64` or `aarch64` | Headless `solend` + `solen` (static binaries, `config.example.toml`, README, licenses) |
 | **B — GHCR image + root `docker-compose.yml`** | Linux with Docker Engine + Compose v2 | Multi-arch headless image (`linux/amd64`, `linux/arm64`) |
 
-Default packages and images are **fully headless**. The optional `web-ui` console is a separate opt-in build (`--features web-ui`) that needs Node/Vite and is not part of either zero-build path — see [docs/web-ui.md](docs/web-ui.md). External LLM provider credentials are only needed for `solen chat`; the OneBot, Feishu, and QQ Official channels are disabled by default and require their own credentials (see [config.example.toml](config.example.toml)).
+Default packages and images are **fully headless**. The optional `web-ui` console is a separate opt-in build (`--features web-ui`) that needs Node/Vite and is not part of either zero-build path — see [docs/web-ui.md](docs/web-ui.md). External LLM credentials are needed for model-backed replies, not for setup or diagnostics; the OneBot, Feishu, and QQ Official channels are disabled by default and require their own credentials (see [config.example.toml](config.example.toml)).
 
 ### Path A — Prebuilt static musl package (Linux)
 

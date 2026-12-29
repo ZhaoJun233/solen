@@ -19,7 +19,7 @@
 
 ---
 
-## 项目概览
+## Solen v0.1.0 概览
 
 **Solen（枢联）** 是独立个人开源 Rust 项目（`ZhaoJun233/solen`），面向 `1 vCPU / ~1 GiB RAM` 自托管环境打造高内聚、低耦合的纯净 Bot 助手；默认分发形态为纯无头守护进程 `solend` 与运维 CLI `solen` 双二进制：
 
@@ -31,6 +31,8 @@
 
 ## 配置说明
 
+- **供应商地址**：Solen 在 `base_url` 的路径部分补齐协议路径，保留查询参数，拒绝 `#fragment`。Gemini 仅支持 SSE，如需切换模型请使用路径前缀。完整的 `/models/{model}:streamGenerateContent` 地址会锁定模型，供应商默认模型和使用该地址的所有路由候选模型都须与之匹配。单次生成地址 `:generateContent` 和冲突的 `alt` 值会被拒绝。
+- **运行时限**：`engine.turn_budget_secs`（默认 `60` 秒）限制单轮对话耗时。每次后台滚动摘要取得并发名额后独立计时，时长与单轮对话相同。所有分段、再压缩和路由尝试共用这段时间，心跳不会延长时限。
 - **令牌预算硬上限**默认关闭。在 `[budget]` 中同时设置 `daily_token_budget`（按 UTC 自然日计）和 `per_call_max_output_tokens`（单次调用输出上限）。还可设置 `per_turn_max_tokens`，限制一轮对话中多次尝试的累计用量。
 - **飞书**默认以 `mode = "webhook"` 接收签名回调。若无需公开回调地址，可在 `[channels.feishu]` 中设置 `mode = "long_connection"`，由守护进程主动建立 WebSocket 长连接。`ws_*` 参数控制超时、消息大小、心跳和重连。
 - **引擎入站限流**按会话和发送者分别计数。`[engine]` 默认设置 `rate_limit_burst = 10`，允许连续接收 10 条消息，`rate_limit_refill_per_sec = 1` 表示每秒恢复 1 条额度。
@@ -54,7 +56,7 @@
 | **L2** | `solen_engine` | 纯 Bot 运行时（7 阶段管线、会话级 Actor/Mailbox、节奏控制、有界记忆） |
 | **L2** | `solen_control` | Axum `0.8` 无头 HTTP 控制面（`/healthz`、`/readyz`、`/metrics`、平台回调、`18 操作 / 13 路径`、OpenAPI 3.1）与可选 `web-ui` 静态挂载 |
 | **L3** | `solen_server` | 接入 `AsterRuntime` 的守护进程入口二进制（`solend`） |
-| **L3** | `solen_cli` | 运维 CLI 二进制（`solen`：`config check`、`chat`、`secrets`、`backup`、`status`、只读 `migrate-from-botagent`） |
+| **L3** | `solen_cli` | 运维 CLI 二进制（`solen`：`init`、`doctor`、`status`、`rbac`、`config check`、`chat`、`secrets`、`backup`、只读 `migrate-from-botagent`） |
 
 ## 快速开始（5 分钟，零编译）
 
@@ -65,7 +67,7 @@
 | **路径 A — 预编译静态 `musl` 包** | Linux `x86_64` 或 `aarch64` | 无头 `solend` + `solen` 静态二进制（含 `config.example.toml`、README 与许可证） |
 | **路径 B — GHCR 镜像 + 根目录 `docker-compose.yml`** | Linux + Docker Engine 与 Compose v2 | 多架构无头镜像（`linux/amd64`、`linux/arm64`） |
 
-默认静态包与镜像均**完全无头**。可选 `web-ui` 控制台是独立的显式 opt-in 构建（`--features web-ui`），需要 Node/Vite，不属于上述两条零编译路径——详见 [docs/web-ui.md](docs/web-ui.md)。外部 LLM 模型凭据仅在 `solen chat` 时需要；OneBot、飞书与 QQ 官方三通道默认关闭，启用时各自需要独立凭据（见 [config.example.toml](config.example.toml)）。
+默认静态包与镜像均**完全无头**。可选 `web-ui` 控制台是独立的显式 opt-in 构建（`--features web-ui`），需要 Node/Vite，不属于上述两条零编译路径——详见 [docs/web-ui.md](docs/web-ui.md)。调用外部 LLM 生成回复需要供应商凭据，初始化和诊断无需这些凭据；OneBot、飞书与 QQ 官方三通道默认关闭，启用时各自需要独立凭据（见 [config.example.toml](config.example.toml)）。
 
 ### 路径 A — 预编译静态 `musl` 包（Linux）
 
