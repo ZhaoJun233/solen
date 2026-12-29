@@ -31,8 +31,8 @@ RUN case "$SOLEN_CARGO_FLAGS" in ""|--no-default-features) ;; *) exit 1 ;; esac 
     install -d -o 65532 -g 65532 -m 0755 /rootfs/etc/solen
 
 FROM sources AS headless-builder
-# Keep both binaries and the unpacked arm64 runtime below the 50 MiB limit.
-RUN --network=none if [ "$TARGETARCH" = arm64 ]; then export CARGO_PROFILE_RELEASE_OPT_LEVEL=z; fi && \
+# Keep both binaries and the unpacked runtime below 50 MiB on both architectures.
+RUN --network=none CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
     cargo build --target "$(cat /build/rust-target)" \
     --offline --release --locked --bin solend --bin solen $SOLEN_CARGO_FLAGS && \
     install -d /out && \

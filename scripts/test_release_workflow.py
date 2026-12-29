@@ -538,7 +538,8 @@ class DockerfileMultiArch(unittest.TestCase):
         self.assertIn('cargo fetch --locked --target "$target"', sources)
         self.assertNotIn("cargo fetch --locked --target x86_64", sources)
         headless = self.stage("headless-builder")
-        self.assertIn('if [ "$TARGETARCH" = arm64 ]; then export CARGO_PROFILE_RELEASE_OPT_LEVEL=z; fi &&', headless)
+        self.assertIn('RUN --network=none CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --target',
+                      ' '.join(headless.replace('\\\n', ' ').split()))
         self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", self.stage("web-builder"))
         self.assertIn('cargo build --target "$(cat /build/rust-target)"', headless)
         self.assertIn("--bin solend --bin solen", headless)
