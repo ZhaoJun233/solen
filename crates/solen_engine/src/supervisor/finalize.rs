@@ -304,6 +304,7 @@ async fn maybe_spawn_summary_compaction(
     let llm = Arc::clone(&shared.ports.llm);
     let updated_unix = read_now_unix(&*shared.ports.time_source);
 
+    let task_budget = std::time::Duration::from_secs(shared.settings.turn_budget_secs);
     let context_token_budget = shared.settings.context_token_budget;
     let handle = tokio::spawn(
         async move {
@@ -319,7 +320,7 @@ async fn maybe_spawn_summary_compaction(
             let cancel_adapter = EngineCancelAdapter {
                 token: root_cancel.child_token(),
             };
-            compact_summary_with_state(
+            let compaction = compact_summary_with_state(
                 SummaryCompactionRequest {
                     key,
                     fallback_covered_until_id: 0,
@@ -337,8 +338,15 @@ async fn maybe_spawn_summary_compaction(
                     folds: &folds,
                     expected_clear_epoch,
                 },
-            )
-            .await;
+            );
+            // Queue time is free. All segments and route attempts share one permit deadline.
+            if tokio::time::timeout(task_budget, compaction).await.is_err() {
+                cancel_adapter.token.cancel();
+                aster_forge_logging::warn!(
+                    stage = "summary_task_deadline_exceeded",
+                    "rolling summary task timed out"
+                );
+            }
             drop(permit);
         }
         .with_current_dispatch(),

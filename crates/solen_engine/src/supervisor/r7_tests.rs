@@ -723,6 +723,68 @@ async fn append(repo: &InMemoryRepos, key: &ConversationKey, text: String) -> i6
 }
 
 #[tokio::test]
+async fn stalled_summary_releases_permit_and_registration_without_advancing_history() {
+    let repo = Arc::new(InMemoryRepos::default());
+    let model = Arc::new(Model {
+        pause: Some(2),
+        ..Model::default()
+    });
+    let sup = supervisor(
+        EngineSettings {
+            turn_budget_secs: 1,
+            summary_trigger_messages: 2,
+            summary_max_concurrency: 1,
+            ..Default::default()
+        },
+        &repo,
+        repo.clone(),
+        model.clone(),
+        repo.clone(),
+        None,
+    );
+    let msg = inbound("first");
+    let key = msg.conversation_key.clone();
+    let reply = sup.submit(msg, None, None).await.unwrap();
+    assert!(matches!(
+        reply.await.unwrap(),
+        Ok(TurnOutcome::Replied { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(5), model.reached.notified())
+        .await
+        .unwrap();
+    let permit = tokio::time::timeout(
+        Duration::from_secs(5),
+        sup.shared.summary_semaphore.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(repo.get_summary(&key).await.unwrap().is_none());
+    assert!(
+        !sup.shared
+            .summary_inflight
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+    );
+    drop(permit);
+    let reply = sup.submit(inbound("second"), None, None).await.unwrap();
+    assert!(matches!(
+        reply.await.unwrap(),
+        Ok(TurnOutcome::Replied { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while repo.get_summary(&key).await.unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(model.count(), 4);
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn clear_before_registration_between_segments_and_before_commit_invalidates_stale_work() {
     for (pause, length) in [(1, 40), (3, 12000), (9, 12000), (2, 40)] {
         let repo = Arc::new(InMemoryRepos::default());

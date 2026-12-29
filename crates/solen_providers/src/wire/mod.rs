@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use solen_core::config::ProviderProtocol;
 use solen_core::content::ContentBlock;
-use solen_core::error::SolenError;
+use solen_core::error::{ChatFailure, SolenError};
 use solen_core::ports::{
     GenerationFinish, LlmGeneration, LlmRequest, LlmResponse, LlmStreamEvent, LlmToolCall,
 };
@@ -163,6 +163,7 @@ impl StreamAccumulator {
     /// Processes a single SSE frame and returns all normalized [`LlmStreamEvent`]s produced.
     ///
     /// # Errors
+    /// Returns a non-retryable error for unexpected data after the business content ends.
     /// Returns [`SolenError::Transient`] or [`SolenError::Permanent`] if the upstream emits an error frame.
     pub fn consume_frame(&mut self, frame: &SseFrame) -> Result<Vec<LlmStreamEvent>, SolenError> {
         let trimmed = frame.data.trim();
@@ -182,10 +183,57 @@ impl StreamAccumulator {
                 component: "providers",
                 detail: "malformed SSE JSON frame from upstream provider".to_owned(),
             })?;
+        let frozen = self.is_terminated() || self.terminal.finish_reason().is_some();
+        // Freeze before merging deltas, but keep draining the stream for usage and UTF-8 checks.
+        if frozen && !self.allows_trailer(frame.event.as_deref(), &payload) {
+            return Err(SolenError::Chat(ChatFailure::Incomplete));
+        }
         match self.kind {
             ProviderProtocol::OpenAiCompatible => self.consume_openai(&payload),
             ProviderProtocol::Anthropic => self.consume_anthropic(frame.event.as_deref(), &payload),
             ProviderProtocol::Gemini => self.consume_gemini(&payload),
+        }
+    }
+
+    fn allows_trailer(&self, event: Option<&str>, payload: &Value) -> bool {
+        if payload.get("error").is_some() {
+            return false;
+        }
+        let empty = |key: &str| {
+            payload
+                .get(key)
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        };
+        match self.kind {
+            ProviderProtocol::OpenAiCompatible => {
+                empty("choices") && payload.get("usage").is_some_and(Value::is_object)
+            }
+            ProviderProtocol::Gemini => {
+                empty("candidates")
+                    && payload.get("usageMetadata").is_some_and(Value::is_object)
+                    && payload.pointer("/promptFeedback/blockReason").is_none()
+            }
+            ProviderProtocol::Anthropic => {
+                let declared = payload.get("type").and_then(Value::as_str);
+                if event.is_some() && declared.is_some() && event != declared {
+                    return false;
+                }
+                match event.or(declared) {
+                    Some("message_stop" | "ping") => payload.get("delta").is_none(),
+                    Some("message_delta") => {
+                        payload.get("usage").is_some_and(Value::is_object)
+                            && payload.get("delta").is_none_or(|delta| {
+                                delta.as_object().is_some_and(|fields| {
+                                    fields.iter().all(|(key, value)| {
+                                        matches!(key.as_str(), "stop_reason" | "stop_sequence")
+                                            && value.is_null()
+                                    })
+                                })
+                            })
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
