@@ -5,15 +5,18 @@ use solen_core::error::SolenError;
 
 use super::protocol::{OneBotApiResponse, json_scalar_to_string};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EnvelopeError {
     Failure(i64),
+    AsyncAccepted,
     Invalid(&'static str),
 }
 
 impl EnvelopeError {
-    pub(super) fn detail(&self, action: &str) -> String {
+    pub(super) fn detail(self, action: &str) -> String {
         match self {
             Self::Failure(code) => format!("onebot api '{action}' failed (retcode={code})"),
+            Self::AsyncAccepted => format!("onebot api '{action}' failed (retcode=1)"),
             Self::Invalid(reason) => format!("onebot api '{action}' invalid envelope: {reason}"),
         }
     }
@@ -46,27 +49,27 @@ pub(super) fn classify_response(
         }),
         // OneBot v11 async acceptance has no synchronous result payload.
         ("async", 1) if !data.is_null() => Err(Invalid("unexpected async data")),
-        ("async", 1) => Err(Failure(retcode)),
+        ("async", 1) => Err(EnvelopeError::AsyncAccepted),
         ("failed", code) if !matches!(code, 0 | 1) => Err(Failure(code)),
         _ => Err(Invalid("inconsistent status and retcode")),
     }
 }
 
-fn validate_onebot_api_envelope(
-    action: &str,
-    body: &Value,
-) -> Result<OneBotApiResponse, SolenError> {
-    let Some(obj) = body.as_object() else {
-        return Err(invalid_envelope(action, "envelope is not a JSON object"));
-    };
+pub(super) fn parse_onebot_http_response_classified(
+    _action: &str,
+    body: &[u8],
+) -> Result<OneBotApiResponse, EnvelopeError> {
+    use EnvelopeError::Invalid;
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|_err| Invalid("response body is not valid JSON"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or(Invalid("envelope is not a JSON object"))?;
     let echo = match obj.get("echo") {
         None => String::new(),
-        Some(value) => echo_token(value).ok_or_else(|| invalid_envelope(action, "invalid echo"))?,
+        Some(value) => echo_token(value).ok_or(Invalid("invalid echo"))?,
     };
-    classify_response(obj, &echo).map_err(|err| SolenError::Permanent {
-        component: "channels",
-        detail: err.detail(action),
-    })
+    classify_response(obj, &echo)
 }
 
 /// Parses and validates an HTTP API response body using the single Fail-Closed envelope rules.
@@ -77,16 +80,10 @@ pub fn parse_onebot_http_response(
     action: &str,
     body: &[u8],
 ) -> Result<OneBotApiResponse, SolenError> {
-    let parsed: Value = serde_json::from_slice(body)
-        .map_err(|_err| invalid_envelope(action, "response body is not valid JSON"))?;
-    validate_onebot_api_envelope(action, &parsed)
-}
-
-fn invalid_envelope(action: &str, reason: &'static str) -> SolenError {
-    SolenError::Permanent {
+    parse_onebot_http_response_classified(action, body).map_err(|err| SolenError::Permanent {
         component: "channels",
-        detail: EnvelopeError::Invalid(reason).detail(action),
-    }
+        detail: err.detail(action),
+    })
 }
 
 #[cfg(test)]
@@ -94,7 +91,7 @@ mod tests {
     use serde_json::json;
     use solen_core::error::ErrorKind;
 
-    use super::{parse_onebot_http_response, validate_onebot_api_envelope};
+    use super::parse_onebot_http_response;
 
     #[test]
     fn rejects_empty_malformed_and_missing_field_envelopes() {
@@ -116,8 +113,8 @@ mod tests {
             json!({"status": "ok", "retcode": 100}),
             json!({"status": "ok", "retcode": -1}),
         ] {
-            let err =
-                validate_onebot_api_envelope("send_group_msg", &value).expect_err("must reject");
+            let err = parse_onebot_http_response("send_group_msg", value.to_string().as_bytes())
+                .expect_err("must reject");
             assert_eq!(err.kind(), ErrorKind::Permanent);
         }
     }

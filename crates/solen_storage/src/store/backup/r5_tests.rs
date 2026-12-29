@@ -1,10 +1,10 @@
-use std::future::Future;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 
 use aster_forge_crypto::MasterKey;
 use aster_forge_db::ExecuteSql as _;
@@ -18,11 +18,10 @@ use super::snapshot::{
     DatabaseSignature, DatabaseSnapshot, SnapshotFloor, validate_backup_signature,
     validate_backup_snapshot,
 };
-use super::staging::STAGE_FILE_NAME;
-use super::verify_backup_integrity;
+use super::{PostVacuumHook, verify_backup_integrity};
 use crate::{MasterKeySource, SolenStorage, StorageError, StorageOpenOptions};
 
-const SEED_SQL: &str = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000) \
+const SEED_SQL: &str = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 256) \
      INSERT INTO meta(key, value, updated_unix) \
      SELECT 'synthetic-backup-r6-' || x, 'synthetic-value-' || x, 0 FROM cnt";
 
@@ -67,7 +66,11 @@ async fn execute(storage: &SolenStorage, sql: &'static str) {
         .expect("execute sql");
 }
 
-async fn insert_settled_attempt(storage: &SolenStorage, attempt_id: &str, actual_tokens: i64) {
+async fn insert_settled_attempt(
+    storage: &SolenStorage,
+    attempt_id: &str,
+    actual_tokens: i64,
+) -> Result<(), StorageError> {
     storage
         .writer()
         .execute_raw(Statement::from_sql_and_values(
@@ -80,7 +83,8 @@ async fn insert_settled_attempt(storage: &SolenStorage, attempt_id: &str, actual
             vec![attempt_id.to_owned().into(), actual_tokens.into()],
         ))
         .await
-        .expect("insert settled budget attempt");
+        .map_err(super::driver_op_error)?;
+    Ok(())
 }
 
 async fn read_file_snapshot(path: &Path) -> DatabaseSnapshot {
@@ -94,61 +98,22 @@ async fn read_file_snapshot(path: &Path) -> DatabaseSnapshot {
     snapshot
 }
 
-fn directory_entries(dir: &Path) -> Vec<String> {
-    let mut names = std::fs::read_dir(dir)
-        .expect("read dir")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>();
-    names.sort();
-    names
+enum Injection {
+    Stale {
+        bytes: Vec<u8>,
+        expected_vacuum_len: u64,
+    },
+    SettledCommit,
 }
 
-fn staging_dirs(parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = std::fs::read_dir(parent)
-        .expect("read parent")
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".solen-backup-stage"))
-        })
-        .collect::<Vec<_>>();
-    dirs.sort();
-    dirs
-}
-
-fn single_staging_dir(parent: &Path) -> PathBuf {
-    let mut dirs = staging_dirs(parent);
-    assert_eq!(dirs.len(), 1, "expected one staging dir in {parent:?}");
-    dirs.remove(0)
-}
-
-fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    future.as_mut().poll(&mut context)
-}
-
-fn assert_pending<F: Future>(future: &mut Pin<Box<F>>, label: &str) {
-    assert!(
-        matches!(poll_once(future), Poll::Pending),
-        "{label} backup future must reach Pending before publication"
-    );
-}
-
-async fn await_backup<F>(future: Pin<Box<F>>) -> Result<PathBuf, StorageError>
-where
-    F: Future<Output = Result<PathBuf, StorageError>>,
-{
-    tokio::time::timeout(Duration::from_mins(1), future)
-        .await
-        .expect("backup future timed out")
+fn report_timing(start: Instant, seed: Duration, backup: Duration) {
+    writeln!(
+        io::stderr().lock(),
+        "{} seed_rows={seed:?} backup_to={backup:?} total={:?}",
+        std::thread::current().name().expect("test name"),
+        start.elapsed()
+    )
+    .expect("report phase times");
 }
 
 fn overwrite_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -159,70 +124,147 @@ fn overwrite_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Drives the backup worker to a mid-`VACUUM INTO` pause, lets `SQLite`'s worker thread finish the
-/// copy while the runtime thread stays blocked, overwrites the staging file with `stale_bytes`,
-/// then resumes the worker so it fingerprints and verifies the stale artifact.
-async fn inject_stale_backup_during_vacuum(
+async fn prepare_injection(
+    storage: &SolenStorage,
+    injection: Injection,
+    deadline: Instant,
+    reached_rx: oneshot::Receiver<PathBuf>,
+    resume_tx: oneshot::Sender<()>,
+    writer: &mut Option<tokio::task::JoinHandle<io::Result<()>>>,
+) -> Result<(), StorageError> {
+    let stage_file = timeout_at(deadline, reached_rx)
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    match injection {
+        Injection::Stale {
+            bytes,
+            expected_vacuum_len,
+        } => {
+            let task = writer.insert(tokio::task::spawn_blocking(move || {
+                assert_eq!(
+                    std::fs::metadata(&stage_file).expect("stage meta").len(),
+                    expected_vacuum_len
+                );
+                overwrite_in_place(&stage_file, &bytes)
+            }));
+            let joined = timeout_at(deadline, task).await.map_err(io::Error::other)?;
+            *writer = None;
+            joined.map_err(io::Error::other)??;
+        }
+        Injection::SettledCommit => {
+            timeout_at(
+                deadline,
+                insert_settled_attempt(storage, "synthetic-concurrent-r6-1", 11),
+            )
+            .await
+            .map_err(io::Error::other)??;
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "post-vacuum deadline before resume",
+        )
+        .into());
+    }
+    resume_tx
+        .send(())
+        .map_err(|()| io::Error::other("post-vacuum worker closed"))?;
+    Ok(())
+}
+
+async fn backup_with_injection(
     storage: &SolenStorage,
     target: &Path,
-    stale_bytes: &[u8],
-    expected_vacuum_len: u64,
+    injection: Injection,
 ) -> Result<PathBuf, StorageError> {
-    let mut future = Box::pin(storage.backup_to(target));
-    assert_pending(&mut future, "stale-writeback");
-    let round_dir = target.parent().expect("target parent");
-    let stage_dir = single_staging_dir(round_dir);
-    let stage_file = stage_dir.join(STAGE_FILE_NAME);
-    let mut observed_partial = false;
-    for _ in 0..5_000_000 {
-        if let Ok(metadata) = std::fs::metadata(&stage_file) {
-            let len = metadata.len();
-            if len > 0 && len < expected_vacuum_len {
-                observed_partial = true;
-                break;
-            }
-            if len >= expected_vacuum_len {
-                break;
-            }
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        observed_partial,
-        "VACUUM INTO staging must be observed mid-write before write-back"
-    );
-    // Blocking this single-threaded runtime keeps the worker parked on its VACUUM await while
-    // SQLite's dedicated thread finishes writing the staging database.
+    let (reached, reached_rx) = oneshot::channel();
+    let (resume_tx, resume) = oneshot::channel();
+    let (worker_tx, inner_rx) = oneshot::channel();
+    let hook = PostVacuumHook {
+        reached,
+        resume,
+        worker: worker_tx,
+    };
+    let copy = storage.clone();
+    let path = target.to_owned();
     let deadline = Instant::now()
         .checked_add(Duration::from_mins(1))
         .expect("deadline fits");
-    loop {
-        let finished = directory_entries(&stage_dir) == vec![STAGE_FILE_NAME.to_owned()]
-            && std::fs::metadata(&stage_file)
-                .is_ok_and(|metadata| metadata.len() == expected_vacuum_len);
-        if finished {
-            break;
+    let mut worker = tokio::spawn(async move {
+        copy.backup_to_with_post_vacuum_hook(&path, Some(hook))
+            .await
+    });
+    let mut writer = None;
+    // Returning before send drops resume_tx, waking the worker even on a failed injection.
+    if let Err(err) = prepare_injection(
+        storage,
+        injection,
+        deadline,
+        reached_rx,
+        resume_tx,
+        &mut writer,
+    )
+    .await
+    {
+        // A started blocking write cannot be killed. Drain it outside the success budget.
+        let write_result = if let Some(task) = writer {
+            Some(task.await)
+        } else {
+            None
+        };
+        let outer = worker.await;
+        inner_rx
+            .await
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+        if let Some(result) = write_result {
+            result.map_err(io::Error::other)??;
         }
-        assert!(
-            Instant::now() < deadline,
-            "VACUUM INTO staging did not finish in time"
-        );
-        std::thread::sleep(Duration::from_millis(2));
+        outer
+            .map_err(io::Error::other)?
+            .expect_err("worker must reject a missing resume");
+        return Err(err);
     }
-    overwrite_in_place(&stage_file, stale_bytes).expect("overwrite staging with stale backup");
-    await_backup(future).await
+    // The inner handle is sent synchronously before reaching the hook.
+    let inner = inner_rx.await.map_err(io::Error::other)?;
+    let joined = match timeout_at(deadline, &mut worker).await {
+        Ok(result) => result,
+        Err(elapsed) => {
+            // Aborting the caller drops CancelOnDrop, not the detached SQLite task.
+            worker.abort();
+            let outer = worker.await;
+            inner.await.map_err(io::Error::other)?;
+            if let Err(join_error) = outer {
+                assert!(join_error.is_cancelled(), "{join_error}");
+            }
+            return Err(io::Error::other(elapsed).into());
+        }
+    };
+    inner.await.map_err(io::Error::other)?;
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "backup completion deadline").into());
+    }
+    joined.map_err(io::Error::other)?
 }
 
 #[tokio::test]
 async fn backup_to_rejects_stale_backup_with_same_size_meta_and_missing_settled_ledger() {
+    let start = Instant::now();
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let seed = Instant::now();
     seed_rows(&storage).await;
+    let seed = seed.elapsed();
     let backup_dir = TempDir::new().expect("backup dir");
     let backup_a = backup_dir.path().join("ledger-empty.db");
     storage.backup_to(&backup_a).await.expect("backup a");
-    insert_settled_attempt(&storage, "synthetic-attempt-r6-1", 17).await;
+    insert_settled_attempt(&storage, "synthetic-attempt-r6-1", 17)
+        .await
+        .expect("insert settled budget attempt");
     let backup_b = backup_dir.path().join("ledger-settled.db");
     storage.backup_to(&backup_b).await.expect("backup b");
     let bytes_a = std::fs::read(&backup_a).expect("read backup a");
@@ -257,8 +299,17 @@ async fn backup_to_rejects_stale_backup_with_same_size_meta_and_missing_settled_
     std::fs::create_dir(&attack_dir).expect("attack dir");
     let target = attack_dir.join("target.db");
     let expected_len = u64::try_from(bytes_b.len()).expect("length fits u64");
-    let outcome =
-        inject_stale_backup_during_vacuum(&storage, &target, &bytes_a, expected_len).await;
+    let backup = Instant::now();
+    let outcome = backup_with_injection(
+        &storage,
+        &target,
+        Injection::Stale {
+            bytes: bytes_a,
+            expected_vacuum_len: expected_len,
+        },
+    )
+    .await;
+    let backup = backup.elapsed();
     let error = outcome.expect_err("stale backup write-back must be rejected");
     assert!(
         matches!(error, StorageError::BackupIntegrity { .. }),
@@ -266,14 +317,18 @@ async fn backup_to_rejects_stale_backup_with_same_size_meta_and_missing_settled_
     );
     assert!(!target.exists(), "stale backup must never be published");
     storage.checkpoint_and_close().await.expect("close");
+    report_timing(start, seed, backup);
 }
 
 #[tokio::test]
 async fn backup_to_rejects_stale_backup_with_different_synthetic_schema() {
+    let start = Instant::now();
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let seed = Instant::now();
     seed_rows(&storage).await;
+    let seed = seed.elapsed();
     let backup_dir = TempDir::new().expect("backup dir");
     let stale_target = backup_dir.path().join("old-schema.db");
     storage
@@ -307,8 +362,17 @@ async fn backup_to_rejects_stale_backup_with_different_synthetic_schema() {
     std::fs::create_dir(&attack_dir).expect("attack dir");
     let target = attack_dir.join("target.db");
     let expected_len = u64::try_from(current_bytes.len()).expect("length fits u64");
-    let outcome =
-        inject_stale_backup_during_vacuum(&storage, &target, &stale_bytes, expected_len).await;
+    let backup = Instant::now();
+    let outcome = backup_with_injection(
+        &storage,
+        &target,
+        Injection::Stale {
+            bytes: stale_bytes,
+            expected_vacuum_len: expected_len,
+        },
+    )
+    .await;
+    let backup = backup.elapsed();
     let error = outcome.expect_err("stale schema write-back must be rejected");
     assert!(
         matches!(error, StorageError::BackupIntegrity { .. }),
@@ -316,44 +380,26 @@ async fn backup_to_rejects_stale_backup_with_different_synthetic_schema() {
     );
     assert!(!target.exists(), "stale backup must never be published");
     storage.checkpoint_and_close().await.expect("close");
+    report_timing(start, seed, backup);
 }
 
 #[tokio::test]
-async fn backup_to_accepts_concurrent_settled_budget_commit_during_vacuum() {
+async fn backup_to_accepts_concurrent_settled_budget_commit_post_vacuum() {
+    let start = Instant::now();
     let root = TempDir::new().expect("tempdir");
     let data_dir = root.path().join("data");
     let storage = open_storage(&data_dir).await;
+    let seed = Instant::now();
     seed_rows(&storage).await;
+    let seed = seed.elapsed();
     let before = source_snapshot(&storage).await;
     let backup_dir = TempDir::new().expect("backup dir");
     let target = backup_dir.path().join("concurrent.db");
-    let mut future = Box::pin(storage.backup_to(&target));
-    assert_pending(&mut future, "concurrent");
-    let stage_dir = single_staging_dir(backup_dir.path());
-    let stage_file = stage_dir.join(STAGE_FILE_NAME);
-    let mut observed_vacuum = false;
-    for _ in 0..5_000_000 {
-        if let Ok(metadata) = std::fs::metadata(&stage_file)
-            && metadata.len() > 0
-        {
-            observed_vacuum = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        observed_vacuum,
-        "VACUUM INTO must start before the concurrent commit"
-    );
-    let writer_storage = storage.clone();
-    let writer = tokio::spawn(async move {
-        insert_settled_attempt(&writer_storage, "synthetic-concurrent-r6-1", 11).await;
-    });
-    tokio::task::yield_now().await;
-    let produced = await_backup(future)
+    let backup = Instant::now();
+    let produced = backup_with_injection(&storage, &target, Injection::SettledCommit)
         .await
         .expect("concurrent settled commit must not fail the backup");
-    writer.await.expect("concurrent writer task");
+    let backup = backup.elapsed();
     assert_eq!(produced.file_name(), target.file_name());
     let after = source_snapshot(&storage).await;
     assert_ne!(
@@ -368,7 +414,54 @@ async fn backup_to_accepts_concurrent_settled_budget_commit_during_vacuum() {
         backup_snapshot.floor.settled_attempts.is_empty(),
         "VACUUM snapshot precedes the blocked concurrent commit"
     );
+    assert_eq!(
+        backup_snapshot.signature.logical_digest,
+        before.signature.logical_digest
+    );
     assert_eq!(after.floor.settled_attempts.len(), 1);
+    storage.checkpoint_and_close().await.expect("close");
+    report_timing(start, seed, backup);
+}
+
+#[tokio::test]
+async fn disconnected_post_vacuum_channels_fail_closed() {
+    let root = TempDir::new().expect("tempdir");
+    let storage = open_storage(&root.path().join("data")).await;
+    for disconnect_reached in [true, false] {
+        let target = root.path().join("unpublished.db");
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        let (worker, inner_rx) = oneshot::channel();
+        let hook = PostVacuumHook {
+            reached,
+            resume,
+            worker,
+        };
+        let observer = (!disconnect_reached).then_some(reached_rx);
+        drop(resume_tx);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_mins(1))
+            .expect("deadline fits");
+        let result = timeout_at(
+            deadline,
+            storage.backup_to_with_post_vacuum_hook(&target, Some(hook)),
+        )
+        .await;
+        inner_rx
+            .await
+            .expect("inner worker")
+            .await
+            .expect("inner exit");
+        let err = result.expect("deadline").expect_err("closed channel");
+        assert!(matches!(err, StorageError::Io(_)));
+        if let Some(rx) = observer {
+            assert!(rx.await.is_ok());
+            assert!(err.to_string().contains("resume closed"));
+        } else {
+            assert!(err.to_string().contains("observer closed"));
+        }
+        assert!(!target.exists());
+    }
     storage.checkpoint_and_close().await.expect("close");
 }
 

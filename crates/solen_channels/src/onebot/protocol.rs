@@ -184,58 +184,90 @@ pub enum OneBotFrame {
     Malformed,
 }
 
+pub(super) enum ParsedOneBotFrame {
+    Message(OneBotMessageEvent),
+    Meta(OneBotMetaEvent),
+    ApiResponse(OneBotApiResponse),
+    ApiFailure { echo: String, detail: String },
+    ApiAsync { echo: String, detail: String },
+    InvalidApiResponse { echo: String, detail: String },
+    NonMessage,
+    Malformed,
+}
+
 /// Parses an inbound `OneBot` v11 `WebSocket` JSON frame without panicking.
 #[must_use]
 pub fn parse_onebot_frame(raw: &str) -> OneBotFrame {
+    use ParsedOneBotFrame as Parsed;
+    match parse_onebot_frame_classified(raw) {
+        Parsed::Message(event) => OneBotFrame::Message(event),
+        Parsed::Meta(meta) => OneBotFrame::Meta(meta),
+        Parsed::ApiResponse(response) => OneBotFrame::ApiResponse(response),
+        Parsed::ApiFailure { echo, detail } | Parsed::ApiAsync { echo, detail } => {
+            OneBotFrame::ApiFailure { echo, detail }
+        }
+        Parsed::InvalidApiResponse { echo, detail } => {
+            OneBotFrame::InvalidApiResponse { echo, detail }
+        }
+        Parsed::NonMessage => OneBotFrame::NonMessage,
+        Parsed::Malformed => OneBotFrame::Malformed,
+    }
+}
+
+pub(super) fn parse_onebot_frame_classified(raw: &str) -> ParsedOneBotFrame {
+    use ParsedOneBotFrame as Frame;
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return OneBotFrame::Malformed;
+        return Frame::Malformed;
     };
     let Some(obj) = value.as_object() else {
-        return OneBotFrame::Malformed;
+        return Frame::Malformed;
     };
 
     if let Some(value) = obj.get("post_type") {
         let Some(post_type) = value.as_str() else {
-            return OneBotFrame::Malformed;
+            return Frame::Malformed;
         };
         if !events::valid_common(obj) {
-            return OneBotFrame::Malformed;
+            return Frame::Malformed;
         }
         return match post_type {
             "meta_event" => parse_meta_event(obj),
-            "message" => {
-                parse_message_event(obj).map_or(OneBotFrame::Malformed, OneBotFrame::Message)
-            }
-            "notice" if events::notice(obj) => OneBotFrame::NonMessage,
-            "request" if events::request(obj) => OneBotFrame::NonMessage,
-            _ => OneBotFrame::Malformed,
+            "message" => parse_message_event(obj).map_or(Frame::Malformed, Frame::Message),
+            "notice" if events::notice(obj) => Frame::NonMessage,
+            "request" if events::request(obj) => Frame::NonMessage,
+            _ => Frame::Malformed,
         };
     }
 
     let Some(echo) = obj.get("echo").and_then(echo_token) else {
-        return OneBotFrame::Malformed;
+        return Frame::Malformed;
     };
     match classify_response(obj, &echo) {
-        Ok(response) => OneBotFrame::ApiResponse(response),
-        Err(err @ EnvelopeError::Failure(_)) => OneBotFrame::ApiFailure {
+        Ok(response) => Frame::ApiResponse(response),
+        Err(err @ EnvelopeError::Failure(_)) => Frame::ApiFailure {
             echo,
             detail: err.detail("ws"),
         },
-        Err(err @ EnvelopeError::Invalid(_)) => OneBotFrame::InvalidApiResponse {
+        Err(err @ EnvelopeError::AsyncAccepted) => Frame::ApiAsync {
+            echo,
+            detail: err.detail("ws"),
+        },
+        Err(err @ EnvelopeError::Invalid(_)) => Frame::InvalidApiResponse {
             echo,
             detail: err.detail("ws"),
         },
     }
 }
 
-fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
+fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> ParsedOneBotFrame {
+    use ParsedOneBotFrame::{Malformed, Meta};
     let Some(self_id) = obj.get("self_id").and_then(events::id) else {
-        return OneBotFrame::Malformed;
+        return Malformed;
     };
     let interval_ms = match obj.get("interval") {
         Some(value) => match events::nonnegative_i64(value) {
             Some(ms) if ms > 0 => Some(ms),
-            _ => return OneBotFrame::Malformed,
+            _ => return Malformed,
         },
         None => None,
     };
@@ -243,9 +275,9 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
         Some(Value::Object(status)) => match (status.get("online"), status.get("good")) {
             (Some(Value::Bool(online)), None | Some(Value::Bool(_))) => Some(*online),
             (None, Some(Value::Bool(good))) => Some(*good),
-            _ => return OneBotFrame::Malformed,
+            _ => return Malformed,
         },
-        Some(_) => return OneBotFrame::Malformed,
+        Some(_) => return Malformed,
         None => None,
     };
     let sub_type = match obj.get("meta_event_type").and_then(Value::as_str) {
@@ -262,9 +294,9 @@ fn parse_meta_event(obj: &serde_json::Map<String, Value>) -> OneBotFrame {
         {
             "lifecycle"
         }
-        _ => return OneBotFrame::Malformed,
+        _ => return Malformed,
     };
-    OneBotFrame::Meta(OneBotMetaEvent {
+    Meta(OneBotMetaEvent {
         self_id: Some(self_id),
         sub_type: sub_type.to_owned(),
         interval_ms,

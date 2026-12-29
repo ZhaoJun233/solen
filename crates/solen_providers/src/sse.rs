@@ -8,9 +8,12 @@ pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 /// Default hard byte ceiling for accumulated `event:` + `data:` payload in one SSE frame (`1 MiB`).
 pub const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Failure returned when an upstream SSE stream exceeds configured framing bounds.
+/// Failure returned when a stream violates the SSE encoding or framing bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SseParseError {
+    /// A complete line, including the final unterminated line, was not valid UTF-8.
+    #[error("invalid UTF-8 in SSE line")]
+    InvalidUtf8,
     /// A single SSE line exceeded `max_bytes` without a newline terminator.
     #[error("SSE line exceeded maximum length of {max_bytes} bytes")]
     LineTooLong {
@@ -23,6 +26,26 @@ pub enum SseParseError {
         /// Configured hard per-frame byte ceiling.
         max_bytes: usize,
     },
+}
+
+/// Distinguishes invalid wire data from a failure processing an already decoded frame.
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum SseFeedError<E> {
+    /// SSE framing or decoding failed.
+    #[error(transparent)]
+    Parse(#[from] SseParseError),
+    /// The consumer rejected a frame; subsequent bytes were not processed.
+    #[error("SSE consumer failed")]
+    Consumer(E),
+}
+
+impl SseFeedError<std::convert::Infallible> {
+    fn into_parse_error(self) -> SseParseError {
+        match self {
+            Self::Parse(error) => error,
+            Self::Consumer(never) => match never {},
+        }
+    }
 }
 
 /// Single parsed SSE frame (`event` type + joined `data` payload).
@@ -74,13 +97,28 @@ impl SseParser {
 
     /// Feeds raw bytes from an HTTP response chunk and returns all complete SSE frames.
     ///
-    /// Checks byte bounds before buffering so oversized chunks are rejected without allocating
-    /// unbounded memory.
-    ///
     /// # Errors
-    /// Returns [`SseParseError::LineTooLong`] or [`SseParseError::FrameTooLarge`] on limit breach.
+    /// Rejects invalid UTF-8 and framing limit breaches. Use [`Self::push_bytes_with`] to retain
+    /// completed frames preceding an error in the same chunk.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseParseError> {
         let mut frames = Vec::new();
+        self.push_bytes_with(chunk, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .map_err(SseFeedError::into_parse_error)?;
+        Ok(frames)
+    }
+
+    /// Delivers each complete frame before examining the next line, regardless of chunk boundaries.
+    ///
+    /// # Errors
+    /// Stops on the first invalid line, limit breach, or consumer error.
+    pub fn push_bytes_with<E>(
+        &mut self,
+        chunk: &[u8],
+        mut on_frame: impl FnMut(SseFrame) -> Result<(), E>,
+    ) -> Result<(), SseFeedError<E>> {
         let mut segments = chunk.split(|byte| *byte == b'\n').peekable();
 
         while let Some(segment) = segments.next() {
@@ -89,53 +127,67 @@ impl SseParser {
                 self.reset();
                 return Err(SseParseError::LineTooLong {
                     max_bytes: self.max_line_bytes,
-                });
-            }
-
-            if is_complete_line {
-                let line = if self.pending_bytes.is_empty() {
-                    let trimmed = segment.strip_suffix(b"\r").unwrap_or(segment);
-                    String::from_utf8_lossy(trimmed).into_owned()
-                } else {
-                    self.pending_bytes.extend_from_slice(segment);
-                    if self.pending_bytes.last() == Some(&b'\r') {
-                        let _ = self.pending_bytes.pop();
-                    }
-                    let decoded = String::from_utf8_lossy(&self.pending_bytes).into_owned();
-                    self.pending_bytes.clear();
-                    decoded
-                };
-                if let Some(frame) = self.process_line(&line)? {
-                    frames.push(frame);
                 }
-            } else if !segment.is_empty() {
+                .into());
+            }
+            if !is_complete_line {
                 self.pending_bytes.extend_from_slice(segment);
+            } else if let Some(frame) = self.complete_line(segment)? {
+                on_frame(frame).map_err(SseFeedError::Consumer)?;
             }
         }
-
-        Ok(frames)
+        Ok(())
     }
 
     /// Flushes any trailing buffered line/frame when the HTTP body reaches EOF.
     ///
     /// # Errors
-    /// Returns [`SseParseError::FrameTooLarge`] if the trailing line breaches the frame cap.
+    /// Rejects invalid UTF-8 or an oversized trailing frame.
     pub fn finish(&mut self) -> Result<Vec<SseFrame>, SseParseError> {
         let mut frames = Vec::new();
-        if !self.pending_bytes.is_empty() {
-            let mut trailing = std::mem::take(&mut self.pending_bytes);
-            if trailing.last() == Some(&b'\r') {
-                let _ = trailing.pop();
-            }
-            let line = String::from_utf8_lossy(&trailing);
-            if let Some(frame) = self.process_line(&line)? {
-                frames.push(frame);
-            }
+        self.finish_with(|frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .map_err(SseFeedError::into_parse_error)?;
+        Ok(frames)
+    }
+
+    /// Validates the final line and delivers any remaining frame at EOF.
+    ///
+    /// # Errors
+    /// Returns the first trailing parse or consumer error.
+    pub fn finish_with<E>(
+        &mut self,
+        mut on_frame: impl FnMut(SseFrame) -> Result<(), E>,
+    ) -> Result<(), SseFeedError<E>> {
+        if !self.pending_bytes.is_empty()
+            && let Some(frame) = self.complete_line(&[])?
+        {
+            on_frame(frame).map_err(SseFeedError::Consumer)?;
         }
         if let Some(frame) = self.flush_frame() {
-            frames.push(frame);
+            on_frame(frame).map_err(SseFeedError::Consumer)?;
         }
-        Ok(frames)
+        Ok(())
+    }
+
+    fn complete_line(&mut self, segment: &[u8]) -> Result<Option<SseFrame>, SseParseError> {
+        let mut pending = std::mem::take(&mut self.pending_bytes);
+        let bytes = if pending.is_empty() {
+            segment
+        } else {
+            pending.extend_from_slice(segment);
+            pending.as_slice()
+        };
+        let Ok(line) = std::str::from_utf8(bytes.strip_suffix(b"\r").unwrap_or(bytes)) else {
+            self.reset();
+            return Err(SseParseError::InvalidUtf8);
+        };
+        let frame = self.process_line(line)?;
+        pending.clear();
+        self.pending_bytes = pending;
+        Ok(frame)
     }
 
     fn process_line(&mut self, line: &str) -> Result<Option<SseFrame>, SseParseError> {
@@ -238,6 +290,57 @@ mod tests {
                 data: "[DONE]".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn consumer_rejection_stops_before_later_bytes_and_applies_at_eof() {
+        let mut parser = SseParser::new();
+        let mut seen = Vec::new();
+        let result = parser.push_bytes_with(b"data: one\n\ndata: two\n\ndata: \xff\n\n", |frame| {
+            seen.push(frame.data);
+            if seen.len() == 2 { Err("stop") } else { Ok(()) }
+        });
+        assert_eq!(seen, ["one", "two"]);
+        assert_eq!(result, Err(super::SseFeedError::Consumer("stop")));
+        assert!(parser.push_bytes(b"data: tail").unwrap().is_empty());
+        assert_eq!(
+            parser.finish_with(|frame| Err(frame.data)),
+            Err(super::SseFeedError::Consumer("tail".to_owned()))
+        );
+        assert!(parser.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_rejects_the_entire_line_and_clears_the_pending_frame() {
+        for bytes in [b"a\xffb".as_slice(), b"\xf0\x9f\xa6"] {
+            for (split, eof) in [(false, false), (true, false), (true, true)] {
+                let mut parser = SseParser::new();
+                let prefix = b"event: private\ndata: private\ndata: ";
+                let mut line = Vec::new();
+                if split {
+                    assert!(parser.push_bytes(prefix).unwrap().is_empty());
+                } else {
+                    line.extend_from_slice(prefix);
+                }
+                line.extend_from_slice(bytes);
+                let error = if eof {
+                    assert!(parser.push_bytes(&line).unwrap().is_empty());
+                    parser.finish().unwrap_err()
+                } else {
+                    line.push(b'\n');
+                    parser.push_bytes(&line).unwrap_err()
+                };
+                assert_eq!(error, SseParseError::InvalidUtf8);
+                assert_eq!(error.to_string(), "invalid UTF-8 in SSE line");
+                assert_eq!(
+                    parser.push_bytes(b"data: ok\n\n").unwrap(),
+                    [SseFrame {
+                        event: None,
+                        data: "ok".into()
+                    }]
+                );
+            }
+        }
     }
 
     #[test]

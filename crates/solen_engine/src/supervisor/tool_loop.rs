@@ -12,9 +12,9 @@ use solen_core::policy::{
     evaluate_tool_access,
 };
 use solen_core::ports::{
-    CancelTokenPort, LlmMessage, LlmResponse, LlmStreamSink, LlmToolCall, MAX_TOOL_OUTPUT_BYTES,
-    ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec, TurnBudgetTracker,
-    truncate_utf8_bytes,
+    CancelTokenPort, GenerationOutcome, LlmMessage, LlmResponse, LlmStreamSink, LlmToolCall,
+    MAX_TOOL_OUTPUT_BYTES, ToolAuthorizationContext, ToolCallContext, ToolRegistryPort, ToolSpec,
+    TurnBudgetTracker, truncate_utf8_bytes,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -209,17 +209,18 @@ pub(super) async fn run_llm_and_tool_loop(
             }
             context.fit_request(context_budget)?;
             let request = &mut context.request;
-            let response = shared
+            let response = match shared
                 .ports
                 .llm
                 .complete_generation(request, sink, Some(&cancel_adapter))
                 .await?
-                .into_complete()?;
-            if response.tool_calls.is_empty() {
-                return Ok(response);
-            }
+                .into_step()?
+            {
+                GenerationOutcome::FinalAnswer(answer) => return Ok(answer),
+                GenerationOutcome::ToolCalls(response) => response,
+            };
             let Some(registry) = shared.ports.tools.as_ref() else {
-                return Ok(response);
+                return Err(SolenError::Chat(solen_core::error::ChatFailure::Incomplete));
             };
             let exec = ToolExec {
                 shared,
@@ -257,18 +258,12 @@ pub(super) async fn run_llm_and_tool_loop(
         // final direct summary so a looping model can never spin indefinitely.
         prepare_convergence(&mut context.request);
         context.fit_request(context_budget)?;
-        let mut final_response = shared
+        shared
             .ports
             .llm
             .complete_generation(&context.request, sink, Some(&cancel_adapter))
             .await?
-            .into_complete()?;
-        final_response.tool_calls.clear();
-        if final_response.text.trim().is_empty() {
-            "Reached the maximum tool execution rounds for this turn."
-                .clone_into(&mut final_response.text);
-        }
-        Ok(final_response)
+            .into_convergence_answer()
     };
 
     match tokio::time::timeout(turn_budget, loop_fut).await {

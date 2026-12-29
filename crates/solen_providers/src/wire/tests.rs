@@ -1,9 +1,104 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use solen_core::config::ProviderProtocol;
 use solen_core::content::ContentBlock;
-use solen_core::ports::{LlmMessage, LlmRequest, LlmToolCall};
+use solen_core::error::{ChatFailure, SolenError};
+use solen_core::ports::{GenerationFinish, LlmMessage, LlmRequest, LlmStreamEvent, LlmToolCall};
 
-use super::encode_request;
+use super::{StreamAccumulator, encode_request};
+use crate::sse::SseFrame;
+
+fn gemini_parts(parts: &Value) -> SseFrame {
+    SseFrame {
+        event: None,
+        data: json!({"candidates":[{"content":{"parts":parts}}]}).to_string(),
+    }
+}
+
+#[test]
+fn gemini_thought_is_neither_text_nor_a_tool_call() {
+    let thought =
+        json!({"thought":true,"text":"hidden","functionCall":{"name":"hidden","args":{}}});
+    let answer = json!({"text":"answer", "thought":false});
+    let visible = LlmStreamEvent::TextDelta("answer".into());
+    for frames in [
+        vec![gemini_parts(&json!([answer]))],
+        vec![gemini_parts(&json!([thought, answer]))],
+        vec![
+            gemini_parts(&json!([thought])),
+            gemini_parts(&json!([answer])),
+        ],
+    ] {
+        let mut acc =
+            StreamAccumulator::new(ProviderProtocol::Gemini, "mock".into(), "test".into());
+        let events: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| acc.consume_frame(frame).unwrap())
+            .collect();
+        assert_eq!(events.as_slice(), std::slice::from_ref(&visible));
+        let response = acc.into_response();
+        assert_eq!(response.text, "answer");
+        assert!(response.tool_calls.is_empty());
+    }
+}
+
+#[test]
+fn gemini_only_normal_parts_can_start_a_tool_round() {
+    for normal_call in [false, true] {
+        let mut acc =
+            StreamAccumulator::new(ProviderProtocol::Gemini, "mock".into(), "test".into());
+        let mut parts = vec![
+            json!({"thought":true,"text":"hidden","functionCall":{"name":"hidden","args":{}}}),
+            json!({"thought":true,"functionCall":{"args":42}}),
+        ];
+        if normal_call {
+            parts.push(json!({"functionCall":{"name":"visible","args":{"key":1}}}));
+        }
+        let events = acc.consume_frame(&gemini_parts(&json!(parts))).unwrap();
+        if normal_call {
+            assert!(
+                matches!(events.as_slice(), [LlmStreamEvent::ToolCallDelta{index:0,tool_name:Some(name),..}] if name == "visible")
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+        let stop = json!({
+            "candidates": [{"finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "thoughtsTokenCount": 7}
+        });
+        acc.consume_frame(&SseFrame {
+            event: None,
+            data: stop.to_string(),
+        })
+        .unwrap();
+        assert_eq!(acc.complete_usage_total(), Some(12));
+        assert!(!format!("{acc:?}").contains("hidden"));
+        let generation = acc.into_generation();
+        assert!(generation.response.text.is_empty());
+        if normal_call {
+            assert_eq!(generation.finish, GenerationFinish::ToolCalls);
+            let response = generation.into_complete().unwrap();
+            assert_eq!(
+                response.tool_calls,
+                [LlmToolCall {
+                    call_id: "gemini_call_0".into(),
+                    tool_name: "visible".into(),
+                    arguments: json!({"key":1})
+                }]
+            );
+        } else {
+            assert_eq!(generation.finish, GenerationFinish::Stop);
+            assert!(generation.response.tool_calls.is_empty());
+            assert_eq!(
+                generation.clone().into_step(),
+                Err(SolenError::Chat(ChatFailure::Incomplete))
+            );
+            assert_eq!(
+                generation.into_convergence_answer(),
+                Err(SolenError::Chat(ChatFailure::ToolRoundsExhausted))
+            );
+        }
+    }
+}
 
 fn sample_multi_round_tool_request() -> LlmRequest {
     LlmRequest {
@@ -152,9 +247,6 @@ fn multi_round_tool_wire_encoding_gemini() {
 
 #[test]
 fn stream_accumulator_rejects_non_object_json_tool_arguments() {
-    use super::StreamAccumulator;
-    use crate::sse::SseFrame;
-
     for raw_args in ["42", "[1,2]", "null", "\"text\"", "not-json"] {
         let mut acc = StreamAccumulator::new(
             ProviderProtocol::OpenAiCompatible,

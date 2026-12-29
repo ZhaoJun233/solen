@@ -38,6 +38,59 @@ fn write_config(path: &Path, port: u16, data_dir: &Path) {
     std::fs::write(path, toml).expect("write config");
 }
 
+#[test]
+fn idle_eviction_validation_agrees_across_offline_commands() {
+    let tmp = tempfile::tempdir().expect("root");
+    let cfg = tmp.path().join("config.toml");
+    let init = solen(tmp.path())
+        .args([
+            "init",
+            "--config",
+            "config.toml",
+            "--data-dir",
+            "data",
+            "--owner",
+            "owner-10001",
+            "--non-interactive",
+        ])
+        .output()
+        .expect("init");
+    assert!(init.status.success(), "{init:?}");
+    let base = std::fs::read_to_string(&cfg).expect("config");
+    for seconds in [-1, -100, 0, 900] {
+        let setting = format!("actor_idle_evict_secs = {seconds}");
+        let body = if base.contains("[engine]") {
+            let lines: Vec<_> = base
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("actor_idle_evict_secs"))
+                .collect();
+            lines
+                .join("\n")
+                .replace("[engine]", &format!("[engine]\n{setting}"))
+        } else {
+            format!("{base}\n[engine]\n{setting}\n")
+        };
+        std::fs::write(&cfg, body).expect("write");
+        for args in [["config", "check"], ["doctor", "--offline"]] {
+            let out = solen(tmp.path())
+                .args(args)
+                .arg("--config")
+                .arg(&cfg)
+                .output()
+                .expect("check");
+            assert_eq!(out.status.success(), seconds >= 0, "{out:?}");
+            if seconds < 0 {
+                let diagnostic = if args[0] == "doctor" {
+                    stdout_text(&out)
+                } else {
+                    stderr_text(&out)
+                };
+                assert!(diagnostic.contains("actor_idle_evict_secs"), "{out:?}");
+            }
+        }
+    }
+}
+
 fn init_provider(
     mut cmd: Command,
     config: &Path,

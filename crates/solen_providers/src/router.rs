@@ -600,21 +600,21 @@ impl ProviderRouter {
                 }
                 Ok(outcome.generation)
             }
-            Err(err) => {
+            Err(dispatch_err) => {
                 if let Some(settlement) = pending
-                    && let Err(ledger_err) = settlement.settle(None).await
+                    && let Err(ledger_err) = settlement.settle(dispatch_err.usage_tokens).await
                 {
                     aster_forge_logging::error!(
                         provider = %endpoint.id,
                         error_kind = ledger_err.kind().as_str(),
-                        "token budget unresolved settlement failed after upstream error; stopping route"
+                        "token budget settlement failed after upstream error; stopping route"
                     );
                     return Err(AttemptFailure::Ledger {
                         error: ledger_err,
-                        provider_fault: Some(err.kind()),
+                        provider_fault: Some(dispatch_err.error.kind()),
                     });
                 }
-                Err(AttemptFailure::Provider(err))
+                Err(AttemptFailure::Provider(dispatch_err.error))
             }
         }
     }

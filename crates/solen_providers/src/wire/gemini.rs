@@ -186,6 +186,10 @@ impl StreamAccumulator {
                 .and_then(Value::as_array)
             {
                 for part in parts {
+                    // A thought part is neither visible output nor an executable tool request.
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
                     if let Some(text) = part.get("text").and_then(Value::as_str)
                         && !text.is_empty()
                     {

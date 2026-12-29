@@ -27,12 +27,15 @@ mod policy;
 #[cfg(test)]
 mod r2_tests;
 #[cfg(test)]
+mod r7_tests;
+#[cfg(test)]
 mod tests;
 mod tool_loop;
 mod turn_state;
 mod turns;
 mod webhook;
 
+use crate::context::summary::{SummaryFoldCache, summary_state_error};
 use crate::guard::{IngressDecision, IngressGuard};
 use crate::pacing::{
     DeterministicInterjectionDecider, InterjectionDecider, PacingDecision, ReplyPacingDefaults,
@@ -225,6 +228,8 @@ struct ActorSharedContext {
     monotonic_clock: Arc<dyn MonotonicClock>,
     cooldowns: Mutex<BTreeMap<ConversationKey, Duration>>,
     summary_gate: Arc<tokio::sync::Mutex<()>>,
+    summary_epochs: Arc<Mutex<BTreeMap<ConversationKey, u64>>>,
+    summary_folds: Arc<Mutex<SummaryFoldCache>>,
     settings: EngineSettings,
     pacing: ReplyPacingDefaults,
     interjection_decider: Arc<dyn InterjectionDecider>,
@@ -239,12 +244,24 @@ struct ActorSharedContext {
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     actor_deaths: Arc<AtomicU64>,
     ordinary_deliveries: DeliveryCounters,
+    ordinary_delivery_failures: AtomicU64,
+    turn_commit_failures: AtomicU64,
     safe_error_delivery_failures: Arc<AtomicU64>,
     // Per-turn token ceiling shared by every LLM call in one turn; `None` disables the cap.
     per_turn_max_tokens: Mutex<Option<u64>>,
 }
 
 impl ActorSharedContext {
+    fn current_summary_epoch(&self, key: &ConversationKey) -> Result<u64, SolenError> {
+        Ok(self
+            .summary_epochs
+            .lock()
+            .map_err(|_poisoned| summary_state_error())?
+            .get(key)
+            .copied()
+            .unwrap_or_default())
+    }
+
     fn configured_per_turn_max_tokens(&self) -> Option<u64> {
         match self.per_turn_max_tokens.lock() {
             Ok(guard) => *guard,
@@ -349,12 +366,16 @@ impl ConversationSupervisor {
             monotonic_clock,
             cooldowns: Mutex::default(),
             summary_gate: Arc::default(),
+            summary_epochs: Arc::default(),
+            summary_folds: Arc::default(),
             root_cancel,
             admission_cancel,
             trace_seq: Arc::new(AtomicU64::new(1)),
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             actor_deaths: Arc::new(AtomicU64::new(0)),
             ordinary_deliveries: DeliveryCounters::default(),
+            ordinary_delivery_failures: AtomicU64::default(),
+            turn_commit_failures: AtomicU64::default(),
             safe_error_delivery_failures: Arc::new(AtomicU64::new(0)),
             per_turn_max_tokens: Mutex::new(None),
         });
@@ -663,13 +684,28 @@ impl ConversationSupervisor {
 
     pub(crate) async fn clear_summary(&self, key: &ConversationKey) -> Result<(), SolenError> {
         let _commit = self.shared.summary_gate.lock().await;
-        if let Some(token) = self
+        {
+            let mut epochs = self
+                .shared
+                .summary_epochs
+                .lock()
+                .map_err(|_poisoned| summary_state_error())?;
+            let epoch = epochs.entry(key.clone()).or_default();
+            *epoch = epoch.checked_add(1).ok_or_else(summary_state_error)?;
+        }
+        self.shared
+            .summary_folds
+            .lock()
+            .map_err(|_poisoned| summary_state_error())?
+            .remove(key);
+        let token = self
             .shared
             .summary_inflight
             .lock()
-            .ok()
-            .and_then(|m| m.get(key).cloned())
-        {
+            .map_err(|_poisoned| summary_state_error())?
+            .get(key)
+            .cloned();
+        if let Some(token) = token {
             token.cancel();
         }
         self.shared.ports.memory.delete_summary(key).await?;

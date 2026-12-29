@@ -207,6 +207,11 @@ impl SolenConfig {
                 detail: "turn_budget_secs must be >= 1".to_owned(),
             });
         }
+        if self.engine.actor_idle_evict_secs < 0 {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: "actor_idle_evict_secs must be >= 0".to_owned(),
+            });
+        }
         if self.engine.max_read_tool_concurrency == 0 || self.engine.max_read_tool_concurrency > 16
         {
             return Err(ConfigError::InvalidEngineSetting {
@@ -274,6 +279,22 @@ impl SolenConfig {
 mod tests {
     use super::EngineSettings;
     use crate::config::{ConfigError, PortPolicy, SolenConfig};
+
+    #[test]
+    fn idle_eviction_accepts_zero_and_default_but_rejects_negative_seconds() {
+        let mut config = SolenConfig::default();
+        let policy = PortPolicy::RequireExplicitPort;
+        assert_eq!(config.engine.actor_idle_evict_secs, 900);
+        assert!(config.validate_with_policy(policy).is_ok());
+        config.engine.actor_idle_evict_secs = 0;
+        assert!(config.validate_with_policy(policy).is_ok());
+        config.engine.actor_idle_evict_secs = -1;
+        assert!(matches!(
+            config.validate_with_policy(policy),
+            Err(ConfigError::InvalidEngineSetting { detail })
+                if detail == "actor_idle_evict_secs must be >= 0"
+        ));
+    }
 
     #[test]
     fn rate_limit_defaults_deserialize_and_fail_closed_on_zero() {
