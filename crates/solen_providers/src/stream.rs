@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use aster_forge_http::HttpClient;
 use solen_core::config::{ProviderEndpointConfig, ProviderProtocol};
-use solen_core::error::SolenError;
+use solen_core::error::{ChatFailure, SolenError};
 use solen_core::ports::{
     CancelTokenPort, LlmGeneration, LlmRequest, LlmStreamEvent, LlmStreamSink, SecretValue,
     StreamDeltaState,
 };
 
-use crate::sse::SseParser;
+use crate::sse::{SseFeedError, SseFrame, SseParseError, SseParser};
 use crate::wire::{StreamAccumulator, classify_http_status, encode_request};
 
 /// Component name carried by provider-phase timeout and stream-truncation errors.
@@ -37,6 +37,22 @@ pub(crate) struct PreparedWire {
 pub(crate) struct DispatchedStream {
     pub(crate) generation: LlmGeneration,
     pub(crate) usage_tokens: Option<u64>,
+}
+
+/// Only decoded, terminal usage can survive a subsequent payload failure.
+#[derive(Debug)]
+pub(crate) struct StreamDispatchError {
+    pub(crate) error: SolenError,
+    pub(crate) usage_tokens: Option<u64>,
+}
+
+impl From<SolenError> for StreamDispatchError {
+    fn from(error: SolenError) -> Self {
+        Self {
+            error,
+            usage_tokens: None,
+        }
+    }
 }
 
 /// Encodes the final JSON request payload that will be sent upstream.
@@ -118,7 +134,7 @@ pub(crate) async fn dispatch_and_stream(
     endpoint: &ProviderEndpointConfig,
     model: &str,
     targets: StreamTargets<'_>,
-) -> Result<DispatchedStream, SolenError> {
+) -> Result<DispatchedStream, StreamDispatchError> {
     let phase_timeout = phase_timeout(endpoint.timeout_ms);
     let response = await_phase(client.execute(built_req), phase_timeout, targets.cancel)
         .await?
@@ -126,7 +142,7 @@ pub(crate) async fn dispatch_and_stream(
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(classify_http_status(&endpoint.id, status));
+        return Err(classify_http_status(&endpoint.id, status).into());
     }
 
     if response
@@ -139,7 +155,7 @@ pub(crate) async fn dispatch_and_stream(
                 || mime.trim().to_ascii_lowercase().ends_with("+json")
         })
     {
-        return Err(unexpected_json());
+        return Err(unexpected_json().into());
     }
     read_sse_stream(
         response,
@@ -174,49 +190,28 @@ async fn read_sse_stream(
     model: String,
     targets: StreamTargets<'_>,
     read_idle_timeout: Duration,
-) -> Result<DispatchedStream, SolenError> {
+) -> Result<DispatchedStream, StreamDispatchError> {
     let mut parser = SseParser::new();
     let mut acc = StreamAccumulator::new(kind, provider_id.clone(), model);
 
     let mut pending_prefix = true;
     while let Some(chunk) = await_phase(response.chunk(), read_idle_timeout, targets.cancel)
         .await?
-        .map_err(|_read_error| {
-            SolenError::Chat(solen_core::error::ChatFailure::TransportInterrupted)
-        })?
+        .map_err(|_read_error| SolenError::Chat(ChatFailure::TransportInterrupted))?
     {
         // Some gateways omit or mislabel Content-Type on a single JSON response.
         if pending_prefix && let Some(first) = chunk.iter().find(|byte| !byte.is_ascii_whitespace())
         {
             pending_prefix = false;
             if matches!(first, b'{' | b'[') {
-                return Err(unexpected_json());
+                return Err(unexpected_json().into());
             }
         }
-        let frames = parser
-            .push_bytes(&chunk)
-            .map_err(|err| SolenError::Transient {
-                component: "providers",
-                detail: format!("provider '{provider_id}' SSE framing limit exceeded ({err})"),
-            })?;
-        for frame in frames {
-            let events = acc.consume_frame(&frame)?;
-            forward_events(events, &targets);
-        }
+        feed_sse(&mut parser, &mut acc, Some(&chunk), &targets, &provider_id)?;
     }
-
-    let trailing_frames = parser.finish().map_err(|err| SolenError::Transient {
-        component: "providers",
-        detail: format!("provider '{provider_id}' SSE framing limit exceeded ({err})"),
-    })?;
-    for frame in trailing_frames {
-        let events = acc.consume_frame(&frame)?;
-        forward_events(events, &targets);
-    }
+    feed_sse(&mut parser, &mut acc, None, &targets, &provider_id)?;
     if !acc.is_terminated() {
-        return Err(SolenError::Chat(
-            solen_core::error::ChatFailure::TransportInterrupted,
-        ));
+        return Err(SolenError::Chat(ChatFailure::TransportInterrupted).into());
     }
     let usage_tokens = acc.complete_usage_total();
     let final_events = acc.finish_events();
@@ -224,6 +219,48 @@ async fn read_sse_stream(
     Ok(DispatchedStream {
         generation: acc.into_generation(),
         usage_tokens,
+    })
+}
+
+pub(crate) fn feed_sse(
+    parser: &mut SseParser,
+    acc: &mut StreamAccumulator,
+    chunk: Option<&[u8]>,
+    targets: &StreamTargets<'_>,
+    provider_id: &str,
+) -> Result<(), StreamDispatchError> {
+    let consume = |frame: SseFrame| {
+        forward_events(acc.consume_frame(&frame)?, targets);
+        Ok(())
+    };
+    let result = match chunk {
+        Some(bytes) => parser.push_bytes_with(bytes, consume),
+        None => parser.finish_with(consume),
+    };
+    result.map_err(|failure| {
+        let error = match failure {
+            SseFeedError::Parse(SseParseError::InvalidUtf8) => {
+                SolenError::Chat(ChatFailure::InvalidStreamEncoding)
+            }
+            SseFeedError::Consumer(error) => error,
+            SseFeedError::Parse(
+                err @ (SseParseError::LineTooLong { .. } | SseParseError::FrameTooLarge { .. }),
+            ) => {
+                return SolenError::Transient {
+                    component: "providers",
+                    detail: format!("provider '{provider_id}' SSE framing limit exceeded ({err})"),
+                }
+                .into();
+            }
+        };
+        StreamDispatchError {
+            error,
+            usage_tokens: if acc.is_terminated() {
+                acc.complete_usage_total()
+            } else {
+                None
+            },
+        }
     })
 }
 

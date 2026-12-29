@@ -684,12 +684,26 @@ async fn execute_single_chat_turn(
     let outcome = engine
         .handle_message(inbound, None, None)
         .await
-        .map_err(|err| {
-            let reason = err
-                .chat_rejection()
-                .map_or_else(|| err.kind().as_str(), |reason| reason.as_str());
-            CliError::ChatTurn(reason.to_owned())
-        })?;
+        .map_err(|err| map_engine_error_to_cli(&err))?;
+    map_turn_outcome_to_cli(outcome)
+}
+
+#[cfg(test)]
+mod r7_chat_unit_tests;
+
+fn map_engine_error_to_cli(err: &SolenError) -> CliError {
+    let code = err
+        .chat_failure()
+        .map(solen_core::error::ChatFailure::as_str)
+        .or_else(|| {
+            err.chat_rejection()
+                .map(solen_core::error::ChatRejection::as_str)
+        })
+        .unwrap_or_else(|| err.kind().as_str());
+    CliError::ChatTurn(code.to_owned())
+}
+
+fn map_turn_outcome_to_cli(outcome: TurnOutcome) -> Result<String, CliError> {
     match outcome {
         TurnOutcome::Replied { status, .. } if !status.is_complete() => Err(CliError::ChatTurn(
             format!("delivery_incomplete ({})", status.as_str()),

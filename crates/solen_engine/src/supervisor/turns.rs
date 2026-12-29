@@ -12,8 +12,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    PacingCheckpoint, build_merged_inbound, reserve_interjection, resolve_effective_pacing,
-    rollback_pacing,
+    BatchResult, PacingCheckpoint, build_merged_inbound, reserve_interjection,
+    resolve_effective_pacing, rollback_pacing,
 };
 use super::finalize::finalize_turn;
 use super::policy::{
@@ -228,9 +228,9 @@ pub(super) async fn execute_batch_turn(
     shared: &ActorSharedContext,
     pacing_state: &mut ReplyPacingState,
     batch: &mut Vec<TurnWork>,
-) -> Result<TurnOutcome, SolenError> {
+) -> BatchResult {
     let Some(initial_head) = trigger(batch) else {
-        return Ok(TurnOutcome::Cancelled);
+        return Ok(TurnOutcome::Cancelled.into());
     };
     let initial_cancel = initial_head.turn_cancel.clone();
     let conversation_key = initial_head.inbound.conversation_key.clone();
@@ -238,15 +238,15 @@ pub(super) async fn execute_batch_turn(
         match load_conversation_cancellable(shared, &conversation_key, &initial_cancel).await {
             Ok(conversation) => conversation,
             Err(err) if err.kind() == ErrorKind::Cancelled => {
-                return Ok(TurnOutcome::Cancelled);
+                return Ok(TurnOutcome::Cancelled.into());
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         };
     let previous_pacing = pacing_state.clone();
     let initial_reservation =
         match check_batch_pacing(shared, pacing_state, batch, initial_head, initial.as_ref()) {
             Ok(until) => until,
-            Err(outcome) => return Ok(outcome),
+            Err(outcome) => return Ok(outcome.into()),
         };
     let checkpoint = PacingCheckpoint {
         shared,
@@ -257,7 +257,7 @@ pub(super) async fn execute_batch_turn(
     let Some(permit) =
         acquire_turn_permit(shared, &initial_cancel, pacing_state, &checkpoint).await
     else {
-        return Ok(TurnOutcome::Cancelled);
+        return Ok(TurnOutcome::Cancelled.into());
     };
     // Batch-scoped cancellation token: individual items may be rejected/removed during
     // revalidation without cancelling the remaining batch.
@@ -275,11 +275,11 @@ pub(super) async fn execute_batch_turn(
         Ok(prepared) => prepared,
         Err(err) if err.kind() == ErrorKind::Cancelled => {
             drop(permit);
-            return Ok(TurnOutcome::Cancelled);
+            return Ok(TurnOutcome::Cancelled.into());
         }
         Err(err) => {
             drop(permit);
-            return Err(err);
+            return Err(err.into());
         }
     };
     let (snapshot, existing_conv, final_reservation) = match prepared {
@@ -290,7 +290,7 @@ pub(super) async fn execute_batch_turn(
         } => (snapshot, conversation, reservation),
         BatchPreparation::Outcome(outcome) => {
             drop(permit);
-            return Ok(outcome);
+            return Ok(outcome.into());
         }
     };
     let result = run_prepared_turn(PreparedTurn {
@@ -415,9 +415,9 @@ impl PreparedTurn<'_> {
         mut self,
         trigger_idx: usize,
         media: Option<OwnedSemaphorePermit>,
-    ) -> Result<TurnOutcome, SolenError> {
+    ) -> BatchResult {
         let Some(head) = self.batch.get(trigger_idx) else {
-            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing).into());
         };
         let auth = batch_auth(head, self.batch);
         let merged_inbound = build_merged_inbound(self.batch, head);
@@ -428,6 +428,7 @@ impl PreparedTurn<'_> {
                 .as_ref()
                 .and_then(|c| c.model_override.as_deref())
         });
+        let summary_epoch = self.shared.current_summary_epoch(self.key)?;
         let assembled =
             if explicit.is_some_and(|alias| !self.shared.ports.llm.has_model_alias(alias)) {
                 Err(solen_core::error::ChatRejection::UnknownModelAlias.into())
@@ -451,19 +452,19 @@ impl PreparedTurn<'_> {
                     self.shared,
                     &merged_inbound,
                     self.batch,
-                    0,
+                    summary_epoch,
                     Err(err),
                 )
                 .await;
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         };
         let muted_now =
             match load_conversation_cancellable(self.shared, self.key, self.cancel_token).await {
                 Ok(record) => record.is_some_and(|item| item.muted),
                 Err(err) => {
                     self.rollback();
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
         let observation = if muted_now {
@@ -476,12 +477,11 @@ impl PreparedTurn<'_> {
             .suppressed_pacing()
         {
             self.rollback();
-            return Ok(TurnOutcome::Suppressed(outcome));
+            return Ok(TurnOutcome::Suppressed(outcome).into());
         }
         let Some(head) = self.batch.get(trigger_idx) else {
-            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+            return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing).into());
         };
-        let summary_covered_until_id = assembled.summary_covered_until_id;
         let llm_result = run_llm_and_tool_loop(
             self.shared,
             head,
@@ -502,16 +502,16 @@ impl PreparedTurn<'_> {
             self.shared,
             &merged_inbound,
             self.batch,
-            summary_covered_until_id,
+            summary_epoch,
             llm_result,
         )
         .await
     }
 }
 
-async fn run_prepared_turn(mut turn: PreparedTurn<'_>) -> Result<TurnOutcome, SolenError> {
+async fn run_prepared_turn(mut turn: PreparedTurn<'_>) -> BatchResult {
     let Some(trigger_idx) = trigger_index(turn.batch) else {
-        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+        return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing).into());
     };
     let (media, freshness) = turn.enrich(trigger_idx).await?;
     let mut flow = TurnFlow::after_enrich(trigger_idx, freshness);
@@ -530,7 +530,7 @@ async fn run_prepared_turn(mut turn: PreparedTurn<'_>) -> Result<TurnOutcome, So
             TurnFlow::Refresh => {
                 if let Some(outcome) = turn.refresh_stale().await? {
                     drop(media);
-                    return Ok(outcome);
+                    return Ok(outcome.into());
                 }
                 let next = trigger_index(turn.batch);
                 flow = TurnFlow::after_refresh(next);
@@ -540,7 +540,7 @@ async fn run_prepared_turn(mut turn: PreparedTurn<'_>) -> Result<TurnOutcome, So
             } => return turn.finish(index, media).await,
             TurnFlow::Stop => {
                 drop(media);
-                return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing));
+                return Ok(TurnOutcome::Suppressed(PacingDecision::SuppressedPacing).into());
             }
         }
     }

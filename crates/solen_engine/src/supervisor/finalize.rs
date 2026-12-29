@@ -3,53 +3,62 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use aster_forge_logging::Instrument as _;
 use solen_core::channel::ConversationKey;
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::ports::{
-    DeliveryStatus, InboundMessage, LlmResponse, OutboundDeliveryReceipt, OutboundMessage,
-    StoredMessage,
+    InboundMessage, LlmResponse, OutboundDeliveryReceipt, OutboundMessage, StoredMessage,
 };
 use solen_core::redaction::redact_text_shape;
 use tokio_util::sync::CancellationToken;
 
+use super::actor::{BatchExecution, BatchResult, TurnFailure, TurnFailureStage};
 use super::policy::load_conversation_cancellable;
 use super::turn_state::{MuteCheckpoint, MuteObservation};
 use super::{
     ActorSharedContext, EngineCancelAdapter, SummaryFlights, TurnOutcome, TurnWork, read_now_unix,
 };
-use crate::context::{SummaryCompactionRequest, extract_query_text, maybe_compact_summary};
+use crate::context::summary::{SummaryFoldContext, compact_summary_with_state};
+use crate::context::{SummaryCompactionRequest, extract_query_text};
 
 pub(super) async fn finalize_turn(
     cancel: &CancellationToken,
     shared: &ActorSharedContext,
     inbound: &InboundMessage,
     batch: &[TurnWork],
-    summary_covered_until_id: i64,
+    summary_epoch: u64,
     llm_result: Result<LlmResponse, SolenError>,
-) -> Result<TurnOutcome, SolenError> {
+) -> BatchResult {
     if shared.root_cancel.is_cancelled() || matches!(&llm_result, Err(SolenError::Cancelled { .. }))
     {
-        return Ok(TurnOutcome::Cancelled);
+        return Ok(TurnOutcome::Cancelled.into());
     }
     let observation =
         match load_conversation_cancellable(shared, &inbound.conversation_key, cancel).await {
             Ok(Some(record)) if record.muted => MuteObservation::Muted,
             Ok(_) => MuteObservation::Active,
             Err(err) if err.kind() == ErrorKind::Cancelled => {
-                return Ok(TurnOutcome::Cancelled);
+                return Ok(TurnOutcome::Cancelled.into());
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         };
     if let Some(outcome) = MuteCheckpoint::PreDelivery
         .observe(observation)
         .suppressed_pacing()
     {
-        return Ok(TurnOutcome::Suppressed(outcome));
+        return Ok(TurnOutcome::Suppressed(outcome).into());
     }
     match llm_result.and_then(final_reply) {
         Ok(response) => {
-            let receipt = deliver_outbound(shared, inbound, &response.text, cancel).await?;
+            let receipt = deliver_outbound(shared, inbound, &response.text, cancel)
+                .await
+                .map_err(|error| TurnFailure {
+                    stage: TurnFailureStage::OutboundDelivery,
+                    error,
+                })?;
+            let confirmed_ids = receipt.message_ids.len();
+            let has_confirmed_delivery = receipt.has_confirmed_delivery();
             shared
                 .ordinary_deliveries
                 .counter(receipt.status)
@@ -57,70 +66,94 @@ pub(super) async fn finalize_turn(
             let reply_text = receipt.delivered_text;
             let outbound_id = receipt.primary_message_id;
             persist_completed_turn(shared, inbound, batch, &reply_text, outbound_id.clone())
-                .await?;
-            maybe_spawn_summary_compaction(
-                shared,
-                inbound.conversation_key.clone(),
-                summary_covered_until_id,
-            )
-            .await;
-            Ok(TurnOutcome::Replied {
-                reply_text,
-                outbound_message_id: outbound_id,
-                status: receipt.status,
-                provider_id: response.provider_id,
+                .await
+                .map_err(|error| TurnFailure {
+                    stage: TurnFailureStage::TurnCommit {
+                        delivery_status: receipt.status,
+                        confirmed_ids,
+                        has_confirmed_delivery,
+                    },
+                    error,
+                })?;
+            maybe_spawn_summary_compaction(shared, inbound.conversation_key.clone(), summary_epoch)
+                .await;
+            Ok(BatchExecution {
+                confirmed_ids,
+                has_confirmed_delivery,
+                outcome: TurnOutcome::Replied {
+                    reply_text,
+                    outbound_message_id: outbound_id,
+                    status: receipt.status,
+                    provider_id: response.provider_id,
+                },
             })
         }
-        Err(err) if err.kind() == ErrorKind::Cancelled => Ok(TurnOutcome::Cancelled),
+        Err(err) if err.kind() == ErrorKind::Cancelled => Ok(TurnOutcome::Cancelled.into()),
         Err(err)
             if inbound.channel == solen_core::channel::ChannelKind::Local
                 && err.chat_rejection().is_some() =>
         {
-            Err(err)
+            Err(TurnFailure {
+                stage: TurnFailureStage::LocalRejected,
+                error: err,
+            })
         }
-        Err(err) => {
-            let trace_num = shared.trace_seq.fetch_add(1, Ordering::AcqRel);
-            let trace_id = format!("tr-{trace_num:06}");
+        Err(err) => Ok(deliver_safe_error(shared, inbound, cancel, &err)
+            .await
+            .into()),
+    }
+}
+
+async fn deliver_safe_error(
+    shared: &ActorSharedContext,
+    inbound: &InboundMessage,
+    cancel: &CancellationToken,
+    err: &SolenError,
+) -> TurnOutcome {
+    let trace_num = shared.trace_seq.fetch_add(1, Ordering::AcqRel);
+    let trace_id = format!("tr-{trace_num:06}");
+    aster_forge_logging::warn!(
+        trace_id = %trace_id,
+        error_kind = err.kind().as_str(),
+        "dialogue turn failed; returning redacted safe fallback message"
+    );
+    let message = err
+        .chat_rejection()
+        .map(solen_core::error::ChatRejection::safe_user_message)
+        .or_else(|| {
+            err.chat_failure()
+                .and_then(solen_core::error::ChatFailure::safe_user_message)
+        })
+        .unwrap_or_else(|| err.safe_user_message());
+    let safe_message = format!("{message} [trace: {trace_id}]");
+    match deliver_outbound(shared, inbound, &safe_message, cancel).await {
+        Ok(receipt) if receipt.is_fully_delivered() => TurnOutcome::RepliedSafeError {
+            reason: err.chat_failure(),
+            safe_message,
+            trace_id,
+        },
+        Ok(receipt) => {
+            shared
+                .safe_error_delivery_failures
+                .fetch_add(1, Ordering::AcqRel);
+            let status = receipt.status;
             aster_forge_logging::warn!(
                 trace_id = %trace_id,
-                error_kind = err.kind().as_str(),
-                "dialogue turn failed; returning redacted safe fallback message"
+                status = status.as_str(),
+                "safe error fallback delivery incomplete; reporting explicit incomplete status"
             );
-            let message = err.chat_rejection().map_or_else(
-                || err.safe_user_message(),
-                |reason| reason.safe_user_message(),
+            TurnOutcome::SafeErrorDeliveryIncomplete { trace_id, status }
+        }
+        Err(delivery_err) => {
+            shared
+                .safe_error_delivery_failures
+                .fetch_add(1, Ordering::AcqRel);
+            aster_forge_logging::error!(
+                trace_id = %trace_id,
+                error_kind = delivery_err.kind().as_str(),
+                "safe error fallback delivery failed"
             );
-            let safe_message = format!("{message} [trace: {trace_id}]");
-            match deliver_outbound(shared, inbound, &safe_message, cancel).await {
-                Ok(receipt) if receipt.is_fully_delivered() => Ok(TurnOutcome::RepliedSafeError {
-                    reason: err.chat_failure(),
-                    safe_message,
-                    trace_id,
-                }),
-                Ok(receipt) => {
-                    shared
-                        .safe_error_delivery_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    let status = receipt.status;
-                    aster_forge_logging::warn!(
-                        trace_id = %trace_id,
-                        status = status.as_str(),
-                        "safe error fallback delivery incomplete; reporting explicit incomplete status"
-                    );
-                    Ok(TurnOutcome::SafeErrorDeliveryIncomplete { trace_id, status })
-                }
-                Err(delivery_err) => {
-                    shared
-                        .safe_error_delivery_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    aster_forge_logging::error!(
-                        trace_id = %trace_id,
-                        error_kind = delivery_err.kind().as_str(),
-                        "safe error fallback delivery failed"
-                    );
-                    Ok(TurnOutcome::SafeErrorDeliveryFailed { trace_id })
-                }
-            }
+            TurnOutcome::SafeErrorDeliveryFailed { trace_id }
         }
     }
 }
@@ -157,13 +190,9 @@ async fn deliver_outbound(
     let adapter = EngineCancelAdapter {
         token: cancel.clone(),
     };
-    let receipt = outbound_port
+    outbound_port
         .send_with_receipt(&outbound, Some(&adapter))
-        .await?;
-    if receipt.status != DeliveryStatus::Delivered {
-        aster_forge_logging::warn!(status=?receipt.status,"outbound delivery incomplete; retaining confirmed prefix only");
-    }
-    Ok(receipt)
+        .await
 }
 
 async fn persist_completed_turn(
@@ -234,7 +263,7 @@ impl Drop for InflightSummaryGuard {
 async fn maybe_spawn_summary_compaction(
     shared: &ActorSharedContext,
     key: ConversationKey,
-    covered_until_id: i64,
+    expected_clear_epoch: u64,
 ) {
     let trigger = shared.settings.summary_trigger_messages;
     if trigger == 0 || shared.root_cancel.is_cancelled() {
@@ -242,6 +271,19 @@ async fn maybe_spawn_summary_compaction(
     }
     let gate = Arc::clone(&shared.summary_gate);
     let _registration = shared.summary_gate.lock().await;
+    match shared.current_summary_epoch(&key) {
+        Ok(epoch) if epoch == expected_clear_epoch => {}
+        Ok(_) => return,
+        Err(error) => {
+            aster_forge_logging::warn!(
+                error_kind = error.kind().as_str(),
+                "summary registration failed"
+            );
+            return;
+        }
+    }
+    let epochs = Arc::clone(&shared.summary_epochs);
+    let folds = Arc::clone(&shared.summary_folds);
     let root_cancel = shared.root_cancel.child_token();
     {
         let Ok(mut flights) = shared.summary_inflight.lock() else {
@@ -263,36 +305,44 @@ async fn maybe_spawn_summary_compaction(
     let updated_unix = read_now_unix(&*shared.ports.time_source);
 
     let context_token_budget = shared.settings.context_token_budget;
-    let handle = tokio::spawn(async move {
-        let _reentrancy_guard = guard_token;
-        let permit = tokio::select! {
-            biased;
-            () = root_cancel.cancelled() => return,
-            acquired = summary_sem.acquire_owned() => match acquired {
-                Ok(p) => p,
-                Err(_closed) => return,
-            },
-        };
-        let cancel_adapter = EngineCancelAdapter {
-            token: root_cancel.child_token(),
-        };
-        maybe_compact_summary(
-            SummaryCompactionRequest {
-                key,
-                fallback_covered_until_id: covered_until_id,
-                context_token_budget,
-                trigger_threshold: trigger,
-                updated_unix,
-            },
-            conv_repo,
-            memory_repo,
-            llm,
-            Some(&cancel_adapter),
-            &gate,
-        )
-        .await;
-        drop(permit);
-    });
+    let handle = tokio::spawn(
+        async move {
+            let _reentrancy_guard = guard_token;
+            let permit = tokio::select! {
+                biased;
+                () = root_cancel.cancelled() => return,
+                acquired = summary_sem.acquire_owned() => match acquired {
+                    Ok(p) => p,
+                    Err(_closed) => return,
+                },
+            };
+            let cancel_adapter = EngineCancelAdapter {
+                token: root_cancel.child_token(),
+            };
+            compact_summary_with_state(
+                SummaryCompactionRequest {
+                    key,
+                    fallback_covered_until_id: 0,
+                    context_token_budget,
+                    trigger_threshold: trigger,
+                    updated_unix,
+                },
+                &*conv_repo,
+                &*memory_repo,
+                &*llm,
+                Some(&cancel_adapter),
+                &gate,
+                SummaryFoldContext {
+                    epochs: &epochs,
+                    folds: &folds,
+                    expected_clear_epoch,
+                },
+            )
+            .await;
+            drop(permit);
+        }
+        .with_current_dispatch(),
+    );
     if let Ok(mut guard) = shared.background_tasks.lock() {
         guard.retain(|h| !h.is_finished());
         guard.push(handle);

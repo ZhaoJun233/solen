@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{BoxFuture, CancelTokenPort, ToolSpec, TurnBudgetTracker, VisionCapability};
 use crate::content::ContentBlock;
-use crate::error::SolenError;
+use crate::error::{ChatFailure, SolenError};
 
 /// Single conversational message sent to an LLM provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,16 +164,43 @@ pub struct LlmGeneration {
     pub finish: GenerationFinish,
 }
 
+/// Validated outcome of a generation step when tool execution is permitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationOutcome {
+    /// A non-blank answer without pending calls.
+    FinalAnswer(LlmResponse),
+    /// One or more named calls with object arguments, not a final answer.
+    ToolCalls(LlmResponse),
+}
+
+impl GenerationOutcome {
+    /// Extracts the validated response without distinguishing tools from a final answer.
+    #[must_use]
+    pub fn into_response(self) -> LlmResponse {
+        match self {
+            Self::FinalAnswer(response) | Self::ToolCalls(response) => response,
+        }
+    }
+}
+
 impl LlmGeneration {
+    fn is_blank_stop(&self) -> bool {
+        self.finish == GenerationFinish::Stop
+            && self.response.tool_calls.is_empty()
+            && self.response.text.trim().is_empty()
+    }
+
     /// Gates both tool execution and final output after accounting for this attempt.
     ///
     /// # Errors
     /// Returns a non-retryable, payload-free error on incomplete or inconsistent output.
-    pub fn into_complete(self) -> Result<LlmResponse, SolenError> {
-        use crate::error::ChatFailure;
+    pub fn into_step(self) -> Result<GenerationOutcome, SolenError> {
+        if self.is_blank_stop() {
+            return Err(SolenError::Chat(ChatFailure::Incomplete));
+        }
         let reason = match self.finish {
             GenerationFinish::Stop if self.response.tool_calls.is_empty() => {
-                return Ok(self.response);
+                return Ok(GenerationOutcome::FinalAnswer(self.response));
             }
             GenerationFinish::ToolCalls if !self.response.tool_calls.is_empty() => {
                 if self
@@ -184,7 +211,7 @@ impl LlmGeneration {
                 {
                     return Err(SolenError::Chat(ChatFailure::InvalidToolArguments));
                 }
-                return Ok(self.response);
+                return Ok(GenerationOutcome::ToolCalls(self.response));
             }
             GenerationFinish::InvalidToolArguments => ChatFailure::InvalidToolArguments,
             GenerationFinish::Stop | GenerationFinish::ToolCalls | GenerationFinish::Incomplete => {
@@ -195,6 +222,42 @@ impl LlmGeneration {
             GenerationFinish::Unknown => ChatFailure::UnknownFinish,
         };
         Err(SolenError::Chat(reason))
+    }
+
+    /// Requires an answer suitable for a caller that cannot execute tools.
+    ///
+    /// # Errors
+    /// Rejects pending tools as incomplete and preserves failures from [`Self::into_step`].
+    pub fn into_final_answer(self) -> Result<LlmResponse, SolenError> {
+        match self.into_step()? {
+            GenerationOutcome::FinalAnswer(response) => Ok(response),
+            GenerationOutcome::ToolCalls(_) => Err(SolenError::Chat(ChatFailure::Incomplete)),
+        }
+    }
+
+    /// Requires a final answer after the tool-round budget has been spent.
+    ///
+    /// # Errors
+    /// Only a blank stop or another valid tool round signals exhaustion. Malformed
+    /// calls and upstream failures retain their original reason.
+    pub fn into_convergence_answer(self) -> Result<LlmResponse, SolenError> {
+        if self.is_blank_stop() {
+            return Err(SolenError::Chat(ChatFailure::ToolRoundsExhausted));
+        }
+        match self.into_step()? {
+            GenerationOutcome::FinalAnswer(response) => Ok(response),
+            GenerationOutcome::ToolCalls(_) => {
+                Err(SolenError::Chat(ChatFailure::ToolRoundsExhausted))
+            }
+        }
+    }
+
+    /// Accepts either a final answer or a valid tool round.
+    ///
+    /// # Errors
+    /// Propagates the same validation failures as [`Self::into_step`].
+    pub fn into_complete(self) -> Result<LlmResponse, SolenError> {
+        self.into_step().map(GenerationOutcome::into_response)
     }
 }
 
@@ -383,8 +446,134 @@ pub trait LlmProviderPort: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{
-        LlmRequest, LlmStreamEvent, LlmStreamSink, StreamDeltaState, TokenUsage, TurnBudgetTracker,
+        ChatFailure, GenerationFinish, GenerationOutcome, LlmGeneration, LlmRequest, LlmResponse,
+        LlmStreamEvent, LlmStreamSink, LlmToolCall, SolenError, StreamDeltaState, TokenUsage,
+        TurnBudgetTracker,
     };
+
+    fn generation(
+        finish: GenerationFinish,
+        text: &str,
+        tool_calls: Vec<LlmToolCall>,
+    ) -> LlmGeneration {
+        LlmGeneration {
+            finish,
+            response: LlmResponse {
+                provider_id: "mock".to_owned(),
+                model: "test".to_owned(),
+                text: text.to_owned(),
+                tool_calls,
+                usage: TokenUsage {
+                    input_tokens: 2,
+                    output_tokens: 3,
+                },
+            },
+        }
+    }
+
+    fn call(name: &str, arguments: serde_json::Value) -> LlmToolCall {
+        LlmToolCall {
+            call_id: "test".to_owned(),
+            tool_name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    #[test]
+    fn final_answer_preserves_payload_and_usage_at_every_boundary() {
+        let step = generation(GenerationFinish::Stop, " answer ", vec![]);
+        let answer = step.response.clone();
+        assert_eq!(
+            step.clone().into_step(),
+            Ok(GenerationOutcome::FinalAnswer(answer.clone()))
+        );
+        assert_eq!(step.clone().into_complete(), Ok(answer.clone()));
+        assert_eq!(step.clone().into_final_answer(), Ok(answer.clone()));
+        assert_eq!(step.into_convergence_answer(), Ok(answer));
+    }
+
+    #[test]
+    fn valid_tool_rounds_with_or_without_text_are_never_final_answers() {
+        for text in ["", "transition"] {
+            let step = generation(
+                GenerationFinish::ToolCalls,
+                text,
+                vec![call("test", serde_json::json!({}))],
+            );
+            assert_eq!(
+                step.clone().into_step(),
+                Ok(GenerationOutcome::ToolCalls(step.response.clone()))
+            );
+            assert_eq!(step.clone().into_complete(), Ok(step.response.clone()));
+            assert_eq!(
+                step.clone().into_final_answer(),
+                Err(SolenError::Chat(ChatFailure::Incomplete))
+            );
+            assert_eq!(
+                step.into_convergence_answer(),
+                Err(SolenError::Chat(ChatFailure::ToolRoundsExhausted))
+            );
+        }
+    }
+
+    #[test]
+    fn blank_stop_is_incomplete_except_after_tool_exhaustion() {
+        for text in ["", " \t\n\u{3000}"] {
+            let step = generation(GenerationFinish::Stop, text, vec![]);
+            let error = SolenError::Chat(ChatFailure::Incomplete);
+            assert_eq!(step.clone().into_step(), Err(error.clone()));
+            assert_eq!(step.clone().into_complete(), Err(error.clone()));
+            assert_eq!(step.clone().into_final_answer(), Err(error));
+            assert_eq!(
+                step.into_convergence_answer(),
+                Err(SolenError::Chat(ChatFailure::ToolRoundsExhausted))
+            );
+        }
+    }
+
+    fn assert_failure(step: LlmGeneration, reason: ChatFailure) {
+        let error = SolenError::Chat(reason);
+        assert_eq!(step.clone().into_step(), Err(error.clone()));
+        assert_eq!(step.clone().into_complete(), Err(error.clone()));
+        assert_eq!(step.clone().into_final_answer(), Err(error.clone()));
+        assert_eq!(step.into_convergence_answer(), Err(error));
+    }
+
+    #[test]
+    fn convergence_preserves_upstream_and_inconsistent_finish_failures() {
+        use GenerationFinish as Finish;
+        let valid = call("test", serde_json::json!({}));
+        for (finish, reason) in [
+            (Finish::MaxTokens, ChatFailure::MaxTokens),
+            (Finish::ContentFilter, ChatFailure::ContentFilter),
+            (Finish::Unknown, ChatFailure::UnknownFinish),
+            (
+                Finish::InvalidToolArguments,
+                ChatFailure::InvalidToolArguments,
+            ),
+            (Finish::Incomplete, ChatFailure::Incomplete),
+        ] {
+            assert_failure(generation(finish, "", vec![]), reason);
+            assert_failure(generation(finish, "text", vec![valid.clone()]), reason);
+        }
+        assert_failure(
+            generation(Finish::Stop, "", vec![valid.clone()]),
+            ChatFailure::Incomplete,
+        );
+        assert_failure(
+            generation(Finish::ToolCalls, "text", vec![]),
+            ChatFailure::Incomplete,
+        );
+        for bad in [
+            call(" ", serde_json::json!({})),
+            call("test", serde_json::json!([])),
+        ] {
+            assert_failure(
+                generation(Finish::ToolCalls, "text", vec![valid.clone(), bad]),
+                ChatFailure::InvalidToolArguments,
+            );
+        }
+    }
 
     #[test]
     fn generation_outcomes_gate_answers_and_tools_independently_of_transport() {

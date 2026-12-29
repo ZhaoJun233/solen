@@ -276,7 +276,7 @@ async fn b2_quote_ref_reservation_covers_serialized_wire_bytes() {
                     .and_then(serde_json::Value::as_str)
                     .map_or(0, str::len);
                 content_record.store(len, Ordering::Release);
-                sse_response("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                sse_response("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
             }
         }),
     );

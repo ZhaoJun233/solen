@@ -1,6 +1,7 @@
 //! `OneBot` v11 (`NapCat`) production channel adapter: Forward WS, Reverse WS, HTTP API,
 //! constant-time token auth, self-echo filtering, quote lookup, and SSRF-bounded image intake.
 
+mod delivery;
 mod envelope;
 mod http;
 pub mod protocol;
@@ -26,11 +27,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::media::{ImageFetchPort, ImageFetcher};
-use crate::onebot::protocol::{
-    OneBotApiResponse, OneBotFrame, OneBotMessageEvent, OneBotMetaEvent, OneBotSegment,
-    parse_onebot_frame, unsupported_segment_placeholder,
+use self::delivery::OneBotWsActionReply;
+use self::protocol::{
+    OneBotMessageEvent, OneBotMetaEvent, OneBotSegment, ParsedOneBotFrame,
+    parse_onebot_frame_classified, unsupported_segment_placeholder,
 };
+use crate::media::{ImageFetchPort, ImageFetcher};
+
+pub use self::envelope::parse_onebot_http_response;
 
 pub use self::ws::compute_jittered_backoff;
 
@@ -106,8 +110,7 @@ pub struct OneBotV11Channel {
     active_ws: Mutex<Option<ActiveWsSlot>>,
     next_conn_id: AtomicU64,
     connected: AtomicBool,
-    pending_actions:
-        Mutex<BTreeMap<String, oneshot::Sender<Result<OneBotApiResponse, SolenError>>>>,
+    pending_actions: Mutex<BTreeMap<String, oneshot::Sender<OneBotWsActionReply>>>,
     bad_frames: Mutex<BTreeMap<u64, u32>>,
     bad_frame_poison_logged: AtomicBool,
     metrics: OneBotMetrics,
@@ -249,14 +252,14 @@ impl OneBotV11Channel {
             .map(|(_, event)| event)
     }
 
-    fn parse_frame(&self, raw: &str) -> Result<OneBotFrame, SolenError> {
+    fn parse_frame(&self, raw: &str) -> Result<ParsedOneBotFrame, SolenError> {
         if raw.len() > self.config.max_ws_frame_bytes {
             return Err(SolenError::PolicyDenied {
                 component: "channels",
                 reason: "ws_frame_too_large",
             });
         }
-        Ok(parse_onebot_frame(raw))
+        Ok(parse_onebot_frame_classified(raw))
     }
 
     // Parsing may be expensive; only the synchronous state changes need to serialize with handover.
@@ -276,51 +279,49 @@ impl OneBotV11Channel {
     fn route_parsed(
         &self,
         connection_id: u64,
-        frame: OneBotFrame,
+        frame: ParsedOneBotFrame,
     ) -> Result<(bool, Option<OneBotMessageEvent>), SolenError> {
+        use OneBotWsActionReply::{Confirmed, DefiniteFailure, Uncertain};
+        let permanent = |detail| SolenError::Permanent {
+            component: "channels",
+            detail,
+        };
         match frame {
-            OneBotFrame::Message(event) => {
+            ParsedOneBotFrame::Message(event) => {
                 self.touch_heartbeat();
                 Ok((true, Some(event)))
             }
-            OneBotFrame::Meta(meta) => {
+            ParsedOneBotFrame::Meta(meta) => {
                 self.touch_heartbeat();
                 self.handle_meta_event(&meta);
                 Ok((true, None))
             }
-            OneBotFrame::ApiResponse(resp) => {
+            ParsedOneBotFrame::ApiResponse(resp) => {
                 self.touch_heartbeat();
                 let echo = resp.echo.clone();
-                self.resolve_pending_action(&echo, Ok(resp))?;
+                self.resolve_pending_action(&echo, Confirmed(resp))?;
                 Ok((true, None))
             }
-            OneBotFrame::ApiFailure { echo, detail } => {
+            ParsedOneBotFrame::ApiFailure { echo, detail } => {
                 self.touch_heartbeat();
-                self.resolve_pending_action(
-                    &echo,
-                    Err(SolenError::Permanent {
-                        component: "channels",
-                        detail,
-                    }),
-                )?;
+                self.resolve_pending_action(&echo, DefiniteFailure(permanent(detail)))?;
                 Ok((true, None))
             }
-            OneBotFrame::InvalidApiResponse { echo, detail } => {
+            ParsedOneBotFrame::ApiAsync { echo, detail } => {
+                self.touch_heartbeat();
+                self.resolve_pending_action(&echo, Uncertain(permanent(detail)))?;
+                Ok((true, None))
+            }
+            ParsedOneBotFrame::InvalidApiResponse { echo, detail } => {
                 self.record_bad_frame(connection_id, "invalid_api_envelope");
-                self.resolve_pending_action(
-                    &echo,
-                    Err(SolenError::Permanent {
-                        component: "channels",
-                        detail,
-                    }),
-                )?;
+                self.resolve_pending_action(&echo, Uncertain(permanent(detail)))?;
                 Ok((false, None))
             }
-            OneBotFrame::NonMessage => {
+            ParsedOneBotFrame::NonMessage => {
                 self.touch_heartbeat();
                 Ok((true, None))
             }
-            OneBotFrame::Malformed => {
+            ParsedOneBotFrame::Malformed => {
                 self.record_bad_frame(connection_id, "malformed_frame");
                 Ok((false, None))
             }
@@ -330,7 +331,7 @@ impl OneBotV11Channel {
     fn resolve_pending_action(
         &self,
         echo: &str,
-        outcome: Result<OneBotApiResponse, SolenError>,
+        outcome: OneBotWsActionReply,
     ) -> Result<(), SolenError> {
         let mut pending =
             self.pending_actions

@@ -145,6 +145,12 @@ pub struct OutboundDeliveryReceipt {
 }
 
 impl OutboundDeliveryReceipt {
+    /// Whether any text or message ID was confirmed, even if later chunks were not.
+    #[must_use]
+    pub fn has_confirmed_delivery(&self) -> bool {
+        !self.delivered_text.is_empty() || !self.message_ids.is_empty()
+    }
+
     /// Returns `true` only when this receipt confirms complete platform delivery.
     #[must_use]
     pub const fn is_fully_delivered(&self) -> bool {
@@ -157,6 +163,9 @@ pub trait ChannelOutboundPort: Send + Sync {
     /// Channel kind served by this outbound adapter.
     fn channel_kind(&self) -> ChannelKind;
     /// Legacy single-send adapters confirm the original text as one delivery.
+    /// Multi-chunk adapters must override this and share a private receipt implementation
+    /// with [`Self::send`]. Preserve confirmed prefixes, never automatically resend, and
+    /// report success from `send` only for [`DeliveryStatus::Delivered`].
     fn send_with_receipt<'a>(
         &'a self,
         message: &'a OutboundMessage,
@@ -488,6 +497,18 @@ mod tests {
             message_ids: Vec::new(),
             delivered_text: String::new(),
         }
+    }
+
+    #[test]
+    fn confirmed_prefix_depends_on_text_or_ids_not_completion() {
+        assert!(!receipt(DeliveryStatus::Delivered).has_confirmed_delivery());
+        let mut partial = receipt(DeliveryStatus::PartialDelivered);
+        partial.delivered_text = " ".to_owned();
+        assert!(partial.has_confirmed_delivery());
+        let mut uncertain = receipt(DeliveryStatus::Uncertain);
+        assert!(!uncertain.has_confirmed_delivery());
+        uncertain.message_ids.push("10001".to_owned());
+        assert!(uncertain.has_confirmed_delivery());
     }
 
     #[test]

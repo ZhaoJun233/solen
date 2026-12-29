@@ -24,6 +24,16 @@ use super::{
 use snapshot::DatabaseSignature;
 use snapshot::DatabaseSnapshot;
 
+#[cfg(test)]
+use tokio::sync::oneshot;
+
+#[cfg(test)]
+pub(super) struct PostVacuumHook {
+    reached: oneshot::Sender<PathBuf>,
+    resume: oneshot::Receiver<()>,
+    worker: oneshot::Sender<tokio::task::JoinHandle<()>>,
+}
+
 impl SolenStorage {
     /// Creates an atomic online hot backup at `target` via `VACUUM INTO ?`.
     ///
@@ -43,6 +53,28 @@ impl SolenStorage {
     /// Returns [`StorageError`] on invalid destination path, `SQLite` backup failure, publish
     /// collision, staging identity mismatch, or post-write integrity verification failure.
     pub async fn backup_to(&self, target: &Path) -> Result<PathBuf, StorageError> {
+        self.backup_to_inner(
+            target,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn backup_to_with_post_vacuum_hook(
+        &self,
+        target: &Path,
+        hook: Option<PostVacuumHook>,
+    ) -> Result<PathBuf, StorageError> {
+        self.backup_to_inner(target, hook).await
+    }
+
+    async fn backup_to_inner(
+        &self,
+        target: &Path,
+        #[cfg(test)] post_vacuum_hook: Option<PostVacuumHook>,
+    ) -> Result<PathBuf, StorageError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StorageError::Closed);
         }
@@ -75,7 +107,11 @@ impl SolenStorage {
         let worker_target = validated.clone();
         let worker_cancelled = Arc::clone(&cancelled);
         let (sender, receiver) = tokio::sync::oneshot::channel::<Result<PathBuf, StorageError>>();
-        drop(tokio::spawn(async move {
+        #[cfg(test)]
+        let (worker_tx, pause) = post_vacuum_hook
+            .map(|hook| (hook.worker, (hook.reached, hook.resume)))
+            .unzip();
+        let worker = tokio::spawn(async move {
             let _backup_gate = backup_gate.lock().await;
             let mut guard = staging::StagingGuard::begin(&worker_stage_dir, &worker_stage_file);
             let outcome = run_backup_worker(
@@ -85,6 +121,8 @@ impl SolenStorage {
                 &worker_target,
                 &worker_cancelled,
                 &mut guard,
+                #[cfg(test)]
+                pause,
             )
             .await;
             match outcome {
@@ -99,8 +137,16 @@ impl SolenStorage {
                     drop(sender.send(Err(failure)));
                 }
             }
-        }));
+        });
         let cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
+        #[cfg(test)]
+        if let Some(tx) = worker_tx {
+            tx.send(worker).map_err(|_handle| {
+                StorageError::Io(io::Error::other("backup worker observer closed"))
+            })?;
+        }
+        #[cfg(not(test))]
+        drop(worker);
         let reply = receiver.await;
         cancel_guard.disarm();
         match reply {
@@ -220,6 +266,7 @@ async fn run_backup_worker(
     target: &Path,
     cancelled: &AtomicBool,
     guard: &mut staging::StagingGuard,
+    #[cfg(test)] pause: Option<(oneshot::Sender<PathBuf>, oneshot::Receiver<()>)>,
 ) -> Result<(), StorageError> {
     // Exclusively create and pin the staging object before SQLite ever touches the path.
     guard.create_stage_file()?;
@@ -244,6 +291,16 @@ async fn run_backup_worker(
     }
     vacuum.map_err(driver_op_error)?;
     ensure_not_cancelled(cancelled)?;
+    #[cfg(test)]
+    if let Some((reached, resume)) = pause {
+        reached
+            .send(stage_file.to_owned())
+            .map_err(|_path| StorageError::Io(io::Error::other("post-vacuum observer closed")))?;
+        resume
+            .await
+            .map_err(|_closed| StorageError::Io(io::Error::other("post-vacuum resume closed")))?;
+        ensure_not_cancelled(cancelled)?;
+    }
     let identity = guard.fingerprint_created()?;
     let post_snapshot = snapshot::read_source_snapshot(handles.writer()).await?;
     ensure_not_cancelled(cancelled)?;

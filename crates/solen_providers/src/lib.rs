@@ -74,6 +74,8 @@ mod budget_test_support;
 mod budget_tests;
 
 #[cfg(test)]
+mod r7_tests;
+#[cfg(test)]
 mod s2_r2_tests;
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use http::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use solen_core::error::SolenError;
-use solen_core::ports::WsFrameSender;
+use solen_core::ports::{CancelTokenPort, WsFrameSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::protocol::OneBotApiResponse;
+use super::delivery::{ActionFailure, OneBotWsActionReply};
 use super::{ActiveWsSlot, OneBotV11Channel};
 
 /// Bounded queue depth for outbound `WebSocket` frames on a forward connection.
@@ -387,7 +387,7 @@ impl OneBotV11Channel {
     fn register_pending_action<'a>(
         &'a self,
         echo: &str,
-        waiter: oneshot::Sender<Result<OneBotApiResponse, SolenError>>,
+        waiter: oneshot::Sender<OneBotWsActionReply>,
     ) -> Result<PendingActionGuard<'a>, SolenError> {
         let mut pending =
             self.pending_actions
@@ -409,13 +409,18 @@ impl OneBotV11Channel {
         })
     }
 
-    pub(super) async fn call_ws_action(
+    pub(super) async fn call_ws_action_classified(
         &self,
         action: &str,
         params: Value,
-    ) -> Result<Value, SolenError> {
+        cancel: Option<&dyn CancelTokenPort>,
+    ) -> Result<Value, ActionFailure> {
+        use ActionFailure::{CancelledBeforeSend, DefiniteFailure, Uncertain};
+        if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+            return Err(CancelledBeforeSend);
+        }
         let echo = Uuid::new_v4().simple().to_string();
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let (sender, _pending_guard) = {
             let guard = self
                 .active_ws
@@ -423,14 +428,18 @@ impl OneBotV11Channel {
                 .map_err(|_lock_err| SolenError::Internal {
                     component: "channels",
                     detail: "onebot active_ws lock poisoned".to_owned(),
-                })?;
-            let slot = guard.as_ref().ok_or_else(|| SolenError::Transient {
-                component: "channels",
-                detail: format!("onebot websocket not connected for action '{action}'"),
+                })
+                .map_err(DefiniteFailure)?;
+            let slot = guard.as_ref().ok_or_else(|| {
+                DefiniteFailure(SolenError::Transient {
+                    component: "channels",
+                    detail: format!("onebot websocket not connected for action '{action}'"),
+                })
             })?;
             (
                 Arc::clone(&slot.sender),
-                self.register_pending_action(&echo, tx)?,
+                self.register_pending_action(&echo, tx)
+                    .map_err(DefiniteFailure)?,
             )
         };
 
@@ -438,24 +447,31 @@ impl OneBotV11Channel {
             "action": action,
             "params": params,
             "echo": echo,
-        });
-        sender.send_text(frame.to_string())?;
+        })
+        .to_string();
+        if cancel.is_some_and(CancelTokenPort::is_cancelled) {
+            return Err(CancelledBeforeSend);
+        }
+        sender.send_text(frame).map_err(DefiniteFailure)?;
 
         let timeout = Duration::from_millis(self.config.http_timeout_ms.max(500));
-        let received = match tokio::time::timeout(timeout, rx).await {
-            Ok(received) => received,
-            Err(_elapsed) => {
-                return Err(SolenError::Transient {
+        tokio::select! {
+            biased;
+            received = &mut rx => match received {
+                Ok(OneBotWsActionReply::Confirmed(resp)) => Ok(resp.data),
+                Ok(OneBotWsActionReply::DefiniteFailure(err)) => Err(DefiniteFailure(err)),
+                Ok(OneBotWsActionReply::Uncertain(err)) => Err(Uncertain(err)),
+                Err(_closed) => Err(Uncertain(SolenError::Transient {
                     component: "channels",
-                    detail: format!("onebot ws action '{action}' timed out"),
-                });
-            }
-        };
-        let outcome = received.map_err(|_closed| SolenError::Transient {
-            component: "channels",
-            detail: format!("onebot ws disconnected while awaiting '{action}'"),
-        })?;
-        Ok(outcome?.data)
+                    detail: format!("onebot ws disconnected while awaiting '{action}'"),
+                })),
+            },
+            () = crate::cancelled(cancel) => Err(ActionFailure::cancelled_in_flight()),
+            () = tokio::time::sleep(timeout) => Err(Uncertain(SolenError::Transient {
+                component: "channels",
+                detail: format!("onebot ws action '{action}' timed out"),
+            })),
+        }
     }
 }
 

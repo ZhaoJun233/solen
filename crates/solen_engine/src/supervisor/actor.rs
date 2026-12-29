@@ -11,7 +11,7 @@ use solen_core::config::{ConversationPacingOverride, MIN_GROUP_INTERJECTION_COOL
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
 use solen_core::policy::ChatVisibility;
-use solen_core::ports::{ConversationRecord, InboundMessage};
+use solen_core::ports::{ConversationRecord, DeliveryStatus, InboundMessage};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -301,7 +301,13 @@ async fn run_conversation_actor(
     let mut pacing_state = ReplyPacingState::default();
     while let Some(head) = mailbox.pop().await {
         if actor_cancel.is_cancelled() || head.turn_cancel.is_cancelled() {
-            finish_batch(mailbox, shared, vec![head], &Ok(TurnOutcome::Cancelled)).await;
+            finish_batch(
+                mailbox,
+                shared,
+                vec![head],
+                Ok(TurnOutcome::Cancelled.into()),
+            )
+            .await;
             continue;
         }
 
@@ -313,7 +319,7 @@ async fn run_conversation_actor(
         {
             Ok(found) => found,
             Err(err) => {
-                finish_batch(mailbox, shared, vec![head], &Err(err)).await;
+                finish_batch(mailbox, shared, vec![head], Err(err.into())).await;
                 continue;
             }
         };
@@ -338,12 +344,14 @@ async fn run_conversation_actor(
         };
 
         let outcome = if cancelled || actor_cancel.is_cancelled() {
-            Ok(TurnOutcome::Cancelled)
+            Ok(TurnOutcome::Cancelled.into())
         } else {
-            batch = filter_platform_replays(shared, batch).await;
-            execute_batch_turn(shared, &mut pacing_state, &mut batch).await
+            match filter_platform_replays(shared, &mut batch).await {
+                Ok(()) => execute_batch_turn(shared, &mut pacing_state, &mut batch).await,
+                Err(err) => Err(err.into()),
+            }
         };
-        finish_batch(mailbox, shared, batch, &outcome).await;
+        finish_batch(mailbox, shared, batch, outcome).await;
     }
 }
 
@@ -351,49 +359,155 @@ async fn run_conversation_actor(
 // Different event keys in one burst can also refer to the same not-yet-committed platform ID.
 async fn filter_platform_replays(
     shared: &ActorSharedContext,
-    batch: Vec<TurnWork>,
-) -> Vec<TurnWork> {
+    batch: &mut Vec<TurnWork>,
+) -> Result<(), SolenError> {
     let mut seen = BTreeSet::new();
-    let mut fresh = Vec::with_capacity(batch.len());
-    for item in batch {
-        let Some(id) = &item.inbound.platform_msg_id else {
-            fresh.push(item);
-            continue;
-        };
-        let result = if seen.contains(id) {
-            Ok(true)
+    let mut index = 0usize;
+    while let Some(item) = batch.get(index) {
+        if let Some(id) = &item.inbound.platform_msg_id
+            && (!seen.insert(id.clone())
+                || shared
+                    .ports
+                    .conversations
+                    .has_platform_message(&item.inbound.conversation_key, id)
+                    .await?)
+        {
+            let duplicate = batch.remove(index);
+            duplicate.turn_cancel.cancel();
+            drop(duplicate.reply_tx.send(Ok(TurnOutcome::Duplicate)));
         } else {
-            shared
-                .ports
-                .conversations
-                .has_platform_message(&item.inbound.conversation_key, id)
-                .await
-        };
-        let outcome = match result {
-            Ok(false) => {
-                seen.insert(id.clone());
-                fresh.push(item);
-                continue;
-            }
-            Ok(true) => Ok(TurnOutcome::Duplicate),
-            Err(err) => item.release(&shared.ingress).await.and(Err(err)),
-        };
-        item.turn_cancel.cancel();
-        drop(item.reply_tx.send(outcome));
+            index = index.saturating_add(1);
+        }
     }
-    fresh
+    Ok(())
+}
+
+pub(super) enum TurnFailureStage {
+    TurnPrepare,
+    OutboundDelivery,
+    TurnCommit {
+        delivery_status: DeliveryStatus,
+        confirmed_ids: usize,
+        has_confirmed_delivery: bool,
+    },
+    LocalRejected,
+}
+
+pub(super) struct TurnFailure {
+    pub(super) stage: TurnFailureStage,
+    pub(super) error: SolenError,
+}
+
+impl From<SolenError> for TurnFailure {
+    fn from(error: SolenError) -> Self {
+        Self {
+            stage: TurnFailureStage::TurnPrepare,
+            error,
+        }
+    }
+}
+
+pub(super) struct BatchExecution {
+    pub(super) outcome: TurnOutcome,
+    pub(super) confirmed_ids: usize,
+    pub(super) has_confirmed_delivery: bool,
+}
+
+impl From<TurnOutcome> for BatchExecution {
+    fn from(outcome: TurnOutcome) -> Self {
+        Self {
+            outcome,
+            confirmed_ids: 0,
+            has_confirmed_delivery: false,
+        }
+    }
+}
+
+pub(super) type BatchResult = Result<BatchExecution, TurnFailure>;
+
+fn report_batch(shared: &ActorSharedContext, batch_size: usize, execution: &BatchResult) {
+    let trace = || format!("tr-{:06}", shared.trace_seq.fetch_add(1, Ordering::AcqRel));
+    match execution {
+        Err(TurnFailure {
+            stage:
+                TurnFailureStage::TurnCommit {
+                    delivery_status,
+                    confirmed_ids,
+                    has_confirmed_delivery,
+                },
+            error,
+        }) => {
+            shared.turn_commit_failures.fetch_add(1, Ordering::AcqRel);
+            aster_forge_logging::error!(
+                stage = "turn_commit",
+                delivery_status = delivery_status.as_str(),
+                confirmed_ids,
+                has_confirmed_delivery,
+                error_kind = error.kind().as_str(),
+                trace_id = %trace(),
+                batch_size,
+                "turn commit failed after outbound receipt"
+            );
+        }
+        Err(failure) if !matches!(failure.error, SolenError::Cancelled { .. }) => {
+            let stage = match failure.stage {
+                TurnFailureStage::OutboundDelivery => {
+                    shared
+                        .ordinary_delivery_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    "outbound_delivery"
+                }
+                TurnFailureStage::TurnPrepare => "turn_prepare",
+                TurnFailureStage::LocalRejected | TurnFailureStage::TurnCommit { .. } => return,
+            };
+            aster_forge_logging::warn!(
+                stage,
+                error_kind = failure.error.kind().as_str(),
+                trace_id = %trace(),
+                batch_size,
+                "turn failed"
+            );
+        }
+        Ok(BatchExecution {
+            outcome: TurnOutcome::Replied { status, .. },
+            confirmed_ids,
+            has_confirmed_delivery,
+        }) if !status.is_complete() => {
+            aster_forge_logging::warn!(
+                stage = "outbound_delivery",
+                delivery_status = status.as_str(),
+                confirmed_ids,
+                has_confirmed_delivery,
+                trace_id = %trace(),
+                batch_size,
+                "outbound delivery incomplete; retained confirmed prefix only"
+            );
+        }
+        Ok(_) | Err(_) => {}
+    }
 }
 
 async fn finish_batch(
     mailbox: &BoundedMailbox,
     shared: &ActorSharedContext,
     batch: Vec<TurnWork>,
-    outcome: &Result<TurnOutcome, SolenError>,
+    execution: BatchResult,
 ) {
+    report_batch(shared, batch.len(), &execution);
+    // A failed commit cannot undo an external send, even if storage reports cancellation.
     let cancelled = matches!(
-        outcome,
-        Ok(TurnOutcome::Cancelled) | Err(SolenError::Cancelled { .. })
+        &execution,
+        Ok(BatchExecution {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }) | Err(TurnFailure {
+            stage: TurnFailureStage::TurnPrepare | TurnFailureStage::OutboundDelivery,
+            error: SolenError::Cancelled { .. }
+        })
     );
+    let outcome = execution
+        .map(|done| done.outcome)
+        .map_err(|failure| failure.error);
     for item in batch {
         item.turn_cancel.cancel();
         let result = if cancelled {

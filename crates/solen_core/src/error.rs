@@ -61,6 +61,7 @@ impl ErrorKind {
 
 /// Payload-free reasons safe to expose across the local protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChatFailure {
     /// Upstream output budget exhausted.
     MaxTokens,
@@ -76,10 +77,14 @@ pub enum ChatFailure {
     InvalidToolArguments,
     /// Encoded local response exceeds the frame limit.
     ResponseTooLarge,
+    /// Tool rounds exhausted without a usable final answer.
+    ToolRoundsExhausted,
+    /// Upstream SSE contained invalid UTF-8 before payload validation.
+    InvalidStreamEncoding,
 }
 
 impl ChatFailure {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::MaxTokens,
         Self::ContentFilter,
         Self::Incomplete,
@@ -87,6 +92,8 @@ impl ChatFailure {
         Self::TransportInterrupted,
         Self::InvalidToolArguments,
         Self::ResponseTooLarge,
+        Self::ToolRoundsExhausted,
+        Self::InvalidStreamEncoding,
     ];
 
     /// Stable protocol code, never a provider string.
@@ -100,6 +107,28 @@ impl ChatFailure {
             Self::TransportInterrupted => "transport_interrupted",
             Self::InvalidToolArguments => "invalid_tool_arguments",
             Self::ResponseTooLarge => "response_too_large",
+            Self::ToolRoundsExhausted => "tool_rounds_exhausted",
+            Self::InvalidStreamEncoding => "invalid_stream_encoding",
+        }
+    }
+
+    /// Failure-specific advice, or `None` to retain the generic [`SolenError`] message.
+    #[must_use]
+    pub const fn safe_user_message(self) -> Option<&'static str> {
+        match self {
+            Self::ToolRoundsExhausted => {
+                Some("The assistant reached the maximum tool rounds without a final answer.")
+            }
+            Self::InvalidStreamEncoding => {
+                Some("The upstream response could not be decoded safely. Please try again shortly.")
+            }
+            Self::MaxTokens
+            | Self::ContentFilter
+            | Self::Incomplete
+            | Self::UnknownFinish
+            | Self::TransportInterrupted
+            | Self::InvalidToolArguments
+            | Self::ResponseTooLarge => None,
         }
     }
 
@@ -260,7 +289,36 @@ impl SolenError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatRejection, ErrorKind, SolenError};
+    use super::{ChatFailure, ChatRejection, ErrorKind, SolenError};
+
+    #[test]
+    fn chat_failure_codes_round_trip_and_only_transport_is_retryable() {
+        for reason in ChatFailure::ALL {
+            assert_eq!(ChatFailure::from_code(reason.as_str()), Some(reason));
+            let kind = if reason == ChatFailure::TransportInterrupted {
+                ErrorKind::Transient
+            } else {
+                ErrorKind::Permanent
+            };
+            assert_eq!(SolenError::Chat(reason).kind(), kind);
+            assert_eq!(
+                reason.safe_user_message().is_some(),
+                matches!(
+                    reason,
+                    ChatFailure::ToolRoundsExhausted | ChatFailure::InvalidStreamEncoding
+                )
+            );
+        }
+        assert_eq!(ChatFailure::from_code("unknown"), None);
+        assert_eq!(
+            ChatFailure::from_code("tool_rounds_exhausted"),
+            Some(ChatFailure::ToolRoundsExhausted)
+        );
+        assert_eq!(
+            ChatFailure::from_code("invalid_stream_encoding"),
+            Some(ChatFailure::InvalidStreamEncoding)
+        );
+    }
 
     #[test]
     fn chat_rejections_are_permanent_and_allowlisted() {
