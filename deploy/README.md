@@ -18,11 +18,21 @@ docker compose up -d --wait
 docker compose exec solen solen doctor
 ```
 
+## Upgrades, backups and recovery
+
+Use a literal filesystem path for `storage.data_dir`, not a SQLite URL. `%20` means the three characters `%20`, not a space. If startup detects a possible database at a decoded path, stop all writers and preserve both directories for comparison. Do not merge them automatically.
+
+1. Before upgrading, run `solen backup` to a new file outside the data directory. Check that `sqlite3 -readonly BACKUP 'PRAGMA integrity_check;'` returns `ok`. The snapshot covers only the database. Securely retain the configuration and matching `master.key` or external `SOLEN_MASTER_KEY` separately.
+2. Stop `solend` before restoring. Graceful shutdown attempts a `TRUNCATE` WAL checkpoint, but readers can prevent completion. Check the shutdown logs and preserve the old directory intact, including any WAL. Never copy just the live `solen.db` or pair a restored snapshot with old WAL files.
+3. Restore the verified snapshot as `solen.db` in a fresh directory owned by the service account (`0700` directory, `0600` database and key file). Restore the matching key and point the configuration at that directory. Run `solen doctor --offline` with that configuration before startup, then `solen doctor` and `solen status` after startup. For rollback, use the pre-upgrade snapshot with the previous version.
+
+## Local image and legacy cutover prerequisites
+
 Build on CI or a development machine, never on the small production host. Load the verified image locally and set `SOLEN_IMAGE` to its immutable ID. Use a trusted Linux host with Bash, Docker, GNU coreutils, awk, flock and curl. Use plain absolute paths without spaces or symlinks. Reserve a dedicated work directory in a trusted parent. The selected non-root UID:GID must already have read access to the source files and search access to their directories. Never change legacy permissions or mount legacy data for writing. Run all steps as the same operator.
 
 ## Fresh deployment boundary
 
-For a fresh non-migrated service, use the Compose template with a **dedicated external network**, a pre-created data directory (mode `0700`), and a copy of the example config. The checked-in template defaults `SOLEN_DOCKER_NETWORK` to the legacy stack's shared network and `SOLEN_IMAGE` to `solen:local`; override both before use: create a dedicated external network, set `SOLEN_DOCKER_NETWORK` to that network, and set `SOLEN_IMAGE` to the verified immutable image ID. Never attach a fresh Solen service to the legacy shared network.
+For a fresh non-migrated service using `deploy/docker-compose.solen.yml`, use a **dedicated external network**, a pre-created data directory (mode `0700`), and a copy of the example config. The checked-in template defaults `SOLEN_DOCKER_NETWORK` to the legacy stack's shared network and `SOLEN_IMAGE` to `solen:local`; override both before use: create a dedicated external network, set `SOLEN_DOCKER_NETWORK` to that network, and set `SOLEN_IMAGE` to the verified immutable image ID. Never attach a fresh Solen service to the legacy shared network.
 
 Copy `.env.solen.example` outside version control, mode `0600`. Supply a fresh random control token (e.g. 32 random bytes encoded as hex) via a secret manager. `/api/v1/*` is a single-operator shared Bearer full-power management plane: keep the published port on host loopback or behind a trusted same-origin HTTPS proxy, and recreate the container after token rotation. The systemd alternative uses a dedicated non-root `solen` account and a mode `0600` `/etc/solen/solen.env` containing only the token and environment references.
 
