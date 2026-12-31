@@ -89,7 +89,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     # FTS5 virtual and shadow tables are not product tables.
     tables = {row[0] for row in db.execute("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'")}
     core = set('meta settings secrets model_providers conversations messages conversation_summaries '
-               'memory_facts access_rules inbound_dedup token_budget_attempts'.split())
+               'memory_facts access_rules inbound_dedup token_budget_attempts assistant_message_ids'.split())
     if sys.argv[2] == 'true':
         core.add('scheduled_jobs')
     metadata = {'seaql_migrations', 'aster_forge_migrations'}

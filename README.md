@@ -50,7 +50,7 @@
 | Layer | Crate | Role |
 | :---: | :--- | :--- |
 | **L0** | `solen_core` | Pure domain models, multimodal blocks, typed errors, RBAC policy, config DTOs, redaction, and port traits (zero IO) |
-| **L1** | `solen_storage` | SQLite WAL persistence (`11 + 1` tables), dual-track secrets, `VACUUM INTO` hot backups, and read-only legacy migration (`v14..=v20`) guards |
+| **L1** | `solen_storage` | SQLite WAL persistence (12 core tables plus `scheduled_jobs` with `reminders`), dual-track secrets, `VACUUM INTO` hot backups, and read-only legacy migration (`v14..=v20`) guards |
 | **L1** | `solen_providers` | Multi-provider LLM HTTP/SSE routing, failover, circuit breaker, and token accounting |
 | **L1** | `solen_channels` | Four channel adapters: `Local`, `OneBot v11`, `Feishu`, and `QQ Official` (`official:` isolation, disabled by default) |
 | **L1** | `solen_plugins` | Unified `ToolProvider` host (native Rust tools + SSRF-guarded MCP client) |
