@@ -30,6 +30,9 @@ mod r2_tests;
 mod r7_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod tool_loop;
+#[cfg(not(test))]
 mod tool_loop;
 mod turn_state;
 mod turns;
@@ -169,6 +172,7 @@ struct TurnWork {
     role: PrincipalRole,
     direct_allowlisted: bool,
     allowed_tools: Vec<String>,
+    quotes_bot: bool,
     sink: Option<Arc<dyn LlmStreamSink>>,
     turn_cancel: CancellationToken,
     reply_tx: oneshot::Sender<Result<TurnOutcome, SolenError>>,
@@ -226,7 +230,8 @@ struct ActorSharedContext {
     enrichment: EnrichmentRegistry,
     ingress: Arc<IngressGuard>,
     monotonic_clock: Arc<dyn MonotonicClock>,
-    cooldowns: Mutex<BTreeMap<ConversationKey, Duration>>,
+    cooldowns: actor::Cooldowns,
+    notice_cooldowns: actor::Cooldowns,
     summary_gate: Arc<tokio::sync::Mutex<()>>,
     summary_epochs: Arc<Mutex<BTreeMap<ConversationKey, u64>>>,
     summary_folds: Arc<Mutex<SummaryFoldCache>>,
@@ -365,6 +370,7 @@ impl ConversationSupervisor {
             ingress: Arc::clone(&guard),
             monotonic_clock,
             cooldowns: Mutex::default(),
+            notice_cooldowns: Mutex::default(),
             summary_gate: Arc::default(),
             summary_epochs: Arc::default(),
             summary_folds: Arc::default(),
@@ -615,6 +621,7 @@ impl ConversationSupervisor {
             role,
             direct_allowlisted,
             allowed_tools,
+            quotes_bot: false,
             sink,
             seen_unix: now_unix,
             turn_cancel: child_cancel,
@@ -652,7 +659,7 @@ impl ConversationSupervisor {
         }
     }
 
-    /// Evicts idle actors whose inactivity duration meets or exceeds `actor_idle_evict_secs`.
+    /// Evicts actors after both the idle threshold and any QQ follow-up window have elapsed.
     /// Returns the number of evicted actors.
     pub async fn reap_idle_actors(&self) -> usize {
         let now = self.shared.monotonic_clock.now_monotonic();
@@ -709,15 +716,16 @@ impl ConversationSupervisor {
             token.cancel();
         }
         self.shared.ports.memory.delete_summary(key).await?;
-        // Both resident and recreated actors consult this same deadline map.
-        self.shared
-            .cooldowns
-            .lock()
-            .map_err(|_poisoned| SolenError::Internal {
-                component: "engine",
-                detail: "interjection cooldown lock poisoned".to_owned(),
-            })?
-            .remove(key);
+        // Both resident and recreated actors consult these same deadline maps.
+        for deadlines in [&self.shared.cooldowns, &self.shared.notice_cooldowns] {
+            deadlines
+                .lock()
+                .map_err(|_poisoned| SolenError::Internal {
+                    component: "engine",
+                    detail: "group cooldown lock poisoned".to_owned(),
+                })?
+                .remove(key);
+        }
         Ok(())
     }
 

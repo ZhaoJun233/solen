@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use solen_core::channel::ConversationKey;
+use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::content::ContentBlock;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::policy::{
@@ -20,7 +20,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::policy::{PolicyGuard, PolicySnapshot, TurnAuth, policy_tool_execution_current};
+use super::policy::{
+    PolicyGuard, PolicySnapshot, ToolMutabilityGate, TurnAuth, policy_tool_execution_current,
+};
 use super::{ActorSharedContext, EngineCancelAdapter, TurnWork};
 use crate::HARD_MAX_TOOL_ROUNDS;
 
@@ -51,6 +53,8 @@ pub(super) struct PrecheckContext<'a> {
     /// Live registry catalog used only to verify identity/mutability of tools filtered out of
     /// the model-visible list; it can refine denial reasons and audit fields but never grants.
     pub(super) catalog: Option<&'a dyn ToolRegistryPort>,
+    /// Whether this turn forbids mutating tools (unaddressed follow-up/interjection turns).
+    pub(super) mutability_gate: ToolMutabilityGate,
 }
 
 /// Re-validates a model-requested tool call Fail-Closed against the turn's authorization.
@@ -70,6 +74,20 @@ pub(super) fn precheck_tool_call(
             .map(|item| (call.tool_name.as_str(), item)),
     };
     let mutability = verified.map_or(ToolMutability::Mutating, |(_, item)| item);
+    if context.mutability_gate == ToolMutabilityGate::ReadOnlyOnly
+        && mutability == ToolMutability::Mutating
+    {
+        let mut record = RbacAuditRecord::new(
+            RbacAuditStage::Precheck,
+            "mutating_tool_forbidden",
+            context.role,
+            context.conversation_key,
+        );
+        if let Some((name, item_mutability)) = verified {
+            record = record.with_verified_tool(name, item_mutability);
+        }
+        return PrecheckDecision::Deny(record);
+    }
     let grant = if verified.is_some()
         && context
             .allowed_tools
@@ -176,6 +194,10 @@ fn prepare_convergence(request: &mut solen_core::ports::LlmRequest) {
     ));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn loop entry accepts turn context, auth, policy snapshot, and mutability gate"
+)]
 pub(super) async fn run_llm_and_tool_loop(
     shared: &ActorSharedContext,
     work: &TurnWork,
@@ -183,6 +205,7 @@ pub(super) async fn run_llm_and_tool_loop(
     mut context: crate::context::AssembledContext,
     snapshot_version: u64,
     policy: &PolicySnapshot,
+    mutability_gate: ToolMutabilityGate,
     sink: Option<&dyn LlmStreamSink>,
 ) -> Result<LlmResponse, SolenError> {
     let turn_budget = Duration::from_secs(shared.settings.turn_budget_secs.max(1));
@@ -200,71 +223,21 @@ pub(super) async fn run_llm_and_tool_loop(
     );
     let read_concurrency = shared.settings.max_read_tool_concurrency.clamp(1, 16);
 
-    let loop_fut = async {
-        for _round in 0..max_rounds {
-            if budget_token.is_cancelled() {
-                return Err(SolenError::Cancelled {
-                    component: "engine",
-                });
-            }
-            context.fit_request(context_budget)?;
-            let request = &mut context.request;
-            let response = match shared
-                .ports
-                .llm
-                .complete_generation(request, sink, Some(&cancel_adapter))
-                .await?
-                .into_step()?
-            {
-                GenerationOutcome::FinalAnswer(answer) => return Ok(answer),
-                GenerationOutcome::ToolCalls(response) => response,
-            };
-            let Some(registry) = shared.ports.tools.as_ref() else {
-                return Err(SolenError::Chat(solen_core::error::ChatFailure::Incomplete));
-            };
-            let exec = ToolExec {
-                shared,
-                work,
-                auth: turn_auth,
-                policy,
-                cancel: &budget_token,
-            };
-            let tool_outputs = execute_tool_round(
-                registry,
-                &exec,
-                &request.tools,
-                snapshot_version,
-                &response.tool_calls,
-                read_concurrency,
-            )
-            .await?;
-
-            // Emit the assistant's tool-call turn before paired tool outputs so strict
-            // OpenAI, Anthropic, and Gemini APIs can correlate every tool_call_id.
-            request.messages.push(LlmMessage::assistant_tool_calls(
-                response.text.clone(),
-                response.tool_calls.clone(),
-            ));
-            for (call, tool_text) in response.tool_calls.iter().zip(tool_outputs) {
-                request.messages.push(LlmMessage::tool_result(
-                    call.call_id.clone(),
-                    call.tool_name.clone(),
-                    tool_text,
-                ));
-            }
-        }
-
-        // Bounded convergence: once `max_tool_rounds` is exhausted, strip all tools and request a
-        // final direct summary so a looping model can never spin indefinitely.
-        prepare_convergence(&mut context.request);
-        context.fit_request(context_budget)?;
-        shared
-            .ports
-            .llm
-            .complete_generation(&context.request, sink, Some(&cancel_adapter))
-            .await?
-            .into_convergence_answer()
-    };
+    let loop_fut = run_tool_rounds(
+        shared,
+        work,
+        turn_auth,
+        context,
+        snapshot_version,
+        policy,
+        mutability_gate,
+        sink,
+        context_budget,
+        &budget_token,
+        &cancel_adapter,
+        max_rounds,
+        read_concurrency,
+    );
 
     match tokio::time::timeout(turn_budget, loop_fut).await {
         Ok(result) => result,
@@ -283,6 +256,195 @@ pub(super) async fn run_llm_and_tool_loop(
             Err(SolenError::Timeout {
                 component: "engine_turn",
             })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal loop body separated from timeout wrapper to stay under line budget"
+)]
+async fn run_tool_rounds(
+    shared: &ActorSharedContext,
+    work: &TurnWork,
+    turn_auth: &TurnAuth,
+    mut context: crate::context::AssembledContext,
+    snapshot_version: u64,
+    policy: &PolicySnapshot,
+    mutability_gate: ToolMutabilityGate,
+    sink: Option<&dyn LlmStreamSink>,
+    context_budget: usize,
+    budget_token: &CancellationToken,
+    cancel_adapter: &EngineCancelAdapter,
+    max_rounds: usize,
+    read_concurrency: usize,
+) -> Result<LlmResponse, SolenError> {
+    for round in 0..max_rounds {
+        if budget_token.is_cancelled() {
+            return Err(SolenError::Cancelled {
+                component: "engine",
+            });
+        }
+        context.fit_request(context_budget)?;
+        let response = match shared
+            .ports
+            .llm
+            .complete_generation(&context.request, sink, Some(cancel_adapter))
+            .await?
+            .into_step()?
+        {
+            GenerationOutcome::FinalAnswer(answer) => return Ok(answer),
+            GenerationOutcome::ToolCalls(response) => response,
+        };
+        let Some(registry) = shared.ports.tools.as_ref() else {
+            return Err(SolenError::Chat(solen_core::error::ChatFailure::Incomplete));
+        };
+        if round == 0
+            && work.inbound.channel != ChannelKind::Local
+            && context.request.tools.is_empty()
+        {
+            return converge_empty_tool_hallucination(
+                shared,
+                registry.as_ref(),
+                work,
+                turn_auth,
+                snapshot_version,
+                mutability_gate,
+                &mut context,
+                context_budget,
+                &response.tool_calls,
+                sink,
+                budget_token,
+                cancel_adapter,
+            )
+            .await;
+        }
+        let request = &mut context.request;
+        let exec = ToolExec {
+            shared,
+            work,
+            auth: turn_auth,
+            policy,
+            cancel: budget_token,
+        };
+        let tool_outputs = execute_tool_round(
+            registry,
+            &exec,
+            &request.tools,
+            snapshot_version,
+            mutability_gate,
+            &response.tool_calls,
+            read_concurrency,
+        )
+        .await?;
+
+        // Emit the assistant's tool-call turn before paired tool outputs so strict
+        // OpenAI, Anthropic, and Gemini APIs can correlate every tool_call_id.
+        request.messages.push(LlmMessage::assistant_tool_calls(
+            response.text.clone(),
+            response.tool_calls.clone(),
+        ));
+        for (call, tool_text) in response.tool_calls.iter().zip(tool_outputs) {
+            request.messages.push(LlmMessage::tool_result(
+                call.call_id.clone(),
+                call.tool_name.clone(),
+                tool_text,
+            ));
+        }
+    }
+
+    // Bounded convergence: once `max_tool_rounds` is exhausted, strip all tools and request a
+    // final direct summary so a looping model can never spin indefinitely.
+    prepare_convergence(&mut context.request);
+    context.fit_request(context_budget)?;
+    shared
+        .ports
+        .llm
+        .complete_generation(&context.request, sink, Some(cancel_adapter))
+        .await?
+        .into_convergence_answer()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries the active loop state without extra wrapper allocation"
+)]
+async fn converge_empty_tool_hallucination(
+    shared: &ActorSharedContext,
+    registry: &dyn ToolRegistryPort,
+    work: &TurnWork,
+    turn_auth: &TurnAuth,
+    snapshot_version: u64,
+    mutability_gate: ToolMutabilityGate,
+    context: &mut crate::context::AssembledContext,
+    context_budget: usize,
+    calls: &[LlmToolCall],
+    sink: Option<&dyn LlmStreamSink>,
+    budget_token: &CancellationToken,
+    cancel_adapter: &EngineCancelAdapter,
+) -> Result<LlmResponse, SolenError> {
+    audit_empty_tool_hallucinations(
+        registry,
+        work,
+        turn_auth,
+        snapshot_version,
+        mutability_gate,
+        calls,
+    );
+    context.apply_empty_tool_convergence(context_budget)?;
+    if budget_token.is_cancelled() {
+        return Err(SolenError::Cancelled {
+            component: "engine",
+        });
+    }
+    context.fit_request(context_budget)?;
+    shared
+        .ports
+        .llm
+        .complete_generation(&context.request, sink, Some(cancel_adapter))
+        .await?
+        .into_convergence_answer()
+}
+
+fn audit_empty_tool_hallucinations(
+    registry: &dyn ToolRegistryPort,
+    work: &TurnWork,
+    turn_auth: &TurnAuth,
+    snapshot_version: u64,
+    mutability_gate: ToolMutabilityGate,
+    calls: &[LlmToolCall],
+) {
+    let direct_allowlist = if turn_auth.direct_allowlisted {
+        DirectAllowlist::Allowlisted
+    } else {
+        DirectAllowlist::NotAllowlisted
+    };
+    let context = PrecheckContext {
+        conversation_key: &work.inbound.conversation_key,
+        role: turn_auth.role,
+        visibility: work.inbound.visibility,
+        direct_allowlist,
+        allowed_tools: &turn_auth.allowed_tools,
+        available: &[],
+        snapshot_version,
+        catalog: Some(registry),
+        mutability_gate,
+    };
+    for call in calls {
+        match precheck_tool_call(&context, call) {
+            PrecheckDecision::Deny(audit) => emit_precheck_audit(&audit),
+            PrecheckDecision::Allow(auth) => {
+                // Live catalog may have gained a granted tool mid-generation; zero visible tools
+                // at turn start still fails closed with zero plugin execution.
+                let forced = RbacAuditRecord::new(
+                    RbacAuditStage::Precheck,
+                    "tool_not_granted",
+                    turn_auth.role,
+                    &work.inbound.conversation_key,
+                )
+                .with_verified_tool(&call.tool_name, auth.expected_mutability);
+                emit_precheck_audit(&forced);
+            }
         }
     }
 }
@@ -339,6 +501,7 @@ async fn execute_tool_round(
     exec: &ToolExec<'_>,
     available: &[ToolSpec],
     snapshot_version: u64,
+    mutability_gate: ToolMutabilityGate,
     calls: &[LlmToolCall],
     read_concurrency: usize,
 ) -> Result<Vec<String>, SolenError> {
@@ -362,6 +525,7 @@ async fn execute_tool_round(
             available,
             snapshot_version,
             catalog: Some(registry.as_ref()),
+            mutability_gate,
         };
         match precheck_tool_call(&context, call) {
             PrecheckDecision::Allow(auth) => classified.push(ClassifiedToolCall::Allowed {

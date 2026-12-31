@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, SolenConfig};
+pub use crate::error::UserNoticeLocale;
 
 /// Conservative hard ceiling on unsolicited group interjection probability (`20%`).
 pub const MAX_GROUP_INTERJECTION_PROBABILITY: u8 = 20;
@@ -12,6 +13,8 @@ pub const MIN_GROUP_INTERJECTION_COOLDOWN_SECS: u32 = 30;
 pub const MAX_GROUP_DEBOUNCE_MS: u64 = 5_000;
 /// Maximum messages coalesced in a single group burst debounce window (`32`).
 pub const MAX_GROUP_DEBOUNCE_MESSAGES: usize = 32;
+/// Maximum allowed post-mention group follow-up window (`300s`).
+pub const MAX_GROUP_FOLLOWUP_WINDOW_SECS: u32 = 300;
 
 const fn default_rate_limit_burst() -> u32 {
     10
@@ -149,6 +152,14 @@ pub struct EngineSettings {
     /// Per-principal token-bucket refill rate in tokens per second (default `1`, `>= 1`).
     #[serde(default = "default_rate_limit_refill_per_sec")]
     pub rate_limit_refill_per_sec: u32,
+    /// Locale for safe fallback error notices on external chat channels (default `"en"`).
+    pub user_notice_locale: UserNoticeLocale,
+    /// Whether external chat error notices append `[trace: tr-xxxxxx]` (default `true`).
+    pub include_error_trace_id: bool,
+    /// Post-mention follow-up window in seconds for private unmuted QQ groups (`0..=300`, `0` disables).
+    pub group_followup_window_secs: u32,
+    /// Whether suppressed ambient private QQ group text messages are persisted to history (default `false`).
+    pub record_suppressed_group_messages: bool,
 }
 
 impl Default for EngineSettings {
@@ -176,6 +187,10 @@ impl Default for EngineSettings {
             inbound_dedup_prune_interval_secs: 300,
             rate_limit_burst: default_rate_limit_burst(),
             rate_limit_refill_per_sec: default_rate_limit_refill_per_sec(),
+            user_notice_locale: UserNoticeLocale::En,
+            include_error_trace_id: true,
+            group_followup_window_secs: 0,
+            record_suppressed_group_messages: false,
         }
     }
 }
@@ -271,6 +286,13 @@ impl SolenConfig {
                 detail: "rate_limit_refill_per_sec must be >= 1".to_owned(),
             });
         }
+        if self.engine.group_followup_window_secs > MAX_GROUP_FOLLOWUP_WINDOW_SECS {
+            return Err(ConfigError::InvalidEngineSetting {
+                detail: format!(
+                    "group_followup_window_secs must be <= {MAX_GROUP_FOLLOWUP_WINDOW_SECS}"
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -330,5 +352,42 @@ mod tests {
             zero_refill.validate_with_policy(PortPolicy::RequireExplicitPort),
             Err(ConfigError::InvalidEngineSetting { .. })
         ));
+    }
+
+    #[test]
+    fn user_notice_locale_and_trace_flag_default_and_parse_strictly() {
+        let defaults = EngineSettings::default();
+        assert_eq!(defaults.user_notice_locale, super::UserNoticeLocale::En);
+        assert!(defaults.include_error_trace_id);
+
+        let zh: EngineSettings =
+            serde_json::from_str(r#"{"user_notice_locale":"zh","include_error_trace_id":false}"#)
+                .expect("zh settings");
+        assert_eq!(zh.user_notice_locale, super::UserNoticeLocale::Zh);
+        assert!(!zh.include_error_trace_id);
+
+        assert!(serde_json::from_str::<EngineSettings>(r#"{"user_notice_locale":"fr"}"#).is_err());
+    }
+
+    #[test]
+    fn followup_window_and_suppressed_recording_validate_strictly() {
+        let defaults = EngineSettings::default();
+        assert_eq!(defaults.group_followup_window_secs, 0);
+        assert!(!defaults.record_suppressed_group_messages);
+
+        let mut cfg = SolenConfig::default();
+        cfg.engine.group_followup_window_secs = 300;
+        cfg.engine.record_suppressed_group_messages = true;
+        assert!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort)
+                .is_ok()
+        );
+
+        cfg.engine.group_followup_window_secs = 301;
+        assert!(matches!(
+            cfg.validate_with_policy(PortPolicy::RequireExplicitPort),
+            Err(ConfigError::InvalidEngineSetting { .. })
+        ));
+        assert!(serde_json::from_str::<EngineSettings>(r#"{"unknown_followup_key":1}"#).is_err());
     }
 }

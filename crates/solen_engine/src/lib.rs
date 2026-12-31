@@ -426,6 +426,7 @@ mod tests {
     pub(crate) struct InMemoryRepos {
         convs: Mutex<BTreeMap<String, ConversationRecord>>,
         messages: Mutex<Vec<StoredMessage>>,
+        extra_self_ids: Mutex<BTreeMap<(String, String), i64>>,
         summaries: Mutex<BTreeMap<String, ConversationSummary>>,
         facts: Mutex<Vec<MemoryFact>>,
         dedup: Mutex<BTreeMap<(ChannelKind, String), i64>>,
@@ -491,8 +492,57 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), SolenError>> {
             Box::pin(async move {
                 let key = turn.key;
+                if let Some(ref guard) = turn.suppressed_guard {
+                    if key.is_official() || guard.principals.is_empty() {
+                        return Ok(());
+                    }
+                    if self
+                        .convs
+                        .lock()
+                        .expect("lock")
+                        .get(key.as_str())
+                        .is_some_and(|c| c.muted)
+                    {
+                        return Ok(());
+                    }
+                    for principal in &guard.principals {
+                        let Some(rule) = self.resolve_access(key, principal).await? else {
+                            return Ok(());
+                        };
+                        if rule.role == PrincipalRole::Blocked {
+                            return Ok(());
+                        }
+                    }
+                }
+                let mut assistant_row: Option<(i64, Option<String>)> = None;
                 for message in turn.messages {
-                    self.append_message(&message).await?;
+                    let is_self = message.is_self;
+                    let primary = message.platform_msg_id.clone();
+                    let id = self.append_message(&message).await?;
+                    if is_self {
+                        assistant_row = Some((id, primary));
+                    }
+                }
+                if !turn.extra_self_platform_msg_ids.is_empty()
+                    && let Some((row_id, primary)) = assistant_row
+                {
+                    let msgs = self.messages.lock().expect("lock");
+                    let mut aliases = self.extra_self_ids.lock().expect("lock");
+                    for raw in turn.extra_self_platform_msg_ids {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() || primary.as_deref() == Some(trimmed) {
+                            continue;
+                        }
+                        let in_msgs = msgs.iter().any(|r| {
+                            &r.conversation_key == key
+                                && r.platform_msg_id.as_deref() == Some(trimmed)
+                        });
+                        if !in_msgs {
+                            aliases
+                                .entry((key.as_str().to_owned(), trimmed.to_owned()))
+                                .or_insert(row_id);
+                        }
+                    }
                 }
                 self.convs
                     .lock()
@@ -519,9 +569,42 @@ mod tests {
             platform_id: &'a str,
         ) -> BoxFuture<'a, Result<bool, SolenError>> {
             Box::pin(async move {
-                Ok(self.messages.lock().expect("lock").iter().any(|row| {
+                let in_msgs = self.messages.lock().expect("lock").iter().any(|row| {
                     &row.conversation_key == key
                         && row.platform_msg_id.as_deref() == Some(platform_id)
+                });
+                let in_aliases = self
+                    .extra_self_ids
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&(key.as_str().to_owned(), platform_id.to_owned()));
+                Ok(in_msgs || in_aliases)
+            })
+        }
+        fn is_self_platform_message<'a>(
+            &'a self,
+            key: &'a ConversationKey,
+            platform_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, SolenError>> {
+            Box::pin(async move {
+                if let Some(row) = self.messages.lock().expect("lock").iter().find(|row| {
+                    &row.conversation_key == key
+                        && row.platform_msg_id.as_deref() == Some(platform_id)
+                }) {
+                    return Ok(row.is_self);
+                }
+                let row_id = self
+                    .extra_self_ids
+                    .lock()
+                    .expect("lock")
+                    .get(&(key.as_str().to_owned(), platform_id.to_owned()))
+                    .copied();
+                Ok(row_id.is_some_and(|id| {
+                    self.messages
+                        .lock()
+                        .expect("lock")
+                        .iter()
+                        .any(|r| r.id == id && &r.conversation_key == key && r.is_self)
                 }))
             })
         }
@@ -1516,137 +1599,9 @@ mod tests {
         engine.shutdown(Duration::from_secs(2)).await;
     }
 
-    #[derive(Default)]
-    pub(crate) struct MockToolRegistry {
-        pub(crate) callers: Mutex<Vec<String>>,
-        pub(crate) invoked_tools: Mutex<Vec<String>>,
-    }
-
-    impl ToolRegistryPort for MockToolRegistry {
-        fn list_for_scope_versioned(
-            &self,
-            key: &ConversationKey,
-            role: PrincipalRole,
-        ) -> (u64, Vec<ToolSpec>) {
-            (17, self.list_for_scope(key, role))
-        }
-        fn list_for_scope(&self, _key: &ConversationKey, _role: PrincipalRole) -> Vec<ToolSpec> {
-            vec![
-                ToolSpec {
-                    name: ToolName::parse("read_secret").expect("valid tool"),
-                    description: "Read-only synthetic tool".to_owned(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    mutability: ToolMutability::ReadOnly,
-                    timeout_ms: 5_000,
-                },
-                ToolSpec {
-                    name: ToolName::parse("mutate_secret").expect("valid tool"),
-                    description: "Mutating synthetic tool".to_owned(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    mutability: ToolMutability::Mutating,
-                    timeout_ms: 5_000,
-                },
-            ]
-        }
-
-        fn invoke<'a>(
-            &'a self,
-            ctx: &'a ToolCallContext,
-            tool_name: &'a str,
-            _args_json: serde_json::Value,
-        ) -> BoxFuture<'a, Result<ToolOutput, SolenError>> {
-            Box::pin(async move {
-                let auth = ctx.authorization.as_ref().expect("proof");
-                assert_eq!(auth.snapshot_version, 17);
-                assert_eq!(
-                    auth.tool_grant,
-                    solen_core::policy::ToolGrant::ExplicitlyAllowed
-                );
-                assert_eq!(
-                    auth.expected_mutability,
-                    if tool_name == "read_secret" {
-                        ToolMutability::ReadOnly
-                    } else {
-                        ToolMutability::Mutating
-                    }
-                );
-                self.callers
-                    .lock()
-                    .expect("lock")
-                    .push(ctx.caller_id.clone());
-                self.invoked_tools
-                    .lock()
-                    .expect("lock")
-                    .push(tool_name.to_owned());
-                Ok(ToolOutput {
-                    content: format!("ran:{tool_name}"),
-                    is_error: false,
-                    truncated: false,
-                })
-            })
-        }
-    }
-
-    struct ToolCallingLlm {
-        tool_to_call: String,
-    }
-
-    impl LlmProviderPort for ToolCallingLlm {
-        fn provider_id(&self) -> &'static str {
-            "tool-llm"
-        }
-
-        fn complete<'a>(
-            &'a self,
-            request: &'a LlmRequest,
-        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
-            self.complete_stream(request, None, None)
-        }
-
-        fn complete_stream<'a>(
-            &'a self,
-            request: &'a LlmRequest,
-            _sink: Option<&'a dyn LlmStreamSink>,
-            _cancel: Option<&'a dyn CancelTokenPort>,
-        ) -> BoxFuture<'a, Result<LlmResponse, SolenError>> {
-            Box::pin(async move {
-                let already_saw_tool = request.messages.iter().any(|m| m.role == "tool");
-                if !already_saw_tool {
-                    return Ok(LlmResponse {
-                        text: String::new(),
-                        tool_calls: vec![LlmToolCall {
-                            call_id: "call_1".to_owned(),
-                            tool_name: self.tool_to_call.clone(),
-                            arguments: serde_json::json!({}),
-                        }],
-                        usage: TokenUsage::default(),
-                        provider_id: "tool-llm".to_owned(),
-                        model: "mock".to_owned(),
-                    });
-                }
-                let tool_reply = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "tool")
-                    .and_then(|m| m.blocks.first())
-                    .and_then(|b| match b {
-                        ContentBlock::Text { text } => Some(text.clone()),
-                        ContentBlock::Image { .. }
-                        | ContentBlock::ImageRef { .. }
-                        | ContentBlock::QuoteRef { .. } => None,
-                    })
-                    .unwrap_or_default();
-                Ok(LlmResponse {
-                    text: format!("final:{tool_reply}"),
-                    tool_calls: Vec::new(),
-                    usage: TokenUsage::default(),
-                    provider_id: "tool-llm".to_owned(),
-                    model: "mock".to_owned(),
-                })
-            })
-        }
-    }
+    mod empty_tool_convergence;
+    pub(crate) use empty_tool_convergence::MockToolRegistry;
+    use empty_tool_convergence::ToolCallingLlm;
 
     pub(crate) fn build_tool_test_engine(
         repos: &Arc<InMemoryRepos>,

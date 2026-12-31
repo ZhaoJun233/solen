@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
 
+use aster_forge_db::ExecuteSql;
 use serde_json::Value;
 
 const CLEAN_ENV: &[&str] = &[
@@ -187,7 +188,7 @@ fn doctor_offline_has_zero_write_side_effects_without_sidecars() {
 
 #[tokio::test]
 async fn doctor_offline_preserves_preexisting_sqlite_sidecars_byte_for_byte() {
-    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_db::DatabaseConfig;
     use aster_forge_utils::url::CredentialedUrl;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -392,7 +393,7 @@ fn doctor_offline_reports_missing_and_present_stdio_mcp_paths() {
 
 #[tokio::test]
 async fn doctor_offline_reads_uncheckpointed_wal_schema_version_without_mutation() {
-    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_db::DatabaseConfig;
     use aster_forge_utils::url::CredentialedUrl;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -409,18 +410,14 @@ async fn doctor_offline_reads_uncheckpointed_wal_schema_version_without_mutation
         .open()
         .await
         .expect("open raw sqlite writer");
-    db.writer()
-        .execute_sql("PRAGMA journal_mode=WAL")
-        .await
-        .expect("enable wal");
-    db.writer()
-        .execute_sql("PRAGMA wal_autocheckpoint=0")
-        .await
-        .expect("disable autocheckpoint");
-    db.writer()
-        .execute_sql("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
-        .await
-        .expect("bump schema_version inside WAL");
+    for pragma in ["PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0"] {
+        db.writer()
+            .execute_sql(pragma)
+            .await
+            .expect("configure wal");
+    }
+    let (_, new_ver) = schema_versions();
+    commit_meta_schema_version(db.writer(), &new_ver).await;
     let wal_path = data.join("solen.db-wal");
     assert!(
         std::fs::metadata(&wal_path).expect("wal sidecar").len() > 0,
@@ -463,8 +460,8 @@ async fn doctor_offline_reads_uncheckpointed_wal_schema_version_without_mutation
         .and_then(Value::as_str)
         .expect("detail");
     assert!(
-        detail.contains("schema_version=5"),
-        "detail must report the observed WAL version: {detail}"
+        detail.contains(&format!("schema_version={new_ver}")),
+        "detail must report WAL version: {detail}"
     );
     assert_eq!(
         snapshot(tmp.path()),
@@ -604,6 +601,11 @@ fn assert_doctor_storage_failure(tmp: &Path, cfg_arg: &str, expected_code: &str,
     );
 }
 
+fn schema_versions() -> (String, String) {
+    let cur = solen_storage::CURRENT_SCHEMA_VERSION;
+    (cur.to_string(), cur.saturating_add(1).to_string())
+}
+
 async fn commit_meta_schema_version<C>(writer: &C, version: &str)
 where
     C: aster_forge_db::ExecuteSql + ?Sized,
@@ -620,7 +622,7 @@ async fn open_wal_fixture_with_commits(
     tmp: &tempfile::TempDir,
     commits: &[&str],
 ) -> (PathBuf, PathBuf, PathBuf, aster_forge_db::DbWriter) {
-    use aster_forge_db::{DatabaseConfig, ExecuteSql};
+    use aster_forge_db::DatabaseConfig;
     use aster_forge_utils::url::CredentialedUrl;
 
     let (cfg, data) = init_fixture(tmp);
@@ -653,11 +655,10 @@ async fn open_wal_fixture_with_commits(
 async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_frame() {
     use std::io::{Seek as _, Write as _};
 
-    use aster_forge_db::ExecuteSql;
-
     let tmp = tempfile::tempdir().expect("tempdir");
+    let (cur, new) = schema_versions();
     let (cfg, data, _database_path, db) =
-        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
+        open_wal_fixture_with_commits(&tmp, &[&new, &cur, "3", &cur, "3", &cur]).await;
     let wal_path = data.join("solen.db-wal");
     let writer = db.writer();
     let initial_wal = std::fs::read(&wal_path).expect("read initial WAL");
@@ -675,24 +676,24 @@ async fn doctor_offline_reads_restart_reused_wal_and_rejects_tampered_current_fr
         .expect("WAL length fits");
     let cfg_arg = cfg.display().to_string();
 
-    // Commit v5 after RESTART reuses frame 0 of the six-frame physical WAL file.
-    commit_meta_schema_version(writer, "5").await;
-    let wal = std::fs::read(&wal_path).expect("read reused wal v5");
+    // Commit too-new after RESTART reuses frame 0 of the six-frame physical WAL file.
+    commit_meta_schema_version(writer, &new).await;
+    let wal = std::fs::read(&wal_path).expect("read reused wal too-new");
     assert_eq!(wal.len(), six_frame_wal_len, "RESTART reuses WAL file");
     assert_eq!(wal_current_salt_frames(&wal, frame_size), 1);
     assert_doctor_storage_failure(
         tmp.path(),
         &cfg_arg,
         "storage_schema_too_new",
-        "reused WAL v5",
+        "reused WAL too-new",
     );
 
-    // Commit v4 writes frame 1; frames 2..5 keep the stale previous-generation salt.
-    commit_meta_schema_version(writer, "4").await;
-    let wal = std::fs::read(&wal_path).expect("read reused wal v4");
+    // Commit current writes frame 1; frames 2..5 keep the stale previous-generation salt.
+    commit_meta_schema_version(writer, &cur).await;
+    let wal = std::fs::read(&wal_path).expect("read reused wal current");
     assert_eq!(wal.len(), six_frame_wal_len);
     assert_eq!(wal_current_salt_frames(&wal, frame_size), 2);
-    assert_doctor_storage_healthy(tmp.path(), &cfg_arg, "reused WAL v4");
+    assert_doctor_storage_healthy(tmp.path(), &cfg_arg, "reused WAL current");
 
     // Corrupt the committed current-generation frame payload: doctor must fail closed instead of
     // falling back to the older main-database checkpoint.
@@ -762,18 +763,17 @@ fn assert_no_shm_copy_rejects_wal_salt2(
 
 #[tokio::test]
 async fn doctor_offline_rejects_reused_wal_salt2_corruption_live_and_without_shm() {
-    use aster_forge_db::ExecuteSql;
-
     let tmp = tempfile::tempdir().expect("tempdir");
+    let (cur, new) = schema_versions();
     let (cfg, data, database_path, db) =
-        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
+        open_wal_fixture_with_commits(&tmp, &[&new, &cur, "3", &cur, "3", &cur]).await;
     let wal_path = data.join("solen.db-wal");
     let writer = db.writer();
     writer
         .execute_sql("PRAGMA wal_checkpoint(RESTART)")
         .await
         .expect("restart checkpoint");
-    for version in ["5", "4", "5"] {
+    for version in [&new, &cur, &new] {
         commit_meta_schema_version(writer, version).await;
     }
     let wal_bytes = std::fs::read(&wal_path).expect("read reused WAL");
@@ -878,24 +878,23 @@ fn assert_doctor_rejects_double_salt_corruption(
 
 #[tokio::test]
 async fn doctor_offline_rejects_double_salt_corruption_of_last_committed_frame() {
-    use aster_forge_db::ExecuteSql;
-
     let tmp = tempfile::tempdir().expect("tempdir");
+    let (cur, new) = schema_versions();
     let (_cfg, data, database_path, db) =
-        open_wal_fixture_with_commits(&tmp, &["5", "4", "3", "4", "3", "4"]).await;
+        open_wal_fixture_with_commits(&tmp, &[&new, &cur, "3", &cur, "3", &cur]).await;
     let wal_path = data.join("solen.db-wal");
     let writer = db.writer();
     writer
         .execute_sql("PRAGMA wal_checkpoint(RESTART)")
         .await
         .expect("restart checkpoint");
-    commit_meta_schema_version(writer, "5").await;
+    commit_meta_schema_version(writer, &new).await;
     let wal_after_one = std::fs::read(&wal_path).expect("read WAL after first commit");
     let db_after_one = std::fs::read(&database_path).expect("read db after first commit");
     let frame_size = wal_page_size(&wal_after_one)
         .checked_add(WAL_FRAME_HEADER_BYTES)
         .expect("frame size fits usize");
-    for version in ["4", "5"] {
+    for version in [&cur, &new] {
         commit_meta_schema_version(writer, version).await;
     }
     let wal_after_three = std::fs::read(&wal_path).expect("read WAL after third commit");

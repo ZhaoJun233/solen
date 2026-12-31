@@ -6,7 +6,7 @@ use sea_orm_migration::async_trait::async_trait;
 use sea_orm_migration::prelude::*;
 
 /// Highest `meta.schema_version` supported by this binary; newer databases fail closed on open.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 /// Key stored in the `meta` table holding the integer schema version.
 pub const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 
@@ -24,6 +24,7 @@ impl MigratorTrait for CoreMigrator {
             Box::new(InitCoreTablesMigration),
             Box::new(ConversationPacingJsonMigration),
             Box::new(TokenBudgetAttemptsMigration),
+            Box::new(AssistantMessageIdsMigration),
         ]
     }
 }
@@ -35,6 +36,7 @@ impl MigratorTrait for OriginalFullMigrator {
             Box::new(ScheduledJobsV2Migration),
             Box::new(ConversationPacingJsonMigration),
             Box::new(TokenBudgetAttemptsMigration),
+            Box::new(AssistantMessageIdsMigration),
         ]
     }
 }
@@ -449,8 +451,47 @@ impl MigrationTrait for TokenBudgetAttemptsMigration {
     }
 }
 
+struct AssistantMessageIdsMigration;
+
+impl MigrationName for AssistantMessageIdsMigration {
+    fn name(&self) -> &'static str {
+        "m20261230_000006_assistant_message_ids"
+    }
+}
+
+#[async_trait]
+impl MigrationTrait for AssistantMessageIdsMigration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_sql(
+            "CREATE TABLE IF NOT EXISTS assistant_message_ids (\
+                conversation_key TEXT NOT NULL,\
+                platform_msg_id TEXT NOT NULL,\
+                message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,\
+                PRIMARY KEY (conversation_key, platform_msg_id)\
+            )",
+        )
+        .await?;
+        db.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_assistant_message_ids_message_id \
+                ON assistant_message_ids (message_id)",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Err(DbErr::Migration(
+            "Solen migrations are forward-only; restore from a VACUUM INTO backup to roll back"
+                .to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[path = "v5_tests.rs"]
+    mod v5_tests;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -471,6 +512,7 @@ mod tests {
     use crate::store::{SolenStorage, StorageError, StorageOpenOptions};
 
     const BUDGET_MIGRATION: &str = "m20261221_000005_token_budget_attempts";
+    const ASSISTANT_IDS_MIGRATION: &str = "m20261230_000006_assistant_message_ids";
 
     fn test_master_key() -> MasterKey {
         MasterKey::new("solen-synthetic-master-key-10001-abcdef0123456789").expect("valid key")
@@ -548,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_database_initializes_v4_budget_ledger() {
-        assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
         let root = TempDir::new().expect("tempdir");
         let data_dir = root.path().join("data");
         let storage = open_storage(&data_dir).await;
@@ -558,7 +600,7 @@ mod tests {
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             )
             .await,
-            "4"
+            "5"
         );
         assert_eq!(
             table_columns(&storage, "token_budget_attempts").await,
@@ -614,10 +656,12 @@ mod tests {
                 .set_setting("scope-a", "key-a", &json!({"ok": true}), 123)
                 .await
                 .expect("seed setting");
+            execute(&storage, "DROP TABLE assistant_message_ids").await;
             execute(&storage, "DROP TABLE token_budget_attempts").await;
             execute(
                 &storage,
-                "DELETE FROM seaql_migrations WHERE version = 'm20261221_000005_token_budget_attempts'",
+                "DELETE FROM seaql_migrations WHERE version IN \
+                 ('m20261221_000005_token_budget_attempts', 'm20261230_000006_assistant_message_ids')",
             )
             .await;
             execute(
@@ -635,7 +679,7 @@ mod tests {
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             )
             .await,
-            "4"
+            CURRENT_SCHEMA_VERSION.to_string()
         );
         assert_eq!(
             table_columns(&migrated, "token_budget_attempts")
@@ -677,15 +721,20 @@ mod tests {
 
     #[tokio::test]
     async fn newer_schema_version_fails_closed_on_open() {
+        let too_new = CURRENT_SCHEMA_VERSION.saturating_add(1);
         let root = TempDir::new().expect("tempdir");
         let data_dir = root.path().join("data");
         {
             let storage = open_storage(&data_dir).await;
-            execute(
-                &storage,
-                "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
-            )
-            .await;
+            storage
+                .writer()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                    vec![too_new.to_string().into()],
+                ))
+                .await
+                .expect("bump meta");
             storage.checkpoint_and_close().await.expect("close");
         }
         let reopened = SolenStorage::open_with_options(
@@ -703,9 +752,9 @@ mod tests {
             matches!(
                 reopened,
                 Err(StorageError::SchemaVersionTooNew {
-                    found: 5,
-                    supported: 4
-                })
+                    found,
+                    supported,
+                }) if found == too_new && supported == CURRENT_SCHEMA_VERSION
             ),
             "unexpected open result: {reopened:?}"
         );
@@ -755,7 +804,7 @@ mod tests {
                     "SELECT value FROM meta WHERE key = 'schema_version'"
                 )
                 .await,
-                "4"
+                CURRENT_SCHEMA_VERSION.to_string()
             );
             assert_eq!(
                 scalar_i64(
@@ -817,6 +866,7 @@ mod tests {
                 "m20261215_000001_init_core_tables",
                 "m20261215_000004_conversation_pacing_json",
                 BUDGET_MIGRATION,
+                ASSISTANT_IDS_MIGRATION,
                 "m20261215_000002_scheduled_jobs",
                 "m20261215_000003_scheduled_jobs_v2",
             ]
@@ -825,6 +875,7 @@ mod tests {
                 "m20261215_000001_init_core_tables",
                 "m20261215_000004_conversation_pacing_json",
                 BUDGET_MIGRATION,
+                ASSISTANT_IDS_MIGRATION,
             ]
         };
         assert_eq!(names, expected);

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use aster_forge_db::retry::RetryConfig;
 use aster_forge_db::transaction::{
     Attempt, with_transaction_effects_retrying, with_transaction_retrying,
@@ -6,11 +8,14 @@ use aster_forge_db::{DatabaseErrorKind, DbError};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use solen_core::channel::ConversationKey;
 use solen_core::error::SolenError;
+use solen_core::policy::PrincipalRole;
 use solen_core::ports::{
     BoxFuture, ConversationListQuery, ConversationPage, ConversationPatch, ConversationRecord,
-    ConversationRepo, StoredMessage,
+    ConversationRepo, StoredMessage, SuppressedCommitGuard,
 };
+use solen_core::redaction::redact_text_shape;
 
+use super::access::resolve_access_on_conn;
 use super::admin::{self, decode_conversation};
 use super::revisions::{
     PolicyCommitChange, PolicyCommitEffects, PolicyMutationError, PolicyRevisionState,
@@ -62,6 +67,8 @@ async fn failed_assistant_insert_rolls_back_activity_and_input() {
         title: "fixture".into(),
         now: 1,
         messages: vec![row("user"), row("assistant")],
+        extra_self_platform_msg_ids: Vec::new(),
+        suppressed_guard: None,
     };
     assert!(storage.commit_turn(turn()).await.is_err());
     assert!(storage.get(&key).await.unwrap().is_none());
@@ -77,6 +84,11 @@ async fn failed_assistant_insert_rolls_back_activity_and_input() {
         .unwrap();
     storage.commit_turn(turn()).await.unwrap();
     assert_eq!(storage.recent_messages(&key, 2).await.unwrap().len(), 2);
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RETRY_GUARDED_WRITE: (std::cell::Cell<bool>, std::sync::Arc<tokio::sync::Notify>);
 }
 
 impl ConversationRepo for SolenStorage {
@@ -244,6 +256,8 @@ impl ConversationRepo for SolenStorage {
                 title,
                 now,
                 messages,
+                extra_self_platform_msg_ids,
+                suppressed_guard,
             } = turn;
             if !key.matches_channel_trust_domain(channel)
                 || messages.iter().any(|row| &row.conversation_key != key)
@@ -253,6 +267,7 @@ impl ConversationRepo for SolenStorage {
                     reason: "conversation_key_trust_domain_mismatch",
                 });
             }
+            let conv_key = key.clone();
             let target_key = key.as_str().to_owned();
             let query_key = key.as_str().to_owned();
             let effects_storage = self.clone();
@@ -267,16 +282,25 @@ impl ConversationRepo for SolenStorage {
                     )
                 },
                 move |Attempt { txn, effects, .. }| {
+                    let conv_key = conv_key.clone();
                     let query_key = query_key.clone();
                     let query_title = query_title.clone();
                     let messages = messages.clone();
+                    let extra_ids = extra_self_platform_msg_ids.clone();
+                    let guard = suppressed_guard.clone();
                     Box::pin(async move {
+                        if let Some(ref commit_guard) = guard
+                            && !verify_suppressed_commit_guard(txn, &conv_key, commit_guard).await?
+                        {
+                            effects.complete_attempt(PolicyCommitChange::Unchanged);
+                            return Ok::<(), PolicyMutationError>(());
+                        }
                         txn.execute_raw(Statement::from_sql_and_values(
                             DatabaseBackend::Sqlite,
                             "INSERT INTO conversations (conversation_key, channel_kind, title_masked, muted, last_active_unix) VALUES (?, ?, ?, 0, ?) \
                              ON CONFLICT(conversation_key) DO UPDATE SET last_active_unix = excluded.last_active_unix",
                             vec![
-                                query_key.into(),
+                                query_key.clone().into(),
                                 channel.as_str().into(),
                                 query_title.into(),
                                 now.into(),
@@ -284,14 +308,40 @@ impl ConversationRepo for SolenStorage {
                         ))
                         .await
                         .map_err(driver_db_err)?;
+                        let mut assistant_row: Option<(i64, Option<String>)> = None;
                         for message in messages {
-                            insert_message(txn, message).await?;
+                            let is_self = message.is_self;
+                            let primary_platform_id = message.platform_msg_id.clone();
+                            let row_id = insert_message(txn, message).await?;
+                            if is_self {
+                                assistant_row = Some((row_id, primary_platform_id));
+                            }
+                        }
+                        if !extra_ids.is_empty()
+                            && let Some((assistant_msg_id, primary_platform_id)) = assistant_row
+                        {
+                            insert_extra_assistant_ids(
+                                txn,
+                                &query_key,
+                                assistant_msg_id,
+                                primary_platform_id.as_deref(),
+                                &extra_ids,
+                            )
+                            .await?;
+                        }
+                        #[cfg(test)]
+                        if guard.is_some() && RETRY_GUARDED_WRITE.try_with(|(first, _)| first.replace(false)).unwrap_or(false) {
+                            return Err(PolicyMutationError::Solen(SolenError::Transient {component:"storage",detail:"retry guarded write".into()}));
                         }
                         effects.complete_attempt(PolicyCommitChange::Changed);
                         Ok::<(), PolicyMutationError>(())
                     })
                 },
-                |error: &PolicyMutationError| error.is_retryable(),
+                |error: &PolicyMutationError| {
+                    #[cfg(test)]
+                    RETRY_GUARDED_WRITE.try_with(|(_, rolled_back)| rolled_back.notify_one()).unwrap_or_default();
+                    error.is_retryable()
+                },
             )
             .await
             .map_err(PolicyMutationError::into_solen)
@@ -309,12 +359,49 @@ impl ConversationRepo for SolenStorage {
                 .reader()
                 .query_one_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
-                    "SELECT 1 FROM messages WHERE conversation_key = ? AND platform_msg_id = ?",
-                    vec![key.as_str().into(), platform_id.into()],
+                    "SELECT 1 FROM messages WHERE conversation_key = ? AND platform_msg_id = ? \
+                     UNION ALL \
+                     SELECT 1 FROM assistant_message_ids WHERE conversation_key = ? AND platform_msg_id = ? \
+                     LIMIT 1",
+                    vec![
+                        key.as_str().into(),
+                        platform_id.into(),
+                        key.as_str().into(),
+                        platform_id.into(),
+                    ],
                 ))
                 .await
                 .map(|row| row.is_some())
                 .map_err(map_sea_err)
+        })
+    }
+
+    fn is_self_platform_message<'a>(
+        &'a self,
+        key: &'a ConversationKey,
+        platform_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            // A primary and its competing alias must be read from one SQLite snapshot.
+            let row = self
+                .handles
+                .reader()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT COALESCE((SELECT is_self FROM messages WHERE conversation_key = ?1 AND platform_msg_id = ?2), \
+                     EXISTS(SELECT 1 FROM assistant_message_ids a JOIN messages m \
+                       ON m.id = a.message_id AND m.conversation_key = a.conversation_key \
+                     WHERE a.conversation_key = ?1 AND a.platform_msg_id = ?2 AND m.is_self = 1))",
+                    vec![key.as_str().into(), platform_id.into()],
+                ))
+                .await
+                .map_err(map_sea_err)?;
+            Ok(row
+                .map(|r| r.try_get_by_index::<i64>(0))
+                .transpose()
+                .map_err(map_sea_err)?
+                == Some(1))
         })
     }
 
@@ -492,4 +579,92 @@ async fn insert_message(
     };
     let id: i64 = row.try_get_by_index(0).map_err(driver_db_err)?;
     Ok::<i64, DbError>(id)
+}
+
+async fn verify_suppressed_commit_guard(
+    txn: &sea_orm::DatabaseTransaction,
+    key: &ConversationKey,
+    guard: &SuppressedCommitGuard,
+) -> Result<bool, PolicyMutationError> {
+    if key.is_official() || guard.principals.is_empty() {
+        return Ok(false);
+    }
+    if let Some(conv_row) = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT muted FROM conversations WHERE conversation_key = ?",
+            vec![key.as_str().into()],
+        ))
+        .await
+        .map_err(driver_db_err)?
+    {
+        let muted: i64 = conv_row.try_get_by_index(0).map_err(driver_db_err)?;
+        if muted != 0 {
+            return Ok(false);
+        }
+    }
+    for principal in &guard.principals {
+        let Some(rule) = resolve_access_on_conn(txn, key, principal).await? else {
+            return Ok(false);
+        };
+        if rule.role == PrincipalRole::Blocked {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn insert_extra_assistant_ids(
+    txn: &sea_orm::DatabaseTransaction,
+    conversation_key: &str,
+    assistant_msg_id: i64,
+    primary_platform_id: Option<&str>,
+    extra_ids: &[String],
+) -> Result<(), DbError> {
+    let mut deduped = BTreeSet::new();
+    for raw in extra_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || primary_platform_id == Some(trimmed) {
+            continue;
+        }
+        if !deduped.insert(trimmed.to_owned()) {
+            continue;
+        }
+        let conflict = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT 1 FROM messages WHERE conversation_key = ? AND platform_msg_id = ? \
+                 UNION ALL \
+                 SELECT 1 FROM assistant_message_ids WHERE conversation_key = ? AND platform_msg_id = ? \
+                 LIMIT 1",
+                vec![
+                    conversation_key.into(),
+                    trimmed.into(),
+                    conversation_key.into(),
+                    trimmed.into(),
+                ],
+            ))
+            .await
+            .map_err(driver_db_err)?;
+        if conflict.is_some() {
+            aster_forge_logging::warn!(
+                scope = %redact_text_shape(conversation_key),
+                "skipped conflicting secondary assistant platform_msg_id"
+            );
+            continue;
+        }
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO assistant_message_ids (conversation_key, platform_msg_id, message_id) \
+             VALUES (?, ?, ?)",
+            vec![
+                conversation_key.into(),
+                trimmed.into(),
+                assistant_msg_id.into(),
+            ],
+        ))
+        .await
+        .map_err(driver_db_err)?;
+    }
+    Ok(())
 }

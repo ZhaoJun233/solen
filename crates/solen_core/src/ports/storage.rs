@@ -63,6 +63,17 @@ pub struct StoredMessage {
     pub created_unix: i64,
 }
 
+/// Transaction-time authorization and mute guard attached only to suppressed group-message commits.
+///
+/// Inside each `SQLite` write attempt, storage verifies the conversation is unmuted and every
+/// surviving principal remains effectively authorized before touching `conversations` or inserting
+/// any message row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuppressedCommitGuard {
+    /// Deduplicated non-cancelled surviving batch principals to verify inside the write transaction.
+    pub principals: Vec<String>,
+}
+
 /// Activity and confirmed timeline rows sharing one commit boundary.
 pub struct TurnWrite<'a> {
     /// Scope shared by every row.
@@ -75,6 +86,10 @@ pub struct TurnWrite<'a> {
     pub now: i64,
     /// Timeline order, including only confirmed assistant content.
     pub messages: Vec<StoredMessage>,
+    /// Additional confirmed platform message IDs belonging to the self-authored assistant row.
+    pub extra_self_platform_msg_ids: Vec<String>,
+    /// Optional transaction-time guard used only for suppressed ambient group-message commits.
+    pub suppressed_guard: Option<SuppressedCommitGuard>,
 }
 
 /// Persistence port for conversations and sliding-window message history.
@@ -151,19 +166,31 @@ pub trait ConversationRepo: Send + Sync {
             title,
             now,
             messages: Vec::new(),
+            extra_self_platform_msg_ids: Vec::new(),
+            suppressed_guard: None,
         })
     }
 
     /// Commit the touch and all rows atomically. Never retry external delivery here.
     fn commit_turn<'a>(&'a self, turn: TurnWrite<'a>) -> BoxFuture<'a, Result<(), SolenError>>;
 
-    /// Checks the full timeline, including assistant rows, for a platform ID in this scope.
+    /// Checks the full timeline, including assistant rows and secondary IDs, for a platform ID in this scope.
     /// Unlike event keys, committed platform IDs remain unique after the ingress TTL expires.
     fn has_platform_message<'a>(
         &'a self,
         key: &'a ConversationKey,
         platform_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, SolenError>>;
+
+    /// Returns `true` only when `(key, platform_id)` resolves to a self-authored (`is_self = true`)
+    /// assistant message in `key` (primary table authoritative over secondary alias IDs).
+    fn is_self_platform_message<'a>(
+        &'a self,
+        _key: &'a ConversationKey,
+        _platform_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, SolenError>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Appends one message atomically and returns its assigned row identifier.
     fn append_message<'a>(

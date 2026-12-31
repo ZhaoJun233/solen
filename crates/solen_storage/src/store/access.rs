@@ -62,31 +62,11 @@ impl AccessRuleRepo for SolenStorage {
     ) -> BoxFuture<'a, Result<Option<AccessRule>, SolenError>> {
         Box::pin(async move {
             self.ensure_open()?;
-            // Deterministic precedence: exact (scope, principal) > (scope, *) > (*, principal) > (*, *).
-            let row = self
-                .handles
-                .reader()
-                .query_one_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "SELECT scope_key, principal_id, role, direct_allowlisted, allowed_tools_json, updated_unix \
-                     FROM access_rules \
-                     WHERE (scope_key = ? OR scope_key = '*') \
-                       AND (principal_id = ? OR principal_id = '*') \
-                     ORDER BY \
-                       CASE WHEN scope_key = ? THEN 0 ELSE 1 END, \
-                       CASE WHEN principal_id = ? THEN 0 ELSE 1 END \
-                     LIMIT 1",
-                    vec![
-                        key.as_str().into(),
-                        principal_id.into(),
-                        key.as_str().into(),
-                        principal_id.into(),
-                    ],
-                ))
+            let result = resolve_access_on_conn(self.handles.reader(), key, principal_id)
                 .await
-                .map_err(map_sea_err)?;
+                .map_err(PolicyMutationError::into_solen)?;
             self.reconcile_access_read();
-            row.map(|r| decode_access_rule(&r)).transpose()
+            Ok(result)
         })
     }
 
@@ -189,6 +169,38 @@ impl AccessRuleRepo for SolenStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(state.sync_token())
     }
+}
+
+/// Resolves the highest-precedence access rule on any `SeaORM` connection or write transaction.
+///
+/// Deterministic precedence: `(scope, principal) > (scope, *) > (*, principal) > (*, *)`.
+pub(super) async fn resolve_access_on_conn<C: ConnectionTrait>(
+    conn: &C,
+    key: &ConversationKey,
+    principal_id: &str,
+) -> Result<Option<AccessRule>, PolicyMutationError> {
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT scope_key, principal_id, role, direct_allowlisted, allowed_tools_json, updated_unix \
+             FROM access_rules \
+             WHERE (scope_key = ? OR scope_key = '*') \
+               AND (principal_id = ? OR principal_id = '*') \
+             ORDER BY \
+               CASE WHEN scope_key = ? THEN 0 ELSE 1 END, \
+               CASE WHEN principal_id = ? THEN 0 ELSE 1 END \
+             LIMIT 1",
+            vec![
+                key.as_str().into(),
+                principal_id.into(),
+                key.as_str().into(),
+                principal_id.into(),
+            ],
+        ))
+        .await
+        .map_err(driver_db_err)?;
+    row.map(|r| decode_access_rule(&r).map_err(PolicyMutationError::Solen))
+        .transpose()
 }
 
 const fn role_to_str(role: PrincipalRole) -> &'static str {

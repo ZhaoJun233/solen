@@ -140,7 +140,9 @@ pub struct OutboundDeliveryReceipt {
     pub primary_message_id: Option<String>,
     /// All platform-assigned message IDs across chunks (in send order).
     pub message_ids: Vec<String>,
-    /// Exact text actually accepted by the platform (reflecting link stripping, truncation, or partial send).
+    /// Platform-confirmed text content accepted so far (hard-split continuation chunks are
+    /// concatenated directly; confirmed natural-paragraph bubbles retain a `"\n\n"` logical
+    /// separator; reflects link stripping, truncation, or partial send).
     pub delivered_text: String,
 }
 
@@ -195,6 +197,22 @@ pub trait ChannelOutboundPort: Send + Sync {
                 primary_message_id,
                 delivered_text,
             })
+        })
+    }
+    /// Reports each accepted chunk synchronously, before attempting any later chunk. The caller
+    /// timestamps confirmations on its own clock. Single-send adapters confirm on receipt return.
+    fn send_with_confirmations<'a>(
+        &'a self,
+        message: &'a OutboundMessage,
+        cancel: Option<&'a dyn CancelTokenPort>,
+        on_confirmed: &'a mut (dyn FnMut() + Send),
+    ) -> BoxFuture<'a, Result<OutboundDeliveryReceipt, SolenError>> {
+        Box::pin(async move {
+            let receipt = self.send_with_receipt(message, cancel).await?;
+            if receipt.has_confirmed_delivery() {
+                on_confirmed();
+            }
+            Ok(receipt)
         })
     }
     /// Sends an outbound message and returns an optional platform message identifier.
@@ -525,5 +543,16 @@ mod tests {
         assert!(receipt(DeliveryStatus::Delivered).is_fully_delivered());
         assert!(!receipt(DeliveryStatus::PartialDelivered).is_fully_delivered());
         assert!(!receipt(DeliveryStatus::Uncertain).is_fully_delivered());
+    }
+
+    #[test]
+    fn delivered_text_preserves_logical_paragraph_separator_for_confirmed_bubbles() {
+        let mut r = receipt(DeliveryStatus::Delivered);
+        r.message_ids = vec!["101".to_owned(), "102".to_owned()];
+        r.primary_message_id = Some("101".to_owned());
+        r.delivered_text = "first bubble\n\nsecond bubble".to_owned();
+        assert!(r.has_confirmed_delivery());
+        assert!(r.is_fully_delivered());
+        assert_eq!(r.delivered_text, "first bubble\n\nsecond bubble");
     }
 }

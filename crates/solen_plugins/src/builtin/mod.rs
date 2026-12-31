@@ -84,106 +84,124 @@ impl BuiltinToolsProvider {
     pub fn new(config: ToolsConfig, deps: BuiltinToolDeps) -> Self {
         let mut specs = Vec::new();
         let default_timeout = config.default_timeout_ms.max(1);
-
-        #[cfg(feature = "builtin-websearch")]
-        if config.builtin.websearch.enabled
-            && let Ok(name) = ToolName::parse("websearch")
-        {
-            specs.push(ToolSpec {
-                name,
-                description: "Search the web via the configured search API endpoint and return concise snippets."
-                    .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["query"],
-                    "properties": {
-                        "query": { "type": "string", "description": "Search query string" },
-                        "max_results": { "type": "integer", "minimum": 1, "maximum": 20 }
-                    }
-                }),
-                mutability: ToolMutability::ReadOnly,
-                timeout_ms: config
-                    .builtin
-                    .websearch
-                    .timeout_ms
-                    .unwrap_or(default_timeout),
-            });
-        }
-        #[cfg(feature = "builtin-fetch-doc")]
-        if config.builtin.fetch_doc.enabled
-            && let Ok(name) = ToolName::parse("fetch_doc")
-        {
-            specs.push(ToolSpec {
-                name,
-                description: "Fetch a public HTTP/HTTPS document or webpage, stripping HTML markup to clean text."
-                    .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["url"],
-                    "properties": {
-                        "url": { "type": "string", "description": "Public http:// or https:// URL" }
-                    }
-                }),
-                mutability: ToolMutability::ReadOnly,
-                timeout_ms: config
-                    .builtin
-                    .fetch_doc
-                    .timeout_ms
-                    .unwrap_or(default_timeout),
-            });
-        }
-        #[cfg(feature = "builtin-memory-write")]
-        if config.builtin.memory_write.enabled
-            && deps.memory_repo.is_some()
-            && let Ok(name) = ToolName::parse("memory_write")
-        {
-            specs.push(ToolSpec {
-                name,
-                description: "Explicitly save a concise long-term memory fact scoped to the current conversation."
-                    .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["content"],
-                    "properties": {
-                        "category": { "type": "string", "description": "Category label (e.g. preference, profile, note)" },
-                        "content": { "type": "string", "description": "Concise fact text to remember" },
-                        "subject_id": { "type": "string", "description": "Optional subject identifier" }
-                    }
-                }),
-                mutability: ToolMutability::Mutating,
-                timeout_ms: default_timeout.min(DEFAULT_TOOL_TIMEOUT_MS),
-            });
-        }
-        #[cfg(feature = "reminders")]
-        if config.reminders.enabled
-            && deps.reminder_store.is_some()
-            && let Ok(name) = ToolName::parse("reminder")
-        {
-            specs.push(ToolSpec {
-                name,
-                description: "Create, list, or cancel one-shot or 5-field UTC cron reminders for the current conversation."
-                    .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["action"],
-                    "properties": {
-                        "action": { "type": "string", "enum": ["create", "list", "cancel"] },
-                        "text": { "type": "string", "description": "Reminder message text (required for create)" },
-                        "once_at_unix": { "type": "integer", "description": "Future Unix timestamp in seconds for one-shot reminder" },
-                        "cron": { "type": "string", "description": "5-field UTC cron expression for recurring reminder" },
-                        "job_id": { "type": "string", "description": "Job ID to cancel (required for cancel)" }
-                    }
-                }),
-                mutability: ToolMutability::Mutating,
-                timeout_ms: default_timeout.min(DEFAULT_TOOL_TIMEOUT_MS),
-            });
-        }
-
+        push_read_builtin_specs(&config, default_timeout, &mut specs);
+        push_write_builtin_specs(&config, &deps, default_timeout, &mut specs);
         Self {
             config,
             deps,
             specs,
         }
+    }
+}
+
+fn push_read_builtin_specs(config: &ToolsConfig, default_timeout: u64, specs: &mut Vec<ToolSpec>) {
+    #[cfg(feature = "builtin-websearch")]
+    if config.builtin.websearch.enabled
+        && config
+            .builtin
+            .websearch
+            .endpoint
+            .as_deref()
+            .is_some_and(|endpoint| !endpoint.trim().is_empty())
+        && let Ok(name) = ToolName::parse("websearch")
+    {
+        specs.push(ToolSpec {
+            name,
+            description:
+                "Search the web via the configured search API endpoint and return concise snippets."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search query string" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 20 }
+                }
+            }),
+            mutability: ToolMutability::ReadOnly,
+            timeout_ms: config
+                .builtin
+                .websearch
+                .timeout_ms
+                .unwrap_or(default_timeout),
+        });
+    }
+    #[cfg(feature = "builtin-fetch-doc")]
+    if config.builtin.fetch_doc.enabled
+        && let Ok(name) = ToolName::parse("fetch_doc")
+    {
+        specs.push(ToolSpec {
+            name,
+            description: "Fetch a public HTTP/HTTPS document or webpage, stripping HTML markup to clean text."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// URL" }
+                }
+            }),
+            mutability: ToolMutability::ReadOnly,
+            timeout_ms: config
+                .builtin
+                .fetch_doc
+                .timeout_ms
+                .unwrap_or(default_timeout),
+        });
+    }
+}
+
+fn push_write_builtin_specs(
+    config: &ToolsConfig,
+    deps: &BuiltinToolDeps,
+    default_timeout: u64,
+    specs: &mut Vec<ToolSpec>,
+) {
+    #[cfg(feature = "builtin-memory-write")]
+    if config.builtin.memory_write.enabled
+        && deps.memory_repo.is_some()
+        && let Ok(name) = ToolName::parse("memory_write")
+    {
+        specs.push(ToolSpec {
+            name,
+            description: "Explicitly save a concise long-term memory fact scoped to the current conversation."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                    "category": { "type": "string", "description": "Category label (e.g. preference, profile, note)" },
+                    "content": { "type": "string", "description": "Concise fact text to remember" },
+                    "subject_id": { "type": "string", "description": "Optional subject identifier" }
+                }
+            }),
+            mutability: ToolMutability::Mutating,
+            timeout_ms: default_timeout.min(DEFAULT_TOOL_TIMEOUT_MS),
+        });
+    }
+    #[cfg(feature = "reminders")]
+    if config.reminders.enabled
+        && deps.reminder_store.is_some()
+        && let Ok(name) = ToolName::parse("reminder")
+    {
+        specs.push(ToolSpec {
+            name,
+            description: "Create, list, or cancel one-shot or 5-field UTC cron reminders for the current conversation."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "list", "cancel"] },
+                    "text": { "type": "string", "description": "Reminder message text (required for create)" },
+                    "once_at_unix": { "type": "integer", "description": "Future Unix timestamp in seconds for one-shot reminder" },
+                    "cron": { "type": "string", "description": "5-field UTC cron expression for recurring reminder" },
+                    "job_id": { "type": "string", "description": "Job ID to cancel (required for cancel)" }
+                }
+            }),
+            mutability: ToolMutability::Mutating,
+            timeout_ms: default_timeout.min(DEFAULT_TOOL_TIMEOUT_MS),
+        });
     }
 }
 

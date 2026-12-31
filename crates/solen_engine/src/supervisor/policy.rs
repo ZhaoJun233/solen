@@ -6,7 +6,7 @@ use solen_core::channel::ConversationKey;
 use solen_core::error::{ErrorKind, SolenError};
 use solen_core::policy::{
     DirectAllowlist, PrincipalRole, ToolAccessDecision, ToolAccessRequest, ToolGrant,
-    ToolVerification, evaluate_tool_access,
+    ToolMutability, ToolVerification, evaluate_tool_access,
 };
 use solen_core::ports::{
     AccessRule, ConversationRecord, ConversationRepo, InboundMessage, ToolSpec,
@@ -331,10 +331,20 @@ pub(super) fn batch_auth(head: &TurnWork, batch: &[TurnWork]) -> TurnAuth {
     }
 }
 
+/// Whether mutating tools are permitted for the current turn's trigger kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolMutabilityGate {
+    /// Standard direct/trusted-quote turn: follows normal RBAC rules.
+    Standard,
+    /// Unaddressed follow-up or interjection turn: strictly forbids mutating tools.
+    ReadOnlyOnly,
+}
+
 pub(super) fn visible_tools_for_turn(
     shared: &ActorSharedContext,
     auth: &TurnAuth,
     merged_inbound: &InboundMessage,
+    mutability_gate: ToolMutabilityGate,
 ) -> (u64, Vec<ToolSpec>) {
     let direct_allowlist = if auth.direct_allowlisted {
         DirectAllowlist::Allowlisted
@@ -347,6 +357,11 @@ pub(super) fn visible_tools_for_turn(
     let (version, mut specs) =
         reg.list_for_scope_versioned(&merged_inbound.conversation_key, auth.role);
     specs.retain(|spec| {
+        if mutability_gate == ToolMutabilityGate::ReadOnlyOnly
+            && spec.mutability == ToolMutability::Mutating
+        {
+            return false;
+        }
         let grant = if auth.allowed_tools.iter().any(|t| t == spec.name.as_str()) {
             ToolGrant::ExplicitlyAllowed
         } else {
@@ -365,11 +380,13 @@ pub(super) fn visible_tools_for_turn(
     (version, specs)
 }
 
-// Attribute authorization, enrichment and the outbound reply to the same explicit trigger.
+// Attribute authorization, enrichment and the outbound reply to the same explicit trigger:
+// explicit `@Bot` mention > trusted self-quote > last ambient message.
 pub(super) fn trigger_index(batch: &[TurnWork]) -> Option<usize> {
     batch
         .iter()
         .rposition(|w| w.inbound.mentions_bot)
+        .or_else(|| batch.iter().rposition(|w| w.quotes_bot))
         .or_else(|| batch.len().checked_sub(1))
 }
 pub(super) fn trigger(batch: &[TurnWork]) -> Option<&TurnWork> {

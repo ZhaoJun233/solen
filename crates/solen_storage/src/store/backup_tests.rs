@@ -271,15 +271,23 @@ async fn inspect_readonly_classifies_schema_versions_with_zero_side_effects() {
     );
     assert_eq!(still_needs_migration.schema_version, Some(3));
 
-    raw_sql(
-        &database_path,
-        "UPDATE meta SET value = '5' WHERE key = 'schema_version';",
-    )
-    .await;
+    let too_new_version = CURRENT_SCHEMA_VERSION.saturating_add(1);
+    {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&database_path))
+                .await
+                .expect("open raw sqlite");
+        sea_orm::sqlx::query("UPDATE meta SET value = ? WHERE key = 'schema_version'")
+            .bind(too_new_version.to_string())
+            .execute(&mut connection)
+            .await
+            .expect("bump schema version");
+        connection.close().await.expect("close raw sqlite");
+    }
     let entries_too_new = directory_entries(&data_dir);
     let too_new = SolenStorage::inspect_readonly(&data_dir).await;
     assert_eq!(too_new.status, StorageInspectionStatus::SchemaVersionTooNew);
-    assert_eq!(too_new.schema_version, Some(5));
+    assert_eq!(too_new.schema_version, Some(too_new_version));
     assert_eq!(too_new.expected_schema_version, CURRENT_SCHEMA_VERSION);
     assert!(!too_new.is_healthy());
     assert_eq!(directory_entries(&data_dir), entries_too_new);

@@ -468,4 +468,62 @@ mod full_features {
                 .is_empty()
         );
     }
+
+    #[tokio::test]
+    async fn websearch_is_hidden_without_configured_endpoint_and_runtime_still_rejects() {
+        for endpoint in [None, Some(String::new()), Some("   \t ".to_owned())] {
+            let mut cfg = ToolsConfig::default();
+            cfg.builtin.websearch.enabled = true;
+            cfg.builtin.websearch.endpoint = endpoint;
+            let provider = BuiltinToolsProvider::new(
+                cfg,
+                BuiltinToolDeps {
+                    http: SsrfSafeHttpClient::new(),
+                    secret_store: None,
+                    memory_repo: None,
+                    reminder_store: None,
+                    time_source: Arc::new(FixedClock(1_000)),
+                },
+            );
+            assert!(
+                !provider
+                    .list_tools()
+                    .iter()
+                    .any(|spec| spec.name.as_str() == "websearch"),
+                "websearch must not register without a non-empty endpoint"
+            );
+            let ctx = ToolCallContext {
+                authorization: None,
+                conversation_key: ConversationKey::parse("group:10001").expect("key"),
+                caller_role: PrincipalRole::Owner,
+                caller_id: "u1".to_owned(),
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            };
+            let err = provider
+                .call(&ctx, "websearch", json!({"query": "solen"}))
+                .await
+                .expect_err("runtime websearch must still reject missing endpoint");
+            assert_eq!(err.kind(), ErrorKind::Permanent);
+        }
+
+        let mut cfg = ToolsConfig::default();
+        cfg.builtin.websearch.enabled = true;
+        cfg.builtin.websearch.endpoint = Some("https://example.com/search".to_owned());
+        let provider = BuiltinToolsProvider::new(
+            cfg,
+            BuiltinToolDeps {
+                http: SsrfSafeHttpClient::new(),
+                secret_store: None,
+                memory_repo: None,
+                reminder_store: None,
+                time_source: Arc::new(FixedClock(1_000)),
+            },
+        );
+        assert!(
+            provider
+                .list_tools()
+                .iter()
+                .any(|spec| spec.name.as_str() == "websearch")
+        );
+    }
 }

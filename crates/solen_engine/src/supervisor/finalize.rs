@@ -2,18 +2,23 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use aster_forge_logging::Instrument as _;
-use solen_core::channel::ConversationKey;
+use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::content::ContentBlock;
-use solen_core::error::{ErrorKind, SolenError};
+use solen_core::error::{ErrorKind, SolenError, UserNoticeLocale};
+use solen_core::policy::ChatVisibility;
 use solen_core::ports::{
     InboundMessage, LlmResponse, OutboundDeliveryReceipt, OutboundMessage, StoredMessage,
 };
 use solen_core::redaction::redact_text_shape;
 use tokio_util::sync::CancellationToken;
 
-use super::actor::{BatchExecution, BatchResult, TurnFailure, TurnFailureStage};
+use super::actor::{
+    BatchExecution, BatchResult, TurnFailure, TurnFailureStage, reserve_cooldown,
+    resolve_effective_pacing, settle_cooldown,
+};
 use super::policy::load_conversation_cancellable;
 use super::turn_state::{MuteCheckpoint, MuteObservation};
 use super::{
@@ -21,6 +26,25 @@ use super::{
 };
 use crate::context::summary::{SummaryFoldContext, compact_summary_with_state};
 use crate::context::{SummaryCompactionRequest, extract_query_text};
+use crate::pacing::{PacingDecision, ReplyTriggerKind};
+
+fn collect_extra_self_ids(
+    inbound: &InboundMessage,
+    primary_id: Option<&str>,
+    message_ids: Vec<String>,
+) -> Vec<String> {
+    if inbound.channel == ChannelKind::QqPrivate
+        && inbound.visibility == ChatVisibility::Group
+        && !inbound.conversation_key.is_official()
+    {
+        message_ids
+            .into_iter()
+            .filter(|id| primary_id != Some(id.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
 
 pub(super) async fn finalize_turn(
     cancel: &CancellationToken,
@@ -28,21 +52,26 @@ pub(super) async fn finalize_turn(
     inbound: &InboundMessage,
     batch: &[TurnWork],
     summary_epoch: u64,
+    trigger_kind: ReplyTriggerKind,
     llm_result: Result<LlmResponse, SolenError>,
 ) -> BatchResult {
     if shared.root_cancel.is_cancelled() || matches!(&llm_result, Err(SolenError::Cancelled { .. }))
     {
         return Ok(TurnOutcome::Cancelled.into());
     }
-    let observation =
+    let conversation =
         match load_conversation_cancellable(shared, &inbound.conversation_key, cancel).await {
-            Ok(Some(record)) if record.muted => MuteObservation::Muted,
-            Ok(_) => MuteObservation::Active,
+            Ok(record) => record,
             Err(err) if err.kind() == ErrorKind::Cancelled => {
                 return Ok(TurnOutcome::Cancelled.into());
             }
             Err(err) => return Err(err.into()),
         };
+    let observation = if conversation.as_ref().is_some_and(|record| record.muted) {
+        MuteObservation::Muted
+    } else {
+        MuteObservation::Active
+    };
     if let Some(outcome) = MuteCheckpoint::PreDelivery
         .observe(observation)
         .suppressed_pacing()
@@ -51,35 +80,52 @@ pub(super) async fn finalize_turn(
     }
     match llm_result.and_then(final_reply) {
         Ok(response) => {
-            let receipt = deliver_outbound(shared, inbound, &response.text, cancel)
+            if trigger_kind.is_unaddressed() && response.text.trim() == "[NO_REPLY]" {
+                return Ok(BatchExecution {
+                    outcome: TurnOutcome::Suppressed(PacingDecision::SuppressedPacing),
+                    confirmed_ids: 0,
+                    confirmed_at: None,
+                    legitimate_no_reply: true,
+                });
+            }
+            let (receipt, confirmed_at) = deliver_outbound(shared, inbound, &response.text, cancel)
                 .await
                 .map_err(|error| TurnFailure {
                     stage: TurnFailureStage::OutboundDelivery,
                     error,
                 })?;
             let confirmed_ids = receipt.message_ids.len();
-            let has_confirmed_delivery = receipt.has_confirmed_delivery();
             shared
                 .ordinary_deliveries
                 .counter(receipt.status)
                 .fetch_add(1, Ordering::AcqRel);
             let reply_text = receipt.delivered_text;
             let outbound_id = receipt.primary_message_id;
-            persist_completed_turn(shared, inbound, batch, &reply_text, outbound_id.clone())
-                .await
-                .map_err(|error| TurnFailure {
-                    stage: TurnFailureStage::TurnCommit {
-                        delivery_status: receipt.status,
-                        confirmed_ids,
-                        has_confirmed_delivery,
-                    },
-                    error,
-                })?;
+            let extra_self_ids =
+                collect_extra_self_ids(inbound, outbound_id.as_deref(), receipt.message_ids);
+            persist_completed_turn(
+                shared,
+                inbound,
+                batch,
+                &reply_text,
+                outbound_id.clone(),
+                extra_self_ids,
+            )
+            .await
+            .map_err(|error| TurnFailure {
+                stage: TurnFailureStage::TurnCommit {
+                    delivery_status: receipt.status,
+                    confirmed_ids,
+                    confirmed_at,
+                },
+                error,
+            })?;
             maybe_spawn_summary_compaction(shared, inbound.conversation_key.clone(), summary_epoch)
                 .await;
             Ok(BatchExecution {
                 confirmed_ids,
-                has_confirmed_delivery,
+                confirmed_at,
+                legitimate_no_reply: false,
                 outcome: TurnOutcome::Replied {
                     reply_text,
                     outbound_message_id: outbound_id,
@@ -98,9 +144,13 @@ pub(super) async fn finalize_turn(
                 error: err,
             })
         }
-        Err(err) => Ok(deliver_safe_error(shared, inbound, cancel, &err)
-            .await
-            .into()),
+        Err(err) => {
+            let cooldown = trigger_kind.is_unaddressed().then(|| {
+                resolve_effective_pacing(shared.pacing, conversation.as_ref())
+                    .group_interjection_cooldown_secs
+            });
+            Ok(deliver_safe_error(shared, inbound, cancel, &err, cooldown).await)
+        }
     }
 }
 
@@ -109,7 +159,27 @@ async fn deliver_safe_error(
     inbound: &InboundMessage,
     cancel: &CancellationToken,
     err: &SolenError,
-) -> TurnOutcome {
+    cooldown_secs: Option<u32>,
+) -> BatchExecution {
+    // QQ follow-ups have no interjection reservation. Both paths share a notice limit.
+    let key = &inbound.conversation_key;
+    let reservation = if let Some(seconds) = cooldown_secs {
+        let Some(duration) = reserve_cooldown(
+            &shared.notice_cooldowns,
+            key,
+            shared.monotonic_clock.now_monotonic(),
+            seconds,
+        ) else {
+            aster_forge_logging::warn!(
+                error_kind = err.kind().as_str(),
+                "safe fallback rate limited"
+            );
+            return TurnOutcome::Suppressed(PacingDecision::SuppressedPacing).into();
+        };
+        Some(duration)
+    } else {
+        None
+    };
     let trace_num = shared.trace_seq.fetch_add(1, Ordering::AcqRel);
     let trace_id = format!("tr-{trace_num:06}");
     aster_forge_logging::warn!(
@@ -117,22 +187,42 @@ async fn deliver_safe_error(
         error_kind = err.kind().as_str(),
         "dialogue turn failed; returning redacted safe fallback message"
     );
+    let locale = if inbound.channel == ChannelKind::Local {
+        UserNoticeLocale::En
+    } else {
+        shared.settings.user_notice_locale
+    };
+    let include_trace =
+        inbound.channel == ChannelKind::Local || shared.settings.include_error_trace_id;
     let message = err
         .chat_rejection()
-        .map(solen_core::error::ChatRejection::safe_user_message)
+        .map(|reason| reason.safe_user_message_localized(locale))
         .or_else(|| {
             err.chat_failure()
-                .and_then(solen_core::error::ChatFailure::safe_user_message)
+                .and_then(|failure| failure.safe_user_message_localized(locale))
         })
-        .unwrap_or_else(|| err.safe_user_message());
-    let safe_message = format!("{message} [trace: {trace_id}]");
-    match deliver_outbound(shared, inbound, &safe_message, cancel).await {
-        Ok(receipt) if receipt.is_fully_delivered() => TurnOutcome::RepliedSafeError {
+        .unwrap_or_else(|| err.safe_user_message_localized(locale));
+    let safe_message = if include_trace {
+        format!("{message} [trace: {trace_id}]")
+    } else {
+        message.to_owned()
+    };
+    let delivery = deliver_outbound(shared, inbound, &safe_message, cancel).await;
+    let confirmed_at = delivery.as_ref().ok().and_then(|(_, at)| *at);
+    if let Some(duration) = reservation {
+        settle_cooldown(
+            &shared.notice_cooldowns,
+            key,
+            confirmed_at.map(|at| at.saturating_add(duration)),
+        );
+    }
+    let outcome = match delivery {
+        Ok((receipt, _)) if receipt.is_fully_delivered() => TurnOutcome::RepliedSafeError {
             reason: err.chat_failure(),
             safe_message,
             trace_id,
         },
-        Ok(receipt) => {
+        Ok((receipt, _)) => {
             shared
                 .safe_error_delivery_failures
                 .fetch_add(1, Ordering::AcqRel);
@@ -155,6 +245,10 @@ async fn deliver_safe_error(
             );
             TurnOutcome::SafeErrorDeliveryFailed { trace_id }
         }
+    };
+    BatchExecution {
+        confirmed_at,
+        ..BatchExecution::from(outcome)
     }
 }
 
@@ -170,7 +264,7 @@ async fn deliver_outbound(
     inbound: &InboundMessage,
     reply_text: &str,
     cancel: &CancellationToken,
-) -> Result<OutboundDeliveryReceipt, SolenError> {
+) -> Result<(OutboundDeliveryReceipt, Option<Duration>), SolenError> {
     let Some(outbound_port) = shared.ports.channels.get(&inbound.channel) else {
         return Err(SolenError::Internal {
             component: "engine",
@@ -190,9 +284,14 @@ async fn deliver_outbound(
     let adapter = EngineCancelAdapter {
         token: cancel.clone(),
     };
-    outbound_port
-        .send_with_receipt(&outbound, Some(&adapter))
-        .await
+    // A rejected or cancelled suffix can finish long after the last successful chunk.
+    let mut confirmed_at = None;
+    let receipt = outbound_port
+        .send_with_confirmations(&outbound, Some(&adapter), &mut || {
+            confirmed_at = Some(shared.monotonic_clock.now_monotonic());
+        })
+        .await?;
+    Ok((receipt, confirmed_at))
 }
 
 async fn persist_completed_turn(
@@ -201,6 +300,7 @@ async fn persist_completed_turn(
     batch: &[TurnWork],
     reply_text: &str,
     outbound_msg_id: Option<String>,
+    extra_self_platform_msg_ids: Vec<String>,
 ) -> Result<(), SolenError> {
     let commit_unix = read_now_unix(&*shared.ports.time_source);
     let mut messages = Vec::with_capacity(batch.len().saturating_add(1));
@@ -243,6 +343,8 @@ async fn persist_completed_turn(
             title: redact_text_shape(inbound.conversation_key.as_str()),
             now: commit_unix,
             messages,
+            extra_self_platform_msg_ids,
+            suppressed_guard: None,
         })
         .await
 }
