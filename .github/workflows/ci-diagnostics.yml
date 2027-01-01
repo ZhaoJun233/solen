@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Reconcile diagnostics
-        uses: AsterCommunity/aster-automation@6bf26489c9c54e209e46fb9d48cd3ff824c13d4f # v0.1.9
+        uses: AsterCommunity/aster-automation@44eb3c4f637197d7b7816635059161a2bc58862e # v0.1.11
         with:
           mode: ci-diagnostics
           token: ${{ secrets.GITHUB_TOKEN }}
