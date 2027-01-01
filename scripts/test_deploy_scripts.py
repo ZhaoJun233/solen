@@ -1,4 +1,5 @@
 """Offline deployment contract tests; no host Docker daemon or HTTP access."""
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -100,25 +101,33 @@ class Smoke(unittest.TestCase):
         self.assertIn('?mode=ro', probe)
         self.assertIn('PRAGMA integrity_check', probe)
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'backup.db'
             tables = ('meta settings secrets model_providers conversations messages conversation_summaries '
-                      'memory_facts access_rules inbound_dedup token_budget_attempts seaql_migrations').split()
+                      'memory_facts access_rules inbound_dedup token_budget_attempts assistant_message_ids '
+                      'seaql_migrations').split()
             for reminders in ('false', 'true'):
-                db = sqlite3.connect(path)
-                try:
-                    if reminders == 'false':
-                        db.execute('CREATE VIRTUAL TABLE memory_facts_fts USING fts5(content)')
+                path = Path(tmp) / f'backup-{reminders}.db'
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute('CREATE VIRTUAL TABLE memory_facts_fts USING fts5(content)')
                     for name in tables:
                         db.execute(f'CREATE TABLE {name}(id INTEGER)')
-                finally:
-                    db.close()
-                for expected in ('false', 'true'):
-                    result = subprocess.run([sys.executable, '-B', '-c', probe, path, expected],
-                                            capture_output=True, encoding='utf-8')
-                    self.assertEqual(result.returncode == 0, expected == reminders, result.stderr)
-                    if expected != reminders:
-                        self.assertIn('unexpected backup schema', result.stderr)
-                tables = ['scheduled_jobs']
+                    if reminders == 'true':
+                        db.execute('CREATE TABLE scheduled_jobs(id INTEGER)')
+                    for expected in ('false', 'true'):
+                        result = subprocess.run([sys.executable, '-B', '-c', probe, path, expected],
+                                                capture_output=True, encoding='utf-8')
+                        with self.subTest(reminders=reminders, expected=expected):
+                            self.assertEqual(result.returncode == 0, expected == reminders, result.stderr)
+                            if expected != reminders:
+                                self.assertIn('unexpected backup schema', result.stderr)
+                    # Both a same-count substitution and a missing table must fail.
+                    for change in ('ALTER TABLE assistant_message_ids RENAME TO unrelated',
+                                   'DROP TABLE unrelated'):
+                        db.execute(change)
+                        result = subprocess.run([sys.executable, '-B', '-c', probe, path, reminders],
+                                                capture_output=True, encoding='utf-8')
+                        with self.subTest(reminders=reminders, change=change):
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('unexpected backup schema', result.stderr)
 
     def test_capabilities(self):
         # Stop at the first Docker call so even malformed input cannot touch a daemon.

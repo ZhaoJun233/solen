@@ -19,6 +19,7 @@ use solen_core::ports::{
     OutboundMessage, TokenUsage, ToolName, ToolSpec,
 };
 
+use super::policy::ToolMutabilityGate;
 use super::tool_loop::audit_capture::take;
 use super::tool_loop::{PrecheckContext, PrecheckDecision, precheck_tool_call};
 use super::{ConversationSupervisor, EnginePorts, ReplyPacingDefaults, TurnOutcome};
@@ -344,6 +345,7 @@ fn precheck_audit_records_verified_mutability_or_unknown_tool_without_leaks() {
         available: &available,
         snapshot_version: 7,
         catalog: None,
+        mutability_gate: ToolMutabilityGate::Standard,
     };
     match precheck_tool_call(&context, &known_call) {
         PrecheckDecision::Deny(record) => {
@@ -387,6 +389,7 @@ fn precheck_audit_records_verified_mutability_or_unknown_tool_without_leaks() {
         available: &available,
         snapshot_version: 8,
         catalog: None,
+        mutability_gate: ToolMutabilityGate::Standard,
     };
     let mutating_call = LlmToolCall {
         call_id: "call-3".to_owned(),

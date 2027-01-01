@@ -248,6 +248,7 @@ impl ConversationSupervisor {
             role,
             direct_allowlisted,
             allowed_tools,
+            quotes_bot: false,
             sink: None,
             seen_unix: now,
             turn_cancel: self.shared.root_cancel.child_token(),

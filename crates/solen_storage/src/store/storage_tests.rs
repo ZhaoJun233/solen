@@ -267,13 +267,16 @@ async fn inspect_readonly_reads_uncheckpointed_wal_without_touching_data_dir() {
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&database_path))
             .await
             .expect("open raw sqlite");
-    sea_orm::sqlx::raw_sql(
-        "PRAGMA wal_autocheckpoint = 0; \
-         UPDATE meta SET value = '5' WHERE key = 'schema_version';",
-    )
-    .execute(&mut connection)
-    .await
-    .expect("commit uncheckpointed WAL update");
+    let too_new = crate::CURRENT_SCHEMA_VERSION.saturating_add(1);
+    sea_orm::sqlx::raw_sql("PRAGMA wal_autocheckpoint = 0;")
+        .execute(&mut connection)
+        .await
+        .expect("disable autocheckpoint");
+    sea_orm::sqlx::query("UPDATE meta SET value = ? WHERE key = 'schema_version'")
+        .bind(too_new.to_string())
+        .execute(&mut connection)
+        .await
+        .expect("commit uncheckpointed WAL update");
 
     let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
     let wal_len = std::fs::metadata(&wal_path).expect("wal sidecar").len();
@@ -285,7 +288,7 @@ async fn inspect_readonly_reads_uncheckpointed_wal_without_touching_data_dir() {
         inspection.status,
         StorageInspectionStatus::SchemaVersionTooNew
     );
-    assert_eq!(inspection.schema_version, Some(5));
+    assert_eq!(inspection.schema_version, Some(too_new));
     assert_eq!(
         inspection.expected_schema_version,
         crate::CURRENT_SCHEMA_VERSION
@@ -313,13 +316,16 @@ async fn inspect_readonly_reports_corrupted_for_corrupt_wal_snapshot() {
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&live_db))
             .await
             .expect("open raw sqlite");
-    sea_orm::sqlx::raw_sql(
-        "PRAGMA wal_autocheckpoint = 0; \
-         UPDATE meta SET value = '5' WHERE key = 'schema_version';",
-    )
-    .execute(&mut connection)
-    .await
-    .expect("commit uncheckpointed WAL update");
+    let too_new = crate::CURRENT_SCHEMA_VERSION.saturating_add(1);
+    sea_orm::sqlx::raw_sql("PRAGMA wal_autocheckpoint = 0;")
+        .execute(&mut connection)
+        .await
+        .expect("disable autocheckpoint");
+    sea_orm::sqlx::query("UPDATE meta SET value = ? WHERE key = 'schema_version'")
+        .bind(too_new.to_string())
+        .execute(&mut connection)
+        .await
+        .expect("commit uncheckpointed WAL update");
     let live_wal = PathBuf::from(format!("{}-wal", live_db.display()));
     let mut wal_bytes = std::fs::read(&live_wal).expect("read live wal");
     if let Some(byte) = wal_bytes.get_mut(60) {
@@ -565,13 +571,21 @@ async fn assert_inspect_unchanged(
 }
 
 async fn assert_initial_wal_generation(connection: &mut SqliteConnection, data_dir: &Path) {
+    let cur = crate::CURRENT_SCHEMA_VERSION;
+    let too_new = cur.saturating_add(1);
+    let cur_s = cur.to_string();
+    let new_s = too_new.to_string();
     let commits = [
-        ("5", StorageInspectionStatus::SchemaVersionTooNew, Some(5)),
-        ("4", StorageInspectionStatus::Healthy, Some(4)),
+        (
+            new_s.as_str(),
+            StorageInspectionStatus::SchemaVersionTooNew,
+            Some(too_new),
+        ),
+        (cur_s.as_str(), StorageInspectionStatus::Healthy, Some(cur)),
         ("3", StorageInspectionStatus::NeedsMigration, Some(3)),
-        ("4", StorageInspectionStatus::Healthy, Some(4)),
+        (cur_s.as_str(), StorageInspectionStatus::Healthy, Some(cur)),
         ("3", StorageInspectionStatus::NeedsMigration, Some(3)),
-        ("4", StorageInspectionStatus::Healthy, Some(4)),
+        (cur_s.as_str(), StorageInspectionStatus::Healthy, Some(cur)),
     ];
     for (version, expected_status, expected_version) in commits {
         commit_schema_version(connection, version).await;
@@ -634,22 +648,26 @@ async fn inspect_readonly_accepts_restart_reused_wal_generations() {
         "RESTART checkpoint must report six checkpointed frames"
     );
 
+    let cur = crate::CURRENT_SCHEMA_VERSION;
+    let too_new = cur.saturating_add(1);
+    let cur_s = cur.to_string();
+    let new_s = too_new.to_string();
     // First commit after RESTART reuses frame 0 of the six-frame physical WAL file.
-    assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    assert_reused_commit_state(&mut connection, &wal_path, &new_s, 1).await;
     assert_inspect_unchanged(
         &data_dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
+        Some(too_new),
         "reused frame 0",
     )
     .await;
 
     // Second commit after RESTART writes frame 1 while frames 2..5 stay stale.
-    assert_reused_commit_state(&mut connection, &wal_path, "4", 2).await;
+    assert_reused_commit_state(&mut connection, &wal_path, &cur_s, 2).await;
     assert_inspect_unchanged(
         &data_dir,
         StorageInspectionStatus::Healthy,
-        Some(4),
+        Some(cur),
         "reused frames 0..1",
     )
     .await;
@@ -671,9 +689,10 @@ async fn inspect_readonly_rejects_corrupted_current_generation_wal_frames() {
     let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
     assert_eq!(checkpointed, (0, 6, 6));
 
-    // The main database was checkpointed at schema version 4, so a corrupt current-generation
+    // The main database was checkpointed at current schema version, so a corrupt current-generation
     // frame must fail closed instead of falling back to that Healthy older checkpoint.
-    let wal_bytes = assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    let too_new_s = crate::CURRENT_SCHEMA_VERSION.saturating_add(1).to_string();
+    let wal_bytes = assert_reused_commit_state(&mut connection, &wal_path, &too_new_s, 1).await;
     let db_bytes = std::fs::read(&database_path).expect("read reused main db");
     let live_snapshot = directory_snapshot(&data_dir);
     let payload_offset = TEST_WAL_HEADER_BYTES
@@ -880,8 +899,12 @@ async fn inspect_readonly_trims_uncommitted_current_frames_before_stale_tail() {
     assert_eq!(checkpointed, (0, 6, 6));
     let db_bytes = std::fs::read(&database_path).expect("read checkpointed main db");
 
-    // Committed v5 in frame 0, uncommitted current-gen frame in slot 1, old-salt tail in 2..5.
-    let wal_v5 = assert_reused_commit_state(&mut connection, &wal_path, "5", 1).await;
+    let cur = crate::CURRENT_SCHEMA_VERSION;
+    let too_new = cur.saturating_add(1);
+    let cur_s = cur.to_string();
+    let new_s = too_new.to_string();
+    // Committed too-new in frame 0, uncommitted current-gen frame in slot 1, old-salt tail in 2..5.
+    let wal_v5 = assert_reused_commit_state(&mut connection, &wal_path, &new_s, 1).await;
     let frame_size = wal_frame_size(&wal_v5);
     let frame0_checksum = test_frame_checksum(&wal_v5, frame_size, 0);
     let mut uncommitted_v5 = wal_v5.clone();
@@ -895,13 +918,13 @@ async fn inspect_readonly_trims_uncommitted_current_frames_before_stale_tail() {
     assert_inspect_unchanged(
         &dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
-        "committed v5 followed by uncommitted current frame and stale tail",
+        Some(too_new),
+        "committed too-new followed by uncommitted current frame and stale tail",
     )
     .await;
 
-    // Committed v4 in frames 0..1, uncommitted current-gen frame in slot 2, old-salt tail in 3..5.
-    let wal_v4 = assert_reused_commit_state(&mut connection, &wal_path, "4", 2).await;
+    // Committed current in frames 0..1, uncommitted current-gen frame in slot 2, old-salt tail in 3..5.
+    let wal_v4 = assert_reused_commit_state(&mut connection, &wal_path, &cur_s, 2).await;
     let frame1_checksum = test_frame_checksum(&wal_v4, frame_size, 1);
     let mut uncommitted_v4 = wal_v4.clone();
     test_write_uncommitted_frame(&mut uncommitted_v4, frame_size, 2, 1, frame1_checksum);
@@ -914,8 +937,8 @@ async fn inspect_readonly_trims_uncommitted_current_frames_before_stale_tail() {
     assert_inspect_unchanged(
         &dir,
         StorageInspectionStatus::Healthy,
-        Some(4),
-        "committed v4 followed by uncommitted current frame and stale tail",
+        Some(cur),
+        "committed current followed by uncommitted current frame and stale tail",
     )
     .await;
 

@@ -128,6 +128,17 @@ async fn assert_inspect_unchanged(
     );
 }
 
+fn schema_version_pair() -> (String, String) {
+    let cur = crate::CURRENT_SCHEMA_VERSION;
+    (cur.to_string(), cur.saturating_add(1).to_string())
+}
+
+async fn commit_versions(connection: &mut SqliteConnection, versions: &[&str]) {
+    for version in versions {
+        commit_schema_version(connection, version).await;
+    }
+}
+
 async fn prepare_three_frame_generation(data_dir: &Path) -> SqliteConnection {
     {
         let storage = SolenStorage::open_with_options(
@@ -144,9 +155,18 @@ async fn prepare_three_frame_generation(data_dir: &Path) -> SqliteConnection {
         .expect("open storage");
         storage.checkpoint_and_close().await.expect("close storage");
     }
+    let cur = crate::CURRENT_SCHEMA_VERSION.to_string();
+    let too_new = crate::CURRENT_SCHEMA_VERSION.saturating_add(1).to_string();
     let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
     let mut connection = open_live_wal_connection(&database_path).await;
-    for version in ["5", "4", "3", "4", "3", "4"] {
+    for version in [
+        too_new.as_str(),
+        cur.as_str(),
+        "3",
+        cur.as_str(),
+        "3",
+        cur.as_str(),
+    ] {
         commit_schema_version(&mut connection, version).await;
         assert_eq!(live_schema_version(&mut connection).await, version);
         assert_live_integrity_ok(&mut connection).await;
@@ -157,7 +177,7 @@ async fn prepare_three_frame_generation(data_dir: &Path) -> SqliteConnection {
         (0, 6, 6),
         "RESTART must checkpoint six physical frames"
     );
-    for version in ["5", "4", "5"] {
+    for version in [too_new.as_str(), cur.as_str(), too_new.as_str()] {
         commit_schema_version(&mut connection, version).await;
         assert_eq!(live_schema_version(&mut connection).await, version);
         assert_live_integrity_ok(&mut connection).await;
@@ -270,10 +290,11 @@ async fn inspect_readonly_rejects_corrupted_live_shm_wal_salts() {
     let wal_path = sidecar_path(&database_path, "-wal");
     let wal_bytes = std::fs::read(&wal_path).expect("read reused WAL");
     let frame_size = assert_reused_wal_layout(&wal_bytes);
+    let too_new = crate::CURRENT_SCHEMA_VERSION.saturating_add(1);
     assert_inspect_unchanged(
         &data_dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
+        Some(too_new),
         "clean reused WAL",
     )
     .await;
@@ -302,7 +323,7 @@ async fn inspect_readonly_rejects_corrupted_live_shm_wal_salts() {
         assert_inspect_unchanged(
             &data_dir,
             StorageInspectionStatus::SchemaVersionTooNew,
-            Some(5),
+            Some(too_new),
             &format!("live frame {index} restored"),
         )
         .await;
@@ -358,8 +379,8 @@ async fn inspect_readonly_rejects_corrupted_wal_salts_without_shm() {
     assert_inspect_unchanged(
         &clean_single,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
-        "clean single current-generation v5 frame",
+        Some(crate::CURRENT_SCHEMA_VERSION.saturating_add(1)),
+        "clean single current-generation too-new frame",
     )
     .await;
     let mut tampered_single = one_frame_wal;
@@ -428,7 +449,7 @@ async fn inspect_readonly_rejects_current_frame_reappearing_after_stale_tail() {
     assert_inspect_unchanged(
         &clean_dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
+        Some(crate::CURRENT_SCHEMA_VERSION.saturating_add(1)),
         "clean three-frame copy",
     )
     .await;
@@ -504,7 +525,7 @@ async fn assert_double_salt_cases_rejected(
     assert_inspect_unchanged(
         &clean_dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
+        Some(crate::CURRENT_SCHEMA_VERSION.saturating_add(1)),
         &format!("{label} clean"),
     )
     .await;
@@ -531,19 +552,18 @@ async fn inspect_readonly_rejects_double_salt_corruption_of_last_committed_frame
     }
     let database_path = data_dir.join(solen_core::DATABASE_FILENAME);
     let wal_path = sidecar_path(&database_path, "-wal");
+    let (cur_s, new_s) = schema_version_pair();
     let mut connection = open_live_wal_connection(&database_path).await;
-    for version in ["5", "4", "3", "4", "3", "4"] {
-        commit_schema_version(&mut connection, version).await;
-    }
-    let checkpointed = run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await;
-    assert_eq!(checkpointed, (0, 6, 6));
+    commit_versions(&mut connection, &[&new_s, &cur_s, "3", &cur_s, "3", &cur_s]).await;
+    assert_eq!(
+        run_wal_checkpoint(&mut connection, "PRAGMA wal_checkpoint(RESTART);").await,
+        (0, 6, 6)
+    );
 
-    commit_schema_version(&mut connection, "5").await;
+    commit_schema_version(&mut connection, &new_s).await;
     let wal_after_one = std::fs::read(&wal_path).expect("read WAL after first commit");
     let db_after_one = std::fs::read(&database_path).expect("read db after first commit");
-    for version in ["4", "5"] {
-        commit_schema_version(&mut connection, version).await;
-    }
+    commit_versions(&mut connection, &[&cur_s, &new_s]).await;
     let wal_after_three = std::fs::read(&wal_path).expect("read WAL after third commit");
     let db_after_three = std::fs::read(&database_path).expect("read db after third commit");
     let frame_size = assert_reused_wal_layout(&wal_after_three);
@@ -602,8 +622,8 @@ async fn inspect_readonly_rejects_double_salt_corruption_of_last_committed_frame
     assert_inspect_unchanged(
         &dir,
         StorageInspectionStatus::Healthy,
-        Some(4),
-        "complete two-frame v4 without shm",
+        Some(crate::CURRENT_SCHEMA_VERSION),
+        "complete two-frame current without shm",
     )
     .await;
     connection.close().await.expect("close raw sqlite");
@@ -669,7 +689,7 @@ async fn inspect_readonly_rejects_truncated_empty_wal_with_live_index() {
     assert_inspect_unchanged(
         &data_dir,
         StorageInspectionStatus::SchemaVersionTooNew,
-        Some(5),
+        Some(crate::CURRENT_SCHEMA_VERSION.saturating_add(1)),
         "clean TRUNCATE empty WAL with mxFrame=0",
     )
     .await;
@@ -708,7 +728,7 @@ async fn inspect_readonly_cross_checks_wal_index_header_against_scanned_prefix()
     assert_inspect_unchanged(
         &no_shm_dir,
         StorageInspectionStatus::Healthy,
-        Some(4),
+        Some(crate::CURRENT_SCHEMA_VERSION),
         "two current frames without shm",
     )
     .await;

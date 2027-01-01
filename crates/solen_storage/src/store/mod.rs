@@ -5,6 +5,8 @@ mod admin;
 mod backup;
 mod budget;
 mod conversations;
+#[cfg(test)]
+pub(crate) use conversations::RETRY_GUARDED_WRITE;
 mod dedup;
 mod memory;
 pub(crate) mod paths;

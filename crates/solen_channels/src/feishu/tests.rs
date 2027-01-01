@@ -468,7 +468,7 @@ async fn thread_delivery_and_exact_retry_ids() {
     ch.receive(signed(BUSINESS, EVENT_SIG)).await.unwrap();
     for key in ["official:group:oc1", "feishu:group:other", "feishu:dm:ou1"] {
         assert!(matches!(
-            ch.deliver(&outbound(key), None).await,
+            ch.send_with_receipt(&outbound(key), None).await,
             Err(SolenError::PolicyDenied { .. })
         ));
     }
@@ -511,7 +511,7 @@ async fn thread_delivery_and_exact_retry_ids() {
         axum::serve(listener, app).await.unwrap();
     });
     let receipt = ch
-        .deliver(&outbound("feishu:group:oc1"), None)
+        .send_with_receipt(&outbound("feishu:group:oc1"), None)
         .await
         .unwrap();
     server.abort();

@@ -3,6 +3,17 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Locale used for user-facing safe error fallback notices on chat channels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserNoticeLocale {
+    /// English user notices (legacy default).
+    #[default]
+    En,
+    /// Simplified Chinese user notices.
+    Zh,
+}
+
 /// Canonical six-way error classification used across all Solen layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +66,22 @@ impl ErrorKind {
             Self::Timeout => "The assistant took too long to respond. Please try again shortly.",
             Self::Cancelled => "The request was cancelled.",
             Self::Internal => "An internal error occurred while processing the request.",
+        }
+    }
+
+    /// Returns a localized safe user-facing message without leaking internals, secrets, or paths.
+    #[must_use]
+    pub const fn safe_user_message_localized(self, locale: UserNoticeLocale) -> &'static str {
+        match locale {
+            UserNoticeLocale::En => self.safe_user_message(),
+            UserNoticeLocale::Zh => match self {
+                Self::Transient => "助手暂时繁忙，请稍后再试。",
+                Self::Permanent => "当前配置下暂时无法完成该请求。",
+                Self::PolicyDenied => "该操作未获当前访问策略允许。",
+                Self::Timeout => "助手响应超时，请稍后再试。",
+                Self::Cancelled => "请求已取消。",
+                Self::Internal => "处理请求时发生内部错误，请稍后再试。",
+            },
         }
     }
 }
@@ -129,6 +156,28 @@ impl ChatFailure {
             | Self::TransportInterrupted
             | Self::InvalidToolArguments
             | Self::ResponseTooLarge => None,
+        }
+    }
+
+    /// Localized failure-specific advice, or `None` to fall back to [`ErrorKind`].
+    #[must_use]
+    pub const fn safe_user_message_localized(
+        self,
+        locale: UserNoticeLocale,
+    ) -> Option<&'static str> {
+        match locale {
+            UserNoticeLocale::En => self.safe_user_message(),
+            UserNoticeLocale::Zh => match self {
+                Self::ToolRoundsExhausted => Some("助手已达到最大工具调用轮次，未能生成最终回复。"),
+                Self::InvalidStreamEncoding => Some("上游返回内容无法安全解码，请稍后再试。"),
+                Self::MaxTokens
+                | Self::ContentFilter
+                | Self::Incomplete
+                | Self::UnknownFinish
+                | Self::TransportInterrupted
+                | Self::InvalidToolArguments
+                | Self::ResponseTooLarge => None,
+            },
         }
     }
 
@@ -220,6 +269,18 @@ impl ChatRejection {
             }
         }
     }
+
+    /// Localized safe guidance without the rejected alias or message.
+    #[must_use]
+    pub const fn safe_user_message_localized(self, locale: UserNoticeLocale) -> &'static str {
+        match locale {
+            UserNoticeLocale::En => self.safe_user_message(),
+            UserNoticeLocale::Zh => match self {
+                Self::UnknownModelAlias => "请选择已配置的模型别名，或清除当前模型覆盖设置。",
+                Self::ContextBudgetExceeded => "当前上下文超出输入预算，请精简内容或调高限制。",
+            },
+        }
+    }
 }
 
 impl From<ChatRejection> for SolenError {
@@ -285,11 +346,17 @@ impl SolenError {
     pub const fn safe_user_message(&self) -> &'static str {
         self.kind().safe_user_message()
     }
+
+    /// Returns a localized safe user-facing explanation stripped of internal details.
+    #[must_use]
+    pub const fn safe_user_message_localized(&self, locale: UserNoticeLocale) -> &'static str {
+        self.kind().safe_user_message_localized(locale)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatFailure, ChatRejection, ErrorKind, SolenError};
+    use super::{ChatFailure, ChatRejection, ErrorKind, SolenError, UserNoticeLocale};
 
     #[test]
     fn chat_failure_codes_round_trip_and_only_transport_is_retryable() {
@@ -404,5 +471,46 @@ mod tests {
         assert_eq!(internal.kind(), ErrorKind::Internal);
         assert!(!internal.is_retryable());
         assert!(!internal.safe_user_message().contains("checksum_mismatch"));
+    }
+
+    #[test]
+    fn localized_safe_user_messages_cover_all_templates_for_en_and_zh() {
+        for kind in [
+            ErrorKind::Transient,
+            ErrorKind::Permanent,
+            ErrorKind::PolicyDenied,
+            ErrorKind::Timeout,
+            ErrorKind::Cancelled,
+            ErrorKind::Internal,
+        ] {
+            assert_eq!(
+                kind.safe_user_message_localized(UserNoticeLocale::En),
+                kind.safe_user_message()
+            );
+            let zh = kind.safe_user_message_localized(UserNoticeLocale::Zh);
+            assert!(!zh.is_empty() && zh != kind.safe_user_message());
+        }
+        for failure in ChatFailure::ALL {
+            assert_eq!(
+                failure.safe_user_message_localized(UserNoticeLocale::En),
+                failure.safe_user_message()
+            );
+            let zh = failure.safe_user_message_localized(UserNoticeLocale::Zh);
+            assert_eq!(zh.is_some(), failure.safe_user_message().is_some());
+            if let (Some(zh_msg), Some(en_msg)) = (zh, failure.safe_user_message()) {
+                assert!(!zh_msg.is_empty() && zh_msg != en_msg);
+            }
+        }
+        for rejection in [
+            ChatRejection::UnknownModelAlias,
+            ChatRejection::ContextBudgetExceeded,
+        ] {
+            assert_eq!(
+                rejection.safe_user_message_localized(UserNoticeLocale::En),
+                rejection.safe_user_message()
+            );
+            let zh = rejection.safe_user_message_localized(UserNoticeLocale::Zh);
+            assert!(!zh.is_empty() && zh != rejection.safe_user_message());
+        }
     }
 }

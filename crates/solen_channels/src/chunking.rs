@@ -2,6 +2,15 @@
 
 /// Minimum supported chunk size so fence close/reopen markers always fit cleanly.
 pub const MIN_CHUNK_CHARS: usize = 32;
+/// Target maximum bubbles for `OneBot` natural paragraph splitting.
+pub(crate) const ONEBOT_MAX_REPLY_BUBBLES: usize = 4;
+
+/// A single outbound chunk with metadata indicating whether it starts a new natural paragraph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundPiece {
+    pub(crate) text: String,
+    pub(crate) is_new_paragraph: bool,
+}
 
 struct Fence {
     marker: char,
@@ -190,9 +199,128 @@ pub fn split_markdown_safe(text: &str, max_chars: usize) -> Vec<String> {
     chunks.output
 }
 
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn split_outer_paragraphs(normalized: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut current = String::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for line in normalized.split('\n') {
+        if let Some((open_marker, open_len)) = fence {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            if marker_run(line).is_some_and(|(m, len, rest)| {
+                m == open_marker && len >= open_len && rest.trim().is_empty()
+            }) {
+                fence = None;
+            }
+            continue;
+        }
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some((marker, len, info)) = marker_run(line)
+            && !(marker == '`' && info.contains('`'))
+        {
+            fence = Some((marker, len));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+}
+
+fn plain_pieces(chunks: Vec<String>) -> Vec<OutboundPiece> {
+    chunks
+        .into_iter()
+        .map(|text| OutboundPiece {
+            text,
+            is_new_paragraph: false,
+        })
+        .collect()
+}
+
+/// Splits `text` into natural paragraph bubbles outside Markdown code fences, capped at
+/// `max_bubbles` unless full-text hard chunking already exceeds `max_bubbles` (in which case it
+/// falls back to `split_markdown_safe` without dropping characters).
+#[must_use]
+pub(crate) fn split_natural_paragraphs(
+    text: &str,
+    max_bubbles: usize,
+    max_chars: usize,
+) -> Vec<OutboundPiece> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let normalized = normalize_newlines(text);
+    let mut paragraphs = split_outer_paragraphs(&normalized);
+    if paragraphs.len() <= 1 || max_bubbles <= 1 {
+        return plain_pieces(split_markdown_safe(&normalized, max_chars));
+    }
+
+    let full_hard = split_markdown_safe(&normalized, max_chars);
+    if full_hard.len() > max_bubbles {
+        return plain_pieces(full_hard);
+    }
+
+    // Cap to at most `max_bubbles` candidate paragraphs before measuring per-paragraph hard splits.
+    if paragraphs.len() > max_bubbles {
+        let tail = paragraphs
+            .drain(max_bubbles.saturating_sub(1)..)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        paragraphs.push(tail);
+    }
+
+    loop {
+        let split_candidates: Vec<Vec<String>> = paragraphs
+            .iter()
+            .map(|para| split_markdown_safe(para, max_chars))
+            .collect();
+        let total: usize = split_candidates.iter().map(Vec::len).sum();
+        if total <= max_bubbles || paragraphs.len() <= 1 {
+            if total > max_bubbles {
+                return plain_pieces(full_hard);
+            }
+            let mut pieces = Vec::with_capacity(total);
+            for (para_idx, chunks) in split_candidates.into_iter().enumerate() {
+                for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+                    pieces.push(OutboundPiece {
+                        text: chunk,
+                        is_new_paragraph: para_idx > 0 && chunk_idx == 0,
+                    });
+                }
+            }
+            return pieces;
+        }
+        let Some(tail) = paragraphs.pop() else {
+            return plain_pieces(full_hard);
+        };
+        if let Some(prev) = paragraphs.last_mut() {
+            prev.push_str("\n\n");
+            prev.push_str(&tail);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_markdown_safe;
+    use super::{
+        ONEBOT_MAX_REPLY_BUBBLES, OutboundPiece, split_markdown_safe, split_natural_paragraphs,
+    };
 
     #[test]
     fn short_message_is_returned_unchanged() {
@@ -299,5 +427,128 @@ mod tests {
             assert!(chunk.chars().count() <= 40);
         }
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn natural_paragraphs_split_on_blank_lines_and_mark_new_paragraphs() {
+        let pieces = split_natural_paragraphs("First\n\nSecond\n\nThird", 4, 100);
+        assert_eq!(
+            pieces,
+            vec![
+                OutboundPiece {
+                    text: "First".to_owned(),
+                    is_new_paragraph: false,
+                },
+                OutboundPiece {
+                    text: "Second".to_owned(),
+                    is_new_paragraph: true,
+                },
+                OutboundPiece {
+                    text: "Third".to_owned(),
+                    is_new_paragraph: true,
+                },
+            ]
+        );
+        assert!(split_natural_paragraphs("", 4, 100).is_empty());
+        assert_eq!(
+            split_natural_paragraphs("Single paragraph", 4, 100),
+            vec![OutboundPiece {
+                text: "Single paragraph".to_owned(),
+                is_new_paragraph: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn natural_paragraphs_cap_candidates_and_tail_merge_within_bubble_limit() {
+        let six = "P1\n\nP2\n\nP3\n\nP4\n\nP5\n\nP6";
+        let pieces = split_natural_paragraphs(six, ONEBOT_MAX_REPLY_BUBBLES, 100);
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(
+            pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            vec!["P1", "P2", "P3", "P4\n\nP5\n\nP6"]
+        );
+        assert_eq!(
+            pieces
+                .iter()
+                .map(|p| p.is_new_paragraph)
+                .collect::<Vec<_>>(),
+            vec![false, true, true, true]
+        );
+
+        // 4 paragraphs where the last one hard-splits into 2 chunks: tail-merges to fit <= 4.
+        let p1 = "a".repeat(40);
+        let p2 = "b".repeat(40);
+        let p3 = "c".repeat(40);
+        let p4 = "d".repeat(150);
+        let joined = format!("{p1}\n\n{p2}\n\n{p3}\n\n{p4}");
+        assert!(split_markdown_safe(&joined, 100).len() <= 4);
+        let merged = split_natural_paragraphs(&joined, 4, 100);
+        assert_eq!(merged.len(), 4);
+        assert!(merged.iter().all(|p| p.text.chars().count() <= 100));
+        assert_eq!(
+            merged
+                .iter()
+                .map(|p| p.is_new_paragraph)
+                .collect::<Vec<_>>(),
+            vec![false, true, false, false]
+        );
+        let all_payload: String = merged.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(all_payload.matches('a').count(), 40);
+        assert_eq!(all_payload.matches('b').count(), 40);
+        assert_eq!(all_payload.matches('c').count(), 40);
+        assert_eq!(all_payload.matches('d').count(), 150);
+    }
+
+    #[test]
+    fn natural_paragraphs_fall_back_to_hard_split_when_exceeding_max_bubbles() {
+        let text = format!("{}\n\n{}", "x".repeat(220), "y".repeat(220));
+        let hard = split_markdown_safe(&text, 100);
+        assert!(hard.len() > 4);
+        let pieces = split_natural_paragraphs(&text, 4, 100);
+        assert_eq!(pieces.len(), hard.len());
+        assert!(pieces.iter().all(|p| !p.is_new_paragraph));
+        assert_eq!(pieces.into_iter().map(|p| p.text).collect::<Vec<_>>(), hard);
+    }
+
+    #[test]
+    fn natural_paragraphs_respect_markdown_fences_crlf_indent_and_unicode() {
+        // Blank line inside 4-backtick fence, shorter closer, tilde inside backtick, and indented code.
+        let text = "Intro 🚀\r\n\r\n````rust\r\n    let x = 1;\r\n\r\n```\r\n~~~\r\n````\r\n\r\nOutro 你好";
+        let pieces = split_natural_paragraphs(text, 4, 200);
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces.first().map(|p| p.text.as_str()), Some("Intro 🚀"));
+        assert_eq!(
+            pieces.get(1).map(|p| p.text.as_str()),
+            Some("````rust\n    let x = 1;\n\n```\n~~~\n````")
+        );
+        assert_eq!(pieces.get(2).map(|p| p.text.as_str()), Some("Outro 你好"));
+        assert_eq!(
+            pieces
+                .iter()
+                .map(|p| p.is_new_paragraph)
+                .collect::<Vec<_>>(),
+            vec![false, true, true]
+        );
+
+        // Unclosed fence protects remaining blank lines to EOF.
+        let unclosed = "Header\n\n```py\nx = 1\n\ny = 2";
+        let unclosed_pieces = split_natural_paragraphs(unclosed, 4, 200);
+        assert_eq!(unclosed_pieces.len(), 2);
+        assert_eq!(
+            unclosed_pieces.get(1).map(|p| p.text.as_str()),
+            Some("```py\nx = 1\n\ny = 2")
+        );
+
+        // Full-chunk paragraph boundary never overflows max_chars.
+        let boundary = format!("{}\n\n{}", "你".repeat(100), "好".repeat(100));
+        let boundary_pieces = split_natural_paragraphs(&boundary, 4, 100);
+        assert_eq!(boundary_pieces.len(), 2);
+        assert!(
+            boundary_pieces
+                .iter()
+                .all(|p| p.text.chars().count() <= 100)
+        );
+        assert!(boundary_pieces.get(1).is_some_and(|p| p.is_new_paragraph));
     }
 }

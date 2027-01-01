@@ -779,12 +779,15 @@ mod tests {
         );
 
         let storage = open(&config).await;
+        let too_new = solen_storage::CURRENT_SCHEMA_VERSION.saturating_add(1);
         storage
             .writer()
-            .execute_sql("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+            .execute_sql(&format!(
+                "UPDATE meta SET value = '{too_new}' WHERE key = 'schema_version'"
+            ))
             .await
             .expect("bump meta");
-        storage.checkpoint_and_close().await.expect("close v5");
+        storage.checkpoint_and_close().await.expect("close too_new");
         assert_eq!(
             storage_check(&config).await,
             (CheckStatus::Fail, "storage_schema_too_new".to_owned())

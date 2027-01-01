@@ -19,6 +19,7 @@ use solen_core::ports::{
     ToolRegistryPort, ToolSpec, TurnBudgetTracker,
 };
 
+use super::policy::ToolMutabilityGate;
 use super::tool_loop::audit_capture::take;
 use super::tool_loop::{PrecheckContext, PrecheckDecision, precheck_tool_call};
 use super::{ConversationSupervisor, EnginePorts, ReplyPacingDefaults, TurnOutcome};
@@ -567,6 +568,7 @@ fn precheck_official_unknown_tool_reports_unverified_without_leaks() {
         available: &available,
         snapshot_version: 8,
         catalog: None,
+        mutability_gate: ToolMutabilityGate::Standard,
     };
     let call = LlmToolCall {
         call_id: "call-official-unknown".to_owned(),

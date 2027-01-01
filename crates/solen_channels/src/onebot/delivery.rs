@@ -1,6 +1,7 @@
 //! Only confirmed chunks belong to the visible transcript, even when a later action is ambiguous.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde_json::json;
 use solen_core::channel::ChannelKind;
@@ -15,7 +16,33 @@ use super::OneBotV11Channel;
 use super::protocol::{
     OneBotApiResponse, encode_outbound_segments, json_scalar_to_string, resolve_outbound_target,
 };
-use crate::chunking::split_markdown_safe;
+use crate::chunking::{
+    ONEBOT_MAX_REPLY_BUBBLES, OutboundPiece, split_markdown_safe, split_natural_paragraphs,
+};
+
+/// Delay between consecutive confirmed natural-paragraph bubbles in `OneBot` group replies.
+pub(crate) const ONEBOT_BUBBLE_DELAY_MS: u64 = 650;
+
+enum BubbleWait {
+    Ready,
+    Cancelled,
+}
+
+async fn wait_for_next_bubble(cancel: Option<&dyn CancelTokenPort>) -> BubbleWait {
+    let delay = Duration::from_millis(ONEBOT_BUBBLE_DELAY_MS);
+    let Some(token) = cancel else {
+        tokio::time::sleep(delay).await;
+        return BubbleWait::Ready;
+    };
+    if token.is_cancelled() {
+        return BubbleWait::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        () = token.cancelled() => BubbleWait::Cancelled,
+        () = tokio::time::sleep(delay) => if token.is_cancelled() { BubbleWait::Cancelled } else { BubbleWait::Ready },
+    }
+}
 
 pub(super) enum OneBotWsActionReply {
     Confirmed(OneBotApiResponse),
@@ -51,6 +78,7 @@ impl OneBotV11Channel {
         &self,
         message: &OutboundMessage,
         cancel: Option<&dyn CancelTokenPort>,
+        on_confirmed: &mut (dyn FnMut() + Send),
     ) -> Result<OutboundDeliveryReceipt, SolenError> {
         let (action, id_field, target_id) = resolve_outbound_target(&message.conversation_key)?;
         let rendered = render_outbound_text(&message.blocks);
@@ -63,20 +91,48 @@ impl OneBotV11Channel {
         if rendered.trim().is_empty() {
             return Ok(receipt);
         }
-        let chunks = split_markdown_safe(&rendered, self.config.max_outbound_chars);
+        let pieces = if self.config.split_paragraphs
+            && action == "send_group_msg"
+            && message.reply_to_message_id.is_some()
+        {
+            split_natural_paragraphs(
+                &rendered,
+                ONEBOT_MAX_REPLY_BUBBLES,
+                self.config.max_outbound_chars,
+            )
+        } else {
+            split_markdown_safe(&rendered, self.config.max_outbound_chars)
+                .into_iter()
+                .map(|text| OutboundPiece {
+                    text,
+                    is_new_paragraph: false,
+                })
+                .collect()
+        };
         let mut confirmed_chunks = 0_usize;
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        for (idx, piece) in pieces.into_iter().enumerate() {
+            if piece.is_new_paragraph
+                && confirmed_chunks > 0
+                && matches!(wait_for_next_bubble(cancel).await, BubbleWait::Cancelled)
+            {
+                receipt.status = DeliveryStatus::PartialDelivered;
+                break;
+            }
             let reply = if idx == 0 {
                 message.reply_to_message_id.as_deref()
             } else {
                 None
             };
-            let params = json!({ (id_field): target_id, "message": encode_outbound_segments(reply, &chunk) });
+            let params = json!({ (id_field): target_id, "message": encode_outbound_segments(reply, &piece.text) });
             match self.call_action_classified(action, params, cancel).await {
                 Ok(data) => {
+                    on_confirmed();
+                    if piece.is_new_paragraph && confirmed_chunks > 0 {
+                        receipt.delivered_text.push_str("\n\n");
+                    }
                     confirmed_chunks = confirmed_chunks.saturating_add(1);
                     self.metrics.messages_out.fetch_add(1, Ordering::AcqRel);
-                    receipt.delivered_text.push_str(&chunk);
+                    receipt.delivered_text.push_str(&piece.text);
                     if let Some(id) = data
                         .get("message_id")
                         .and_then(json_scalar_to_string)
@@ -116,7 +172,16 @@ impl ChannelOutboundPort for OneBotV11Channel {
         message: &'a OutboundMessage,
         cancel: Option<&'a dyn CancelTokenPort>,
     ) -> BoxFuture<'a, Result<OutboundDeliveryReceipt, SolenError>> {
-        Box::pin(self.deliver_with_receipt(message, cancel))
+        Box::pin(async move { self.deliver_with_receipt(message, cancel, &mut || {}).await })
+    }
+
+    fn send_with_confirmations<'a>(
+        &'a self,
+        message: &'a OutboundMessage,
+        cancel: Option<&'a dyn CancelTokenPort>,
+        on_confirmed: &'a mut (dyn FnMut() + Send),
+    ) -> BoxFuture<'a, Result<OutboundDeliveryReceipt, SolenError>> {
+        Box::pin(self.deliver_with_receipt(message, cancel, on_confirmed))
     }
 
     fn send<'a>(
@@ -124,7 +189,7 @@ impl ChannelOutboundPort for OneBotV11Channel {
         message: &'a OutboundMessage,
     ) -> BoxFuture<'a, Result<Option<String>, SolenError>> {
         Box::pin(async move {
-            let receipt = self.deliver_with_receipt(message, None).await?;
+            let receipt = self.deliver_with_receipt(message, None, &mut || {}).await?;
             if !receipt.is_fully_delivered() {
                 return Err(SolenError::Permanent {
                     component: "channels",
@@ -189,12 +254,22 @@ mod tests {
     use super::super::{OneBotChannelDeps, OneBotV11Channel};
     use crate::chunking::split_markdown_safe;
 
-    fn channel(url: Option<String>) -> OneBotV11Channel {
+    #[path = "paragraphs.rs"]
+    mod paragraphs;
+
+    #[derive(Clone, Copy)]
+    enum SplitMode {
+        Disabled,
+        Natural,
+    }
+
+    fn channel_with_split(url: Option<String>, split_mode: SplitMode) -> OneBotV11Channel {
         OneBotV11Channel::new(
             OneBotV11Config {
                 http_api_url: url,
                 max_outbound_chars: 100,
                 http_timeout_ms: 5000,
+                split_paragraphs: matches!(split_mode, SplitMode::Natural),
                 ..OneBotV11Config::default()
             },
             OneBotChannelDeps {
@@ -205,6 +280,10 @@ mod tests {
             },
         )
         .expect("channel")
+    }
+
+    fn channel(url: Option<String>) -> OneBotV11Channel {
+        channel_with_split(url, SplitMode::Disabled)
     }
 
     fn message(text: &str) -> OutboundMessage {
@@ -296,7 +375,10 @@ mod tests {
         fn send_text(&self, raw: String) -> Result<(), SolenError> {
             let channel = self.0.upgrade().expect("channel alive");
             let frame: Value = serde_json::from_str(&raw).expect("frame");
-            assert_eq!(frame.get("action"), Some(&json!("send_group_msg")));
+            assert!(matches!(
+                frame.get("action").and_then(Value::as_str),
+                Some("send_group_msg" | "send_private_msg")
+            ));
             let (reply, n) = self.1.next(frame.get("params").expect("params").clone());
             match reply {
                 Reply::Disconnect => channel.unregister_ws_connection(1),
@@ -349,6 +431,10 @@ mod tests {
 
     impl Fixture {
         async fn new(wire: Wire, replies: &[Reply]) -> Self {
+            Self::new_with_split(wire, replies, SplitMode::Disabled).await
+        }
+
+        async fn new_with_split(wire: Wire, replies: &[Reply], split_mode: SplitMode) -> Self {
             let script = Arc::new(Script {
                 requests: Mutex::default(),
                 replies: Mutex::new(replies.iter().copied().collect()),
@@ -356,7 +442,7 @@ mod tests {
             });
             match wire {
                 Wire::Ws => {
-                    let channel = Arc::new(channel(None));
+                    let channel = Arc::new(channel_with_split(None, split_mode));
                     let sender = WsSender(Arc::downgrade(&channel), script.clone());
                     assert_eq!(channel.register_ws_connection(Arc::new(sender)), 1);
                     Self {
@@ -370,9 +456,7 @@ mod tests {
                         .await
                         .expect("bind");
                     let url = format!("http://{}", listener.local_addr().expect("address"));
-                    let state = script.clone();
-                    let app = Router::new().route(
-                        "/send_group_msg",
+                    let handler = |state: Arc<Script>| {
                         post(move |Json(params): Json<Value>| async move {
                             let (reply, n) = state.next(params);
                             let status = if let Reply::Http(status) = reply {
@@ -391,13 +475,16 @@ mod tests {
                                 [("location", "/send_group_msg")],
                                 Json(reply.envelope(n)),
                             )
-                        }),
-                    );
+                        })
+                    };
+                    let app = Router::new()
+                        .route("/send_group_msg", handler(script.clone()))
+                        .route("/send_private_msg", handler(script.clone()));
                     let server = tokio::spawn(async move {
                         axum::serve(listener, app).await.expect("serve");
                     });
                     Self {
-                        channel: Arc::new(channel(Some(url))),
+                        channel: Arc::new(channel_with_split(Some(url), split_mode)),
                         script,
                         server: Some(server),
                     }

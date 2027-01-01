@@ -71,6 +71,8 @@ pub struct OneBotV11Config {
     pub max_image_bytes: usize,
     /// Whether to resolve quoted `reply` segments via `get_msg` when configured (default `true`).
     pub fetch_quote_context: bool,
+    /// Split `OneBot` group replies into natural paragraph bubbles (default `false`).
+    pub split_paragraphs: bool,
 }
 
 impl Default for OneBotV11Config {
@@ -92,6 +94,7 @@ impl Default for OneBotV11Config {
             max_outbound_chars: 2_000,
             max_image_bytes: MAX_INLINE_IMAGE_BYTES,
             fetch_quote_context: true,
+            split_paragraphs: false,
         }
     }
 }
@@ -118,6 +121,7 @@ impl std::fmt::Debug for OneBotV11Config {
             .field("max_outbound_chars", &self.max_outbound_chars)
             .field("max_image_bytes", &self.max_image_bytes)
             .field("fetch_quote_context", &self.fetch_quote_context)
+            .field("split_paragraphs", &self.split_paragraphs)
             .finish()
     }
 }

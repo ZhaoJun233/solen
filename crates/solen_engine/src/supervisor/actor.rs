@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aster_forge_logging::Instrument as _;
-use solen_core::channel::ConversationKey;
+use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::config::{ConversationPacingOverride, MIN_GROUP_INTERJECTION_COOLDOWN_SECS};
 use solen_core::content::ContentBlock;
 use solen_core::error::SolenError;
@@ -29,6 +29,7 @@ pub(super) struct MailboxInner {
     pub(super) closed: bool,
     pub(super) inflight: bool,
     last_active: Duration,
+    followup_until: Duration,
 }
 
 pub(super) struct BoundedMailbox {
@@ -48,6 +49,7 @@ impl BoundedMailbox {
                 closed: false,
                 inflight: false,
                 last_active: now,
+                followup_until: Duration::ZERO,
             }),
             notify: Notify::new(),
             counters,
@@ -133,6 +135,7 @@ impl BoundedMailbox {
             !g.inflight
                 && g.queue.is_empty()
                 && g.reserved == 0
+                && now >= g.followup_until
                 && now.saturating_sub(g.last_active) >= threshold
         })
     }
@@ -211,6 +214,8 @@ impl ConversationSupervisor {
             stale
                 .mailbox
                 .fail_pending_and_close("conversation actor terminated unexpectedly");
+            settle_cooldown(&self.shared.cooldowns, key, None);
+            settle_cooldown(&self.shared.notice_cooldowns, key, None);
             stale.cancel.cancel();
         }
 
@@ -283,6 +288,8 @@ fn spawn_supervised_conversation_actor(
                         .get(&key)
                         .is_some_and(|slot| Arc::ptr_eq(&slot.mailbox, &mailbox))
                 {
+                    settle_cooldown(&shared.cooldowns, &key, None);
+                    settle_cooldown(&shared.notice_cooldowns, &key, None);
                     let _removed = map.remove(&key);
                 }
             } else {
@@ -347,10 +354,18 @@ async fn run_conversation_actor(
             Ok(TurnOutcome::Cancelled.into())
         } else {
             match filter_platform_replays(shared, &mut batch).await {
-                Ok(()) => execute_batch_turn(shared, &mut pacing_state, &mut batch).await,
+                Ok(()) => {
+                    resolve_trusted_quotes(shared, &mut batch).await;
+                    execute_batch_turn(shared, &mut pacing_state, &mut batch).await
+                }
                 Err(err) => Err(err.into()),
             }
         };
+        // Even an exhausted window blocks interjection rolls until the original expiry.
+        if let Ok(mut inner) = mailbox.inner.lock() {
+            inner.followup_until =
+                pacing_state.followup_until(shared.settings.group_followup_window_secs);
+        }
         finish_batch(mailbox, shared, batch, outcome).await;
     }
 }
@@ -382,13 +397,53 @@ async fn filter_platform_replays(
     Ok(())
 }
 
+// Check quote ownership per item inside the serial actor after replay filtering and before
+// choosing the batch trigger. Storage read errors fail closed (never treated as self-quote).
+pub(super) async fn resolve_trusted_quotes(shared: &ActorSharedContext, batch: &mut [TurnWork]) {
+    for item in batch {
+        item.quotes_bot = false;
+        if item.inbound.channel != ChannelKind::QqPrivate
+            || item.inbound.visibility != ChatVisibility::Group
+            || item.inbound.conversation_key.is_official()
+        {
+            continue;
+        }
+        for block in &item.inbound.blocks {
+            if let ContentBlock::QuoteRef {
+                quoted_message_id, ..
+            } = block
+                && !quoted_message_id.trim().is_empty()
+            {
+                match shared
+                    .ports
+                    .conversations
+                    .is_self_platform_message(&item.inbound.conversation_key, quoted_message_id)
+                    .await
+                {
+                    Ok(true) => {
+                        item.quotes_bot = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        aster_forge_logging::warn!(
+                            error_kind = err.kind().as_str(),
+                            "failed to verify quoted message ownership; failing closed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum TurnFailureStage {
     TurnPrepare,
     OutboundDelivery,
     TurnCommit {
         delivery_status: DeliveryStatus,
         confirmed_ids: usize,
-        has_confirmed_delivery: bool,
+        confirmed_at: Option<Duration>,
     },
     LocalRejected,
 }
@@ -410,7 +465,8 @@ impl From<SolenError> for TurnFailure {
 pub(super) struct BatchExecution {
     pub(super) outcome: TurnOutcome,
     pub(super) confirmed_ids: usize,
-    pub(super) has_confirmed_delivery: bool,
+    pub(super) confirmed_at: Option<Duration>,
+    pub(super) legitimate_no_reply: bool,
 }
 
 impl From<TurnOutcome> for BatchExecution {
@@ -418,7 +474,8 @@ impl From<TurnOutcome> for BatchExecution {
         Self {
             outcome,
             confirmed_ids: 0,
-            has_confirmed_delivery: false,
+            confirmed_at: None,
+            legitimate_no_reply: false,
         }
     }
 }
@@ -433,7 +490,7 @@ fn report_batch(shared: &ActorSharedContext, batch_size: usize, execution: &Batc
                 TurnFailureStage::TurnCommit {
                     delivery_status,
                     confirmed_ids,
-                    has_confirmed_delivery,
+                    confirmed_at,
                 },
             error,
         }) => {
@@ -442,7 +499,7 @@ fn report_batch(shared: &ActorSharedContext, batch_size: usize, execution: &Batc
                 stage = "turn_commit",
                 delivery_status = delivery_status.as_str(),
                 confirmed_ids,
-                has_confirmed_delivery,
+                has_confirmed_delivery = confirmed_at.is_some(),
                 error_kind = error.kind().as_str(),
                 trace_id = %trace(),
                 batch_size,
@@ -471,13 +528,14 @@ fn report_batch(shared: &ActorSharedContext, batch_size: usize, execution: &Batc
         Ok(BatchExecution {
             outcome: TurnOutcome::Replied { status, .. },
             confirmed_ids,
-            has_confirmed_delivery,
+            confirmed_at,
+            legitimate_no_reply: _,
         }) if !status.is_complete() => {
             aster_forge_logging::warn!(
                 stage = "outbound_delivery",
                 delivery_status = status.as_str(),
                 confirmed_ids,
-                has_confirmed_delivery,
+                has_confirmed_delivery = confirmed_at.is_some(),
                 trace_id = %trace(),
                 batch_size,
                 "outbound delivery incomplete; retained confirmed prefix only"
@@ -652,38 +710,51 @@ pub(super) fn build_merged_inbound(batch: &[TurnWork], anchor: &TurnWork) -> Inb
     merged
 }
 
-/// The shared deadline is authoritative even when an actor survives a context clear.
-pub(super) fn reserve_interjection(
-    shared: &ActorSharedContext,
+// In-flight reservations have no expiry: generation and delivery cannot spend the cooldown.
+pub(super) type Cooldowns = Mutex<BTreeMap<ConversationKey, Option<Duration>>>;
+
+pub(super) fn reserve_cooldown(
+    cooldowns: &Cooldowns,
     key: &ConversationKey,
     now: Duration,
     cooldown: u32,
 ) -> Option<Duration> {
     const LIMIT: usize = 4096;
-    let Ok(mut deadlines) = shared.cooldowns.lock() else {
+    let Ok(mut deadlines) = cooldowns.lock() else {
         return None;
     };
-    if deadlines.get(key).is_some_and(|until| *until > now) {
+    if deadlines
+        .get(key)
+        .is_some_and(|until| until.is_none_or(|end| end > now))
+    {
         return None;
     }
     if deadlines.len() >= LIMIT {
-        deadlines.retain(|_, until| *until > now);
+        deadlines.retain(|_, until| until.is_none_or(|end| end > now));
         if deadlines.len() >= LIMIT {
             return None;
         }
     }
-    let until = now.checked_add(Duration::from_secs(u64::from(
+    deadlines.insert(key.clone(), None);
+    Some(Duration::from_secs(u64::from(
         cooldown.max(MIN_GROUP_INTERJECTION_COOLDOWN_SECS),
-    )))?;
-    deadlines.insert(key.clone(), until);
-    Some(until)
+    )))
 }
 
-fn release_interjection(shared: &ActorSharedContext, key: &ConversationKey, until: Duration) {
-    if let Ok(mut deadlines) = shared.cooldowns.lock()
-        && deadlines.get(key).copied() == Some(until)
+pub(super) fn settle_cooldown(
+    cooldowns: &Cooldowns,
+    key: &ConversationKey,
+    deadline: Option<Duration>,
+) {
+    // The serial actor owns the only pending reservation. A clear may already have removed it.
+    if let Ok(mut deadlines) = cooldowns.lock()
+        && let Some(slot @ None) = deadlines.get_mut(key)
     {
-        deadlines.remove(key);
+        if deadline.is_some() {
+            *slot = deadline;
+        } else {
+            deadlines.remove(key);
+        }
     }
 }
 
@@ -692,11 +763,11 @@ pub(super) fn rollback_pacing(
     pacing_state: &mut ReplyPacingState,
     previous: &ReplyPacingState,
     key: &ConversationKey,
-    reserved_until: Option<Duration>,
+    reservation: Option<Duration>,
 ) {
     *pacing_state = previous.clone();
-    if let Some(until) = reserved_until {
-        release_interjection(shared, key, until);
+    if reservation.is_some() {
+        settle_cooldown(&shared.cooldowns, key, None);
     }
 }
 
@@ -704,7 +775,7 @@ pub(super) struct PacingCheckpoint<'a> {
     pub(super) shared: &'a ActorSharedContext,
     pub(super) key: &'a ConversationKey,
     pub(super) previous: ReplyPacingState,
-    pub(super) reserved_until: Option<Duration>,
+    pub(super) reservation: Option<Duration>,
 }
 
 impl PacingCheckpoint<'_> {
@@ -714,7 +785,7 @@ impl PacingCheckpoint<'_> {
             pacing_state,
             &self.previous,
             self.key,
-            self.reserved_until,
+            self.reservation,
         );
     }
 }

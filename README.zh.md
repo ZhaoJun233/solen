@@ -49,7 +49,7 @@
 | 层级 | Crate | 职责 |
 | :---: | :--- | :--- |
 | **L0** | `solen_core` | 纯领域模型、多模态块、强类型错误、RBAC 策略、配置 DTO、脱敏与端口 Trait（零 IO） |
-| **L1** | `solen_storage` | SQLite WAL 持久化（`11 + 1` 表）、双轨密钥、`VACUUM INTO` 热备份与只读旧库迁移（`v14..=v20`）护栏 |
+| **L1** | `solen_storage` | SQLite WAL 持久化（12 张核心表，启用 `reminders` 时另有 `scheduled_jobs`）、双轨密钥、`VACUUM INTO` 热备份与只读旧库迁移（`v14..=v20`）护栏 |
 | **L1** | `solen_providers` | 多供应商 LLM HTTP/SSE 路由、故障转移、熔断器与 token 计量 |
 | **L1** | `solen_channels` | 四个通道适配器：`Local`、`OneBot v11`、`Feishu`、`QQ Official`（`official:` 隔离，默认关闭） |
 | **L1** | `solen_plugins` | 统一 `ToolProvider` 宿主（原生 Rust 工具 + SSRF 防护 MCP 客户端） |

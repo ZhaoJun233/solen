@@ -3,7 +3,7 @@
 pub(crate) mod summary;
 pub use summary::maybe_compact_summary;
 
-use solen_core::channel::ConversationKey;
+use solen_core::channel::{ChannelKind, ConversationKey};
 use solen_core::config::EngineSettings;
 use solen_core::content::ContentBlock;
 use solen_core::error::{ChatRejection, SolenError};
@@ -14,6 +14,18 @@ use solen_core::ports::{
 
 /// Rough token cost reserved per inline image block when enforcing the prompt budget.
 const TOKENS_PER_IMAGE_BLOCK: usize = 256;
+
+/// Low-token boundary hint appended optionally to the first system message on external channels
+/// when no tools are visible for the turn.
+const EMPTY_TOOLS_HINT: &str =
+    "\n\nNo tools are available in this session. Answer directly without invoking tools.";
+
+/// Static convergence instruction placed in the first system message when an external chat turn
+/// with zero visible tools returns a hallucinated tool call.
+pub(crate) const EMPTY_TOOL_CONVERGENCE_DIRECTIVE: &str = "\n\nNo tools are available in this session. Do not call any tools; provide your final answer directly in plain text.";
+
+/// Optional prompt hint appended on unaddressed follow-up/interjection turns allowing silent yield.
+const NO_REPLY_YIELD_HINT: &str = "\n\nYou were not directly mentioned in this group message. If replying is unnecessary or would interrupt, respond with exactly [NO_REPLY].";
 
 /// Assembled prompt ready for Stage 5 LLM dispatch.
 #[derive(Debug, Clone)]
@@ -26,6 +38,7 @@ pub struct AssembledContext {
     pub summary_covered_until_id: i64,
     history_count: usize,
     system_boundaries: Vec<usize>,
+    empty_tools_hint_start: Option<usize>,
 }
 
 fn tool_tokens(tools: &[ToolSpec]) -> usize {
@@ -96,6 +109,12 @@ impl AssembledContext {
                 let Some(boundary) = self.system_boundaries.pop() else {
                     break;
                 };
+                if self
+                    .empty_tools_hint_start
+                    .is_some_and(|start| boundary <= start)
+                {
+                    self.empty_tools_hint_start = None;
+                }
                 used = used.saturating_sub(estimate_text_tokens(text).max(1));
                 text.truncate(boundary);
                 used = used.saturating_add(estimate_text_tokens(text).max(1));
@@ -106,6 +125,142 @@ impl AssembledContext {
             return Err(ChatRejection::ContextBudgetExceeded.into());
         }
         Ok(())
+    }
+
+    /// Replaces any optional empty-tools hint and appends the static convergence directive into
+    /// the first `system` message while preserving base persona and enforcing `budget`.
+    ///
+    /// Fails closed with [`ChatRejection::ContextBudgetExceeded`] if even after evicting all
+    /// optional history and optional system sections the directive does not fit alongside the base
+    /// persona and mandatory user turn.
+    pub(crate) fn apply_empty_tool_convergence(&mut self, budget: usize) -> Result<(), SolenError> {
+        self.request.tools.clear();
+        if let Some(hint_start) = self.empty_tools_hint_start.take()
+            && self.system_boundaries.last() == Some(&hint_start)
+        {
+            if let Some(ContentBlock::Text { text }) = self
+                .request
+                .messages
+                .first_mut()
+                .and_then(|msg| msg.blocks.first_mut())
+                && hint_start <= text.len()
+                && text.is_char_boundary(hint_start)
+            {
+                text.truncate(hint_start);
+            }
+            self.system_boundaries
+                .retain(|boundary| *boundary < hint_start);
+        }
+
+        // Reserve room for the directive before appending so optional system sections can be
+        // evicted without truncating the newly appended convergence directive.
+        let directive_overhead = estimate_text_tokens(EMPTY_TOOL_CONVERGENCE_DIRECTIVE).max(1);
+        let projected_over = |req: &LlmRequest| -> usize {
+            let current_sys = req
+                .messages
+                .first()
+                .and_then(|m| m.blocks.first())
+                .and_then(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::Image { .. }
+                    | ContentBlock::ImageRef { .. }
+                    | ContentBlock::QuoteRef { .. } => None,
+                })
+                .unwrap_or("");
+            let non_sys: usize = req
+                .messages
+                .iter()
+                .skip(1)
+                .map(message_tokens)
+                .fold(0usize, usize::saturating_add);
+            let with_dir = estimate_text_tokens(current_sys)
+                .saturating_add(directive_overhead)
+                .max(1);
+            non_sys.saturating_add(with_dir)
+        };
+
+        let mut used = projected_over(&self.request);
+        if used > budget {
+            let mut remove = 0usize;
+            for old in self
+                .request
+                .messages
+                .iter()
+                .skip(1)
+                .take(self.history_count)
+            {
+                if used <= budget {
+                    break;
+                }
+                used = used.saturating_sub(message_tokens(old));
+                remove = remove.saturating_add(1);
+            }
+            self.request.messages.drain(1..=remove);
+            self.history_count = self.history_count.saturating_sub(remove);
+        }
+
+        let non_system_tokens: usize = self
+            .request
+            .messages
+            .iter()
+            .skip(1)
+            .map(message_tokens)
+            .fold(0usize, usize::saturating_add);
+
+        if let Some(ContentBlock::Text { text }) = self
+            .request
+            .messages
+            .first_mut()
+            .and_then(|msg| msg.blocks.first_mut())
+        {
+            while non_system_tokens.saturating_add(
+                estimate_text_tokens(text)
+                    .saturating_add(directive_overhead)
+                    .max(1),
+            ) > budget
+            {
+                let Some(boundary) = self.system_boundaries.pop() else {
+                    break;
+                };
+                text.truncate(boundary);
+            }
+            text.push_str(EMPTY_TOOL_CONVERGENCE_DIRECTIVE);
+        } else {
+            return Err(ChatRejection::ContextBudgetExceeded.into());
+        }
+
+        self.estimated_tokens = request_tokens(&self.request);
+        if self.estimated_tokens > budget {
+            return Err(ChatRejection::ContextBudgetExceeded.into());
+        }
+        Ok(())
+    }
+
+    /// Optionally appends the `[NO_REPLY]` yield instruction for unaddressed group turns if it
+    /// fits within `budget`, participating in normal `system_boundaries` eviction.
+    pub(crate) fn append_optional_no_reply_hint(&mut self, budget: usize) {
+        let non_system_tokens: usize = self
+            .request
+            .messages
+            .iter()
+            .skip(1)
+            .map(message_tokens)
+            .fold(tool_tokens(&self.request.tools), usize::saturating_add);
+        let system_limit = budget.saturating_sub(non_system_tokens);
+        if let Some(ContentBlock::Text { text }) = self
+            .request
+            .messages
+            .first_mut()
+            .and_then(|msg| msg.blocks.first_mut())
+        {
+            append_optional(
+                text,
+                &mut self.system_boundaries,
+                NO_REPLY_YIELD_HINT,
+                system_limit,
+            );
+        }
+        self.estimated_tokens = request_tokens(&self.request);
     }
 }
 
@@ -185,6 +340,46 @@ fn persona_prompt(settings: &EngineSettings, conversation: Option<&ConversationR
     prompt
 }
 
+async fn append_scoped_memory_facts(
+    settings: &EngineSettings,
+    inbound: &InboundMessage,
+    memory_repo: &dyn MemoryRepo,
+    system_text: &mut String,
+    system_boundaries: &mut Vec<usize>,
+    system_limit: usize,
+) -> Result<(), SolenError> {
+    let mut recall_query = extract_query_text(&inbound.blocks);
+    recall_query.truncate(recall_query.floor_char_boundary(256));
+    if inbound.conversation_key.is_official()
+        || recall_query.is_empty()
+        || settings.memory_recall_limit == 0
+    {
+        return Ok(());
+    }
+    let facts = memory_repo
+        .search_facts(
+            &inbound.conversation_key,
+            &recall_query,
+            settings.memory_recall_limit.min(100),
+        )
+        .await?;
+    let before_facts = system_boundaries.len();
+    for fact in facts {
+        let header = if system_boundaries.len() == before_facts {
+            "\n\nRelevant scoped memory facts:"
+        } else {
+            ""
+        };
+        append_optional(
+            system_text,
+            system_boundaries,
+            &format!("{header}\n- [{}] {}", fact.category, fact.content),
+            system_limit,
+        );
+    }
+    Ok(())
+}
+
 /// Assembles persona + rolling summary + scoped FTS5 memory recall + sliding-window history
 /// within `settings.context_token_budget`.
 ///
@@ -227,32 +422,28 @@ pub async fn assemble_context(
     }
 
     // 3. On-demand FTS5 memory recall strictly scoped to `inbound.conversation_key`.
-    let mut recall_query = extract_query_text(&inbound.blocks);
-    recall_query.truncate(recall_query.floor_char_boundary(256));
-    if !inbound.conversation_key.is_official()
-        && !recall_query.is_empty()
-        && settings.memory_recall_limit > 0
-    {
-        let facts = memory_repo
-            .search_facts(
-                &inbound.conversation_key,
-                &recall_query,
-                settings.memory_recall_limit.min(100),
-            )
-            .await?;
-        let before_facts = system_boundaries.len();
-        for fact in facts {
-            let header = if system_boundaries.len() == before_facts {
-                "\n\nRelevant scoped memory facts:"
-            } else {
-                ""
-            };
-            append_optional(
-                &mut system_text,
-                &mut system_boundaries,
-                &format!("{header}\n- [{}] {}", fact.category, fact.content),
-                system_limit,
-            );
+    append_scoped_memory_facts(
+        settings,
+        inbound,
+        memory_repo,
+        &mut system_text,
+        &mut system_boundaries,
+        system_limit,
+    )
+    .await?;
+
+    // 3b. External chat channels with zero visible tools get a trimmable boundary hint.
+    let mut empty_tools_hint_start = None;
+    if inbound.channel != ChannelKind::Local && visible_tools.is_empty() {
+        let before = system_boundaries.len();
+        append_optional(
+            &mut system_text,
+            &mut system_boundaries,
+            EMPTY_TOOLS_HINT,
+            system_limit,
+        );
+        if system_boundaries.len() > before {
+            empty_tools_hint_start = system_boundaries.last().copied();
         }
     }
 
@@ -296,6 +487,7 @@ pub async fn assemble_context(
     let mut assembled = AssembledContext {
         history_count,
         system_boundaries,
+        empty_tools_hint_start,
         request: LlmRequest {
             model_alias,
             messages,

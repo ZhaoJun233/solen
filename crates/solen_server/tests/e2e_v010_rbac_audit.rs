@@ -117,11 +117,17 @@ fn counting_registry(provider: &Arc<CountingProvider>) -> ToolRegistry {
     .expect("build registry")
 }
 
+const CONVERGENCE_MARKER: &str =
+    "Do not call any tools; provide your final answer directly in plain text.";
+
 struct ScriptedToolLlm {
     tool_name: String,
     arguments: Value,
     calls: AtomicUsize,
     offered_tools: Mutex<Vec<Vec<String>>>,
+    saw_tool_messages: Mutex<Vec<bool>>,
+    saw_assistant_tool_calls: Mutex<Vec<bool>>,
+    saw_convergence_system: Mutex<Vec<bool>>,
 }
 
 impl ScriptedToolLlm {
@@ -131,6 +137,9 @@ impl ScriptedToolLlm {
             arguments,
             calls: AtomicUsize::new(0),
             offered_tools: Mutex::new(Vec::new()),
+            saw_tool_messages: Mutex::new(Vec::new()),
+            saw_assistant_tool_calls: Mutex::new(Vec::new()),
+            saw_convergence_system: Mutex::new(Vec::new()),
         }
     }
 
@@ -179,7 +188,30 @@ impl LlmProviderPort for ScriptedToolLlm {
                 );
             }
             let had_tool_result = request.messages.iter().any(|msg| msg.role == "tool");
-            let tool_calls = if had_tool_result {
+            let had_assistant_tool_call = request
+                .messages
+                .iter()
+                .any(|msg| msg.role == "assistant" && !msg.tool_calls.is_empty());
+            let had_convergence = request.messages.first().is_some_and(|msg| {
+                msg.role == "system"
+                    && msg.blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::Text { text } if text.contains(CONVERGENCE_MARKER)
+                        )
+                    })
+            });
+            if let Ok(mut guard) = self.saw_tool_messages.lock() {
+                guard.push(had_tool_result);
+            }
+            if let Ok(mut guard) = self.saw_assistant_tool_calls.lock() {
+                guard.push(had_assistant_tool_call);
+            }
+            if let Ok(mut guard) = self.saw_convergence_system.lock() {
+                guard.push(had_convergence);
+            }
+            let ready_for_final = had_tool_result || had_convergence;
+            let tool_calls = if ready_for_final {
                 Vec::new()
             } else {
                 vec![LlmToolCall {
@@ -191,7 +223,7 @@ impl LlmProviderPort for ScriptedToolLlm {
             Ok(LlmResponse {
                 provider_id: self.provider_id().to_owned(),
                 model: request.model_alias.clone(),
-                text: if had_tool_result {
+                text: if ready_for_final {
                     "final-after-tool".to_owned()
                 } else {
                     String::new()
@@ -541,6 +573,23 @@ fn precheck_official_and_mcp_cases() -> Vec<PrecheckCase<'static>> {
     ]
 }
 
+fn assert_precheck_convergence_shape(case: &PrecheckCase<'_>, llm: &ScriptedToolLlm) {
+    let expect_empty_tool_convergence =
+        case.channel != ChannelKind::Local && case.expected_offered.is_empty();
+    let saw_tools = llm.saw_tool_messages.lock().expect("lock").clone();
+    let saw_calls = llm.saw_assistant_tool_calls.lock().expect("lock").clone();
+    let saw_conv = llm.saw_convergence_system.lock().expect("lock").clone();
+    if expect_empty_tool_convergence {
+        assert_eq!(saw_tools, vec![false, false], "{}", case.label);
+        assert_eq!(saw_calls, vec![false, false], "{}", case.label);
+        assert_eq!(saw_conv, vec![false, true], "{}", case.label);
+    } else {
+        assert_eq!(saw_tools, vec![false, true], "{}", case.label);
+        assert_eq!(saw_calls, vec![false, true], "{}", case.label);
+        assert_eq!(saw_conv, vec![false, false], "{}", case.label);
+    }
+}
+
 async fn assert_precheck_case(index: usize, case: &PrecheckCase<'_>) {
     let llm = ScriptedToolLlm::new(case.call_tool, secret_arguments());
     let harness = Harness::build(
@@ -584,6 +633,7 @@ async fn assert_precheck_case(index: usize, case: &PrecheckCase<'_>) {
             case.label
         );
     }
+    assert_precheck_convergence_shape(case, &harness.llm);
     let audits = audit_events(&events, PRECHECK_MESSAGE);
     assert_eq!(
         audits.len(),

@@ -745,6 +745,7 @@ impl FeishuChannel {
         &self,
         msg: &OutboundMessage,
         cancel: Option<&dyn CancelTokenPort>,
+        on_confirmed: &mut (dyn FnMut() + Send),
     ) -> Result<Receipt, SolenError> {
         let key = msg.conversation_key.as_str();
         let (kind, target) = if let Some(id) = key.strip_prefix("feishu:group:") {
@@ -809,6 +810,7 @@ impl FeishuChannel {
                     .ok_or_else(failed)
             }) {
                 Ok(id) => {
+                    on_confirmed();
                     receipt.primary_message_id.get_or_insert_with(|| id.clone());
                     receipt.message_ids.push(id);
                     receipt.delivered_text.push_str(&chunk);
@@ -888,14 +890,22 @@ impl ChannelOutboundPort for FeishuChannel {
         msg: &'a OutboundMessage,
         cancel: Option<&'a dyn CancelTokenPort>,
     ) -> BoxFuture<'a, Result<Receipt, SolenError>> {
-        Box::pin(self.deliver(msg, cancel))
+        Box::pin(async move { self.deliver(msg, cancel, &mut || {}).await })
+    }
+    fn send_with_confirmations<'a>(
+        &'a self,
+        msg: &'a OutboundMessage,
+        cancel: Option<&'a dyn CancelTokenPort>,
+        on_confirmed: &'a mut (dyn FnMut() + Send),
+    ) -> BoxFuture<'a, Result<Receipt, SolenError>> {
+        Box::pin(self.deliver(msg, cancel, on_confirmed))
     }
     fn send<'a>(
         &'a self,
         msg: &'a OutboundMessage,
     ) -> BoxFuture<'a, Result<Option<String>, SolenError>> {
         Box::pin(async move {
-            let receipt = self.deliver(msg, None).await?;
+            let receipt = self.deliver(msg, None, &mut || {}).await?;
             if receipt.status != DeliveryStatus::Delivered {
                 return Err(failed());
             }

@@ -50,6 +50,13 @@ inbound_dedup_prune_interval_secs = 300
 # Each sender has a separate inbound message bucket in each conversation.
 rate_limit_burst = 10
 rate_limit_refill_per_sec = 1
+# External chat safe error notice locale ("en" or "zh") and visible [trace: ...] suffix toggle.
+user_notice_locale = "en"
+include_error_trace_id = true
+# Private unmuted OneBot group post-mention follow-up window in seconds (0..=300; 0 disables, fixed 2 turns).
+group_followup_window_secs = 0
+# Persist suppressed ambient private OneBot group text messages when unmuted and authorized (default false).
+record_suppressed_group_messages = false
 
 [budget]
 # Budgeting is off by default. Uncomment both limits to cap UTC daily usage and output per call.
@@ -78,6 +85,8 @@ http_timeout_ms = 10000
 max_outbound_chars = 2000
 max_image_bytes = 5242880
 fetch_quote_context = true
+# Split OneBot group quoted replies on blank lines outside Markdown code fences (default false).
+split_paragraphs = false
 
 # Cutover: provision references via the environment or `solen secrets set`.
 # Enable one channel, run `solen config check`, then start with no access rules.
