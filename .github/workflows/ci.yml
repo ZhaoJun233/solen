@@ -344,7 +344,7 @@ jobs:
           python3 -B -m unittest discover -v -s scripts -p 'test_*.py'
 
       - name: Validate repository contract, clippy rules, message guard, test-only features & lint floor
-        uses: AsterCommunity/aster-automation@6bf26489c9c54e209e46fb9d48cd3ff824c13d4f # v0.1.9
+        uses: AsterCommunity/aster-automation@44eb3c4f637197d7b7816635059161a2bc58862e # v0.1.11
         with:
           mode: validate-repository
           config-path: .github/aster-automation.json
